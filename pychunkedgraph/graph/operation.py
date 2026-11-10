@@ -58,6 +58,8 @@ logger = get_logger(__name__)
 #: The most rounds a damaged edit's retry repairs in before its one write: the most
 #: any edit of the replay of the unrepaired edits used.
 _REPAIR_ROUNDS = 6
+#: Edits finish within this of their op time, a known bound nothing enforces.
+MAX_EDIT_AGE = timedelta(minutes=21)
 
 
 class _Finishing(NamedTuple):
