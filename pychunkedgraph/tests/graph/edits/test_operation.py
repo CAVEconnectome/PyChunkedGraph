@@ -250,6 +250,28 @@ class TestWhatIsAsked:
         with edit_scope(cg):
             pass
 
+    @pytest.mark.timeout(30)
+    def test_a_failed_edit_logs_exception_and_frees_its_roots(
+        self, two_apart, no_dumps, monkeypatch
+    ):
+        """A failure after locking leaves the graph untouched, so a retry lands."""
+        cg, sv = two_apart
+        pair = list(sv.values())
+
+        def failing(self, **_):
+            raise ValueError("it failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MergeOperation, "_apply", failing)
+            with pytest.raises(Exception, match="it failed"):
+                cg.add_edges("test_user", pair, affinities=[0.3])
+        assert cg.get_root(pair[0]) != cg.get_root(pair[1])
+        op = cg.client.get_max_operation_id()
+        status = cg.client.read_node(op, properties=_LOGS.Status)
+        assert status[0].value == _LOGS.StatusCodes.EXCEPTION.value
+        cg.add_edges("test_user", pair, affinities=[0.3])
+        assert cg.get_root(pair[0]) == cg.get_root(pair[1])
+
 
 def _listed(value) -> list[int]:
     """A cell's IDs as one flat list, a scalar's too."""
