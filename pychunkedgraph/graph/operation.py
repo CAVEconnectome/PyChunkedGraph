@@ -4,7 +4,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from typing import Dict
 from typing import List
@@ -55,6 +55,8 @@ logger = get_logger(__name__)
 #: The most rounds a damaged edit's retry repairs in before its one write: the most
 #: any edit of the replay of the unrepaired edits used.
 _REPAIR_ROUNDS = 6
+#: Edits finish within this of their op time, a known bound nothing enforces.
+MAX_EDIT_AGE = timedelta(minutes=21)
 
 
 def _log_edit_done(result, op_type, elapsed):
