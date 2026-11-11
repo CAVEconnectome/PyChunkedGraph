@@ -47,7 +47,7 @@ def worker(monkeypatch) -> SimpleNamespace:
 
     def meshed(cg, level2, top=_TOP) -> set[int]:
         nodes.clear()
-        meshgen.remeshing(cg, level2, "sharded", "unsharded", stop_layer=top)
+        meshgen.remeshing(cg, level2, "unsharded", stop_layer=top)
         return set(nodes)
 
     return SimpleNamespace(meshed=meshed)
