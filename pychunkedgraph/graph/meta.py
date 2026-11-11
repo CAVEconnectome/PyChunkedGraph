@@ -197,6 +197,11 @@ class ChunkedGraphMeta:
         return self._ws_info_d
 
     @property
+    def ws_info(self) -> dict[str, object]:
+        """The watershed's own ``info``; its mesh keys belong to no table in particular."""
+        return self._ws_info
+
+    @property
     def ocdbt_config(self) -> OcdbtConfig:
         """Per-CG OCDBT settings with precedence info-file > custom_data > defaults.
 
@@ -425,8 +430,13 @@ class ChunkedGraphMeta:
         )
 
     @property
-    def dataset_info(self) -> Dict:
-        info = dict(self._ws_info)
+    def dataset_info(self) -> dict[str, object]:
+        # Mesh keys come from this table's mesh block alone; the watershed's are not its own.
+        info = {
+            key: value
+            for key, value in self._ws_info.items()
+            if key not in ("mesh", "mesh_dir", "mesh_metadata")
+        }
         info.update(
             {
                 "chunks_start_at_voxel_offset": True,
