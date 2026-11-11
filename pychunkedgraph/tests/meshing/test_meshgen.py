@@ -186,7 +186,7 @@ class TestRemeshing:
         monkeypatch.setattr(meshgen, "chunk_initial_mesh_task", noted)
         monkeypatch.setattr(meshgen, "chunk_stitch_remeshing_task", noted)
         level2 = cg.get_parents(list(sv.values()))
-        meshgen.remeshing(cg, level2, "sharded", "unsharded", stop_layer=4)
+        meshgen.remeshing(cg, level2, "unsharded", stop_layer=4)
         nodes, front = set(), set(level2.tolist())
         while front:
             nodes |= front
