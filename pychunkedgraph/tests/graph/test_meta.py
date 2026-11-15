@@ -2,13 +2,15 @@
 
 import json
 import pickle
-from unittest.mock import MagicMock, call
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 from pychunkedgraph.graph import meta as meta_module
 from pychunkedgraph.graph.meta import ChunkedGraphMeta, GraphConfig, DataSource
+from pychunkedgraph.meshing.mesh_meta import MeshMeta
 from pychunkedgraph.tests.helpers import mock_ws_info
 
 _WS = "gs://bucket/ws"
@@ -25,13 +27,8 @@ def _meta(version=4, custom_data=None, size=(256, 256, 256)) -> ChunkedGraphMeta
 
 @pytest.fixture(autouse=True)
 def _alone(monkeypatch):
-    """No bucket is asked for a segmentation's settings, and no Redis for what it kept."""
-
-    def gone():
-        raise ConnectionError("no Redis")
-
+    """No bucket is asked for a segmentation's settings."""
     monkeypatch.setattr(meta_module, "read_populate_meta", lambda ws: None)
-    monkeypatch.setattr(meta_module, "get_redis_connection", gone)
 
 
 class TestLayersAndChunks:
@@ -148,33 +145,12 @@ class TestDatasetInfo:
         assert all(part in str(meta) for part in parts.split())
 
 
-class TestTheWatershedsVolume:
-    """`ws_cv`: opened once, its info kept in Redis where that answers."""
-
-    @pytest.fixture
-    def opened(self, monkeypatch) -> MagicMock:
-        """CloudVolume, whose every volume has this info."""
-        volume = MagicMock()
-        volume.return_value.info = {"scales": []}
-        monkeypatch.setattr("cloudvolume.CloudVolume", volume)
-        return volume
-
-    @pytest.mark.parametrize("redis", ["holds it", "holds none", "is gone"])
-    def test_its_info_is_read_from_the_bucket_unless_redis_holds_it(
-        self, monkeypatch, opened, redis
-    ):
-        connection, info = MagicMock(), {"scales": []}
-        connection.get.return_value = json.dumps(info) if redis == "holds it" else None
-        if redis != "is gone":
-            answer = lambda: connection
-            monkeypatch.setattr(meta_module, "get_redis_connection", answer)
-        meta = _meta()
-        assert meta.ws_cv is meta.cv is opened.return_value
-        with_info = call(_WS, info=info, progress=False)
-        read = [] if redis == "holds it" else [call(_WS, progress=False)]
-        assert opened.call_args_list == [*read, with_info]
-        kept = [call(f"ws_cv_info_cached:{_WS}", json.dumps(info))]
-        assert connection.set.call_args_list == (kept if redis == "holds none" else [])
+def test_the_watershed_s_volume_is_opened_once(monkeypatch):
+    opened = MagicMock()
+    monkeypatch.setattr("cloudvolume.CloudVolume", opened)
+    meta = _meta()
+    assert meta.ws_cv is meta.cv is opened.return_value
+    opened.assert_called_once_with(_WS, progress=False)
 
 
 def test_the_ocdbt_scales_are_opened_once(monkeypatch):
@@ -189,3 +165,91 @@ def test_the_ocdbt_scales_are_opened_once(monkeypatch):
     assert meta.ws_ocdbt_resolutions == resolutions
     opened.assert_called_once()
     assert opened.call_args.args[:2] == (_WS, "g")
+
+
+# =====================================================================
+# repoint_watershed
+# =====================================================================
+OLD, NEW = "gs://old/seg", "gs://new/seg"
+
+
+@pytest.fixture
+def infos(monkeypatch):
+    """Watershed infos by path, served in place of the bucket: ``ts.KvStore.open`` reads
+    an info, and ``ts.open`` answers the path it was opened at."""
+    by_path = {OLD: {"at": OLD}, NEW: {"at": NEW}}
+
+    def done(value):
+        return SimpleNamespace(result=lambda: value)
+
+    def kvstore(path):
+        info = SimpleNamespace(value=json.dumps(by_path[path]))
+        return done(SimpleNamespace(read=lambda _key: done(info)))
+
+    stub = SimpleNamespace(
+        KvStore=SimpleNamespace(open=kvstore), open=lambda spec: done(spec["kvstore"])
+    )
+    monkeypatch.setattr(meta_module, "ts", stub)
+    return by_path
+
+
+def _at_old(custom_data) -> ChunkedGraphMeta:
+    return ChunkedGraphMeta(GraphConfig(ID="g"), DataSource(WATERSHED=OLD), custom_data)
+
+
+def test_repoint_reads_the_new_watershed(infos):
+    meta = _at_old({})
+    assert meta.ws_info == {"at": OLD}
+    assert meta.repoint_watershed(NEW) is meta
+    assert meta.data_source.WATERSHED == NEW
+    assert meta.ws_info == {"at": NEW}
+
+
+def test_repoint_reopens_what_the_old_watershed_fed(infos, monkeypatch):
+    """A volume or store opened at the old watershed does not outlive the repoint."""
+    monkeypatch.setattr("cloudvolume.CloudVolume", lambda path, progress: path)
+    meta = _at_old({})
+    assert (meta.ws_cv, meta.ws_ts) == (OLD, OLD)
+    meta.repoint_watershed(NEW)
+    assert (meta.ws_cv, meta.ws_ts) == (NEW, NEW)
+
+
+def test_repoint_keeps_meshes_where_they_resolved(infos):
+    mm = MeshMeta(_at_old({"mesh": {"dir": "graphene_meshes"}}).repoint_watershed(NEW))
+    assert mm.initial_path == f"{OLD}/graphene_meshes/initial"
+    assert mm.dynamic_path == f"{OLD}/graphene_meshes/dynamic"
+
+
+def test_repoint_keeps_the_old_watershed_grid_keys(infos):
+    infos[OLD] = {
+        "mesh_metadata": {"uniform_draco_grid_size": 7.0, "max_meshed_layer": 9}
+    }
+    infos[NEW] = {"mesh_metadata": {"max_meshed_layer": 3}}
+    meta = _at_old({"mesh": {"dir": "graphene_meshes", "max_meshed_layer": 5}})
+    client = MeshMeta(meta.repoint_watershed(NEW)).client_metadata
+    assert client["uniform_draco_grid_size"] == 7.0
+    assert client["max_meshed_layer"] == 5
+
+
+@pytest.mark.parametrize("custom_data", [{"READ_ONLY": True}, {"mesh": {"mip": 2}}])
+def test_repoint_of_a_table_without_meshes_keeps_its_custom_data(infos, custom_data):
+    meta = _at_old(dict(custom_data)).repoint_watershed(NEW)
+    assert meta.custom_data == custom_data
+
+
+def test_repoint_reopens_the_segmentation_store_at_the_new_watershed(monkeypatch):
+    """OCDBT settings and handles read after a repoint come from the new watershed."""
+    populate = {OLD: {"populate_layer": 3}, NEW: {"populate_layer": 5}}
+    monkeypatch.setattr(meta_module, "read_populate_meta", populate.get)
+    monkeypatch.setattr(meta_module, "fork_exists", lambda ws, graph_id: True)
+    monkeypatch.setattr(meta_module, "ensure_fork_synced", lambda ws, graph_id: False)
+    monkeypatch.setattr(
+        meta_module,
+        "get_seg_source_and_destination_ocdbt",
+        lambda ws, graph_id, config: ([], [ws], [config.populate_layer]),
+    )
+    meta = _at_old({"ocdbt_config": {"enabled": True}})
+    assert meta.ws_ocdbt_scales == [OLD]
+    meta.repoint_watershed(NEW)
+    assert meta.ocdbt_config.populate_layer == 5
+    assert (meta.ws_ocdbt_scales, meta.ws_ocdbt_resolutions) == ([NEW], [5])
