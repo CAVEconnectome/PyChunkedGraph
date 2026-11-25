@@ -108,6 +108,22 @@ class TestCustomData:
         meta = ChunkedGraphMeta(GraphConfig(ID="g"), DataSource(), custom)
         assert meta.ocdbt_seg is True and meta.sv_split_threshold == 3
 
+    @pytest.mark.parametrize(
+        "custom, enabled",
+        [
+            ({"ocdbt_config": {"enabled": False}}, False),
+            ({"seg": {"ocdbt": False}}, False),
+            ({}, True),
+        ],
+    )
+    def test_a_stored_flag_beats_the_populate_marker(
+        self, monkeypatch, custom, enabled
+    ):
+        """A table that stores none takes the marker's."""
+        marker = {"enabled": True}
+        monkeypatch.setattr(meta_module, "read_populate_meta", lambda ws: marker)
+        assert _meta(custom_data=custom).ocdbt_seg is enabled
+
     def test_a_graph_given_none_has_its_own(self):
         _meta().custom_data["split_bounding_offset"] = (1, 1, 1)
         assert _meta().custom_data == {}
