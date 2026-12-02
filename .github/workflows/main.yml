@@ -32,7 +32,7 @@ jobs:
       - name: Run tests with coverage
         run: |
           docker run --name pcg-tests seunglab/pychunkedgraph:${{ github.sha }} \
-            /bin/sh -c "pytest --cov-config .coveragerc --cov=pychunkedgraph --cov-report=xml:/app/coverage.xml ./pychunkedgraph/tests"
+            /bin/sh -c "PCG_TEST_BACKENDS=all pytest -n auto --cov-config .coveragerc --cov=pychunkedgraph --cov-report=xml:/app/coverage.xml ./pychunkedgraph/tests"
 
       - name: Copy coverage report from container
         if: always()

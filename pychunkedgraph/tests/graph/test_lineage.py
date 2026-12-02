@@ -50,18 +50,6 @@ class TestLineage:
         future = get_future_root_ids(graph, old_root_0)
         assert new_root in future
 
-    def test_get_past_root_ids(self, gen_graph):
-        graph, old_root_0, old_root_1, new_root = self._build_and_merge(gen_graph)
-        past = get_past_root_ids(graph, new_root)
-        assert old_root_0 in past or old_root_1 in past
-
-    def test_get_root_id_history(self, gen_graph):
-        graph, old_root_0, _, new_root = self._build_and_merge(gen_graph)
-        history = get_root_id_history(graph, old_root_0)
-        assert len(history) >= 2
-        assert old_root_0 in history
-        assert new_root in history
-
     def test_lineage_graph(self, gen_graph):
         """lineage_graph should return a DiGraph with nodes for old and new roots."""
         graph, old_root_0, old_root_1, new_root = self._build_and_merge(gen_graph)

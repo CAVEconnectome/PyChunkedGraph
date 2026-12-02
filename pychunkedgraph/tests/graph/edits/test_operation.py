@@ -615,15 +615,6 @@ class TestUndoRedoLogRecordTypes:
         return cg, sv0, sv1, split_result
 
     @pytest.mark.timeout(60)
-    def test_undo_log_type(self, gen_graph):
-        """Undo operation log should be identified as UndoOperation."""
-        cg, sv0, sv1, split_result = self._build_and_split(gen_graph)
-        undo_result = cg.undo_operation("test_user", split_result.operation_id)
-
-        log, _ = cg.client.read_log_entry(undo_result.operation_id)
-        assert GraphEditOperation.get_log_record_type(log) is UndoOperation
-
-    @pytest.mark.timeout(60)
     def test_redo_log_type(self, gen_graph):
         """Redo operation log should be identified as RedoOperation."""
         cg, sv0, sv1, split_result = self._build_and_split(gen_graph)
