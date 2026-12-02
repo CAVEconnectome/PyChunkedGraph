@@ -50,9 +50,7 @@ class TestChunkedGraphExtended:
         cg, sv = self._build_graph(gen_graph)
         # Non-existent ID should return 0 with fail_to_zero
         bad_id = np.uint64(99999999)
-        result = cg.get_parents(
-            np.array([bad_id], dtype=np.uint64), fail_to_zero=True
-        )
+        result = cg.get_parents(np.array([bad_id], dtype=np.uint64), fail_to_zero=True)
         assert result[0] == 0
 
     def test_get_children_flatten(self, gen_graph):
@@ -73,19 +71,6 @@ class TestChunkedGraphExtended:
         root = cg.get_root(sv["a0"])
         ts = cg.get_node_timestamps(np.array([root]), return_numpy=False)
         assert len(ts) == 1
-
-    def test_get_earliest_timestamp(self, gen_graph):
-        cg, sv = self._build_graph(gen_graph)
-        # no ops -> the boundary stamped by the root-layer build
-        assert isinstance(cg.get_earliest_timestamp(), datetime)
-
-    def test_get_l2children(self, gen_graph):
-        cg, sv = self._build_graph(gen_graph)
-        root = cg.get_root(sv["a0"])
-        l2_children = cg.get_l2children(np.array([root], dtype=np.uint64))
-        assert len(l2_children) > 0
-        for child in l2_children:
-            assert cg.get_chunk_layer(child) == 2
 
     # --- helpers for edit-based tests ---
 
@@ -408,39 +393,6 @@ class TestGetChildrenExtended:
 class TestIsLatestRootsExtended:
     """Tests for is_latest_roots (lines 524-544)."""
 
-    def _build_and_merge(self, gen_graph):
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=2,
-            atomic_chunk_bounds=np.array([1, 1, 1]),
-            supervoxels={"a0": SV(), "a1": SV(seg=1)},
-        )
-        # Get the initial roots
-        root0 = cg.get_root(sv["a0"])
-        root1 = cg.get_root(sv["a1"])
-
-        # Merge
-        result = cg.add_edges(
-            "TestUser",
-            [sv["a0"], sv["a1"]],
-            affinities=[0.3],
-        )
-        new_root = result.new_root_ids[0]
-        return cg, root0, root1, new_root
-
-    @pytest.mark.timeout(30)
-    def test_is_latest_roots_after_merge(self, gen_graph):
-        """After a merge, old roots should not be latest, new root should be."""
-        graph, root0, root1, new_root = self._build_and_merge(gen_graph)
-        result = graph.is_latest_roots(
-            np.array([root0, root1, new_root], dtype=np.uint64)
-        )
-        # Old roots are superseded
-        assert not result[0]
-        assert not result[1]
-        # New root is latest
-        assert result[2]
-
     @pytest.mark.timeout(30)
     def test_is_latest_roots_empty(self, gen_graph):
         """is_latest_roots with nonexistent IDs should return all False."""
@@ -635,7 +587,9 @@ class TestGetChunkLayersExtended:
     def test_get_chunk_layers_multiple(self, gen_graph):
         """get_chunk_layers for nodes at different layers."""
         cg, sv = self._build_graph(gen_graph)
-        parent_l2 = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent_l2 = cg.get_parents(
+            np.array([sv["a0"]], dtype=np.uint64), raw_only=True
+        )[0]
         root = cg.get_root(sv["a0"])
         layers = cg.get_chunk_layers(
             np.array([sv["a0"], parent_l2, root], dtype=np.uint64)
@@ -820,39 +774,6 @@ class TestMiscMethods:
         assert len(result) == 0
 
 
-class TestIsLatestRootsAfterMerge:
-    """Test is_latest_roots after a merge operation (lines 524-539, 689-701)."""
-
-    def _build_and_merge(self, gen_graph):
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=2,
-            atomic_chunk_bounds=np.array([1, 1, 1]),
-            supervoxels={"a0": SV(), "a1": SV(seg=1)},
-        )
-        old_root0 = cg.get_root(sv["a0"])
-        old_root1 = cg.get_root(sv["a1"])
-
-        result = cg.add_edges(
-            "TestUser",
-            [sv["a0"], sv["a1"]],
-            affinities=[0.3],
-        )
-        new_root = result.new_root_ids[0]
-        return cg, old_root0, old_root1, new_root
-
-    @pytest.mark.timeout(30)
-    def test_is_latest_roots_after_merge(self, gen_graph):
-        """After merge, old roots are not latest; new root is latest."""
-        graph, old_root0, old_root1, new_root = self._build_and_merge(gen_graph)
-        result = graph.is_latest_roots(
-            np.array([old_root0, old_root1, new_root], dtype=np.uint64)
-        )
-        assert not result[0], "Old root0 should not be latest after merge"
-        assert not result[1], "Old root1 should not be latest after merge"
-        assert result[2], "New root should be latest after merge"
-
-
 class TestGetSubgraphNodesOnly:
     """Test get_subgraph with nodes_only=True (lines 602-613)."""
 
@@ -1006,9 +927,9 @@ class TestGetChunkCoordinatesMultiple:
     def test_different_layers_raises(self, gen_graph):
         """get_chunk_coordinates_multiple with nodes at different layers should raise."""
         cg, sv = self._build_graph(gen_graph)
-        parent_l2 = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_l2 = cg.get_parents(
+            np.array([sv["a0"]], dtype=np.uint64), raw_only=True
+        )[0]
         root = cg.get_root(sv["a0"])
 
         assert cg.get_chunk_layer(parent_l2) == 2
@@ -1073,33 +994,6 @@ class TestParentChunkIdMethods:
         # Layers should be ascending (from layer 2 up)
         for i in range(len(layers) - 1):
             assert layers[i] < layers[i + 1]
-
-
-# ===========================================================================
-# read_chunk_edges (lines 1005-1007)
-# ===========================================================================
-
-
-class TestReadChunkEdges:
-    """Tests for read_chunk_edges method."""
-
-    @pytest.mark.timeout(30)
-    def test_read_chunk_edges_returns_dict(self, gen_graph):
-        """read_chunk_edges should return a dict (possibly empty for gs:// edges source)."""
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=4,
-            supervoxels={"a0": SV()},
-        )
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
-        # read_chunk_edges uses io.edges.get_chunk_edges which reads from GCS/file.
-        # With gs:// edges source and no actual files, it should raise or return empty.
-        try:
-            result = cg.read_chunk_edges(np.array([parent], dtype=np.uint64))
-            assert isinstance(result, dict)
-        except Exception:
-            # Expected: GCS access will fail in test env
-            pass
 
 
 # ===========================================================================

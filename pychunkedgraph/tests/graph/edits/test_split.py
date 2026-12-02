@@ -40,27 +40,17 @@ class TestGraphSplit:
 
         # verify new state
         assert len(new_root_ids) == 2
-        assert cg.get_root(sv["a0"]) != cg.get_root(
-            sv["a1"]
-        )
-        leaves = np.unique(
-            cg.get_subgraph(
-                [cg.get_root(sv["a0"])], leaves_only=True
-            )
-        )
+        assert cg.get_root(sv["a0"]) != cg.get_root(sv["a1"])
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["a0"])], leaves_only=True))
         assert len(leaves) == 1 and sv["a0"] in leaves
-        leaves = np.unique(
-            cg.get_subgraph(
-                [cg.get_root(sv["a1"])], leaves_only=True
-            )
-        )
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["a1"])], leaves_only=True))
         assert len(leaves) == 1 and sv["a1"] in leaves
 
         # verify old state
         cg.cache = None
-        assert cg.get_root(
-            sv["a0"], time_stamp=fake_ts
-        ) == cg.get_root(sv["a1"], time_stamp=fake_ts)
+        assert cg.get_root(sv["a0"], time_stamp=fake_ts) == cg.get_root(
+            sv["a1"], time_stamp=fake_ts
+        )
         leaves = np.unique(
             cg.get_subgraph(
                 [cg.get_root(sv["a0"], time_stamp=fake_ts)],
@@ -127,26 +117,16 @@ class TestGraphSplit:
 
         # verify new state
         assert len(new_root_ids) == 2
-        assert cg.get_root(sv["a0"]) != cg.get_root(
-            sv["b"]
-        )
-        leaves = np.unique(
-            cg.get_subgraph(
-                [cg.get_root(sv["a0"])], leaves_only=True
-            )
-        )
+        assert cg.get_root(sv["a0"]) != cg.get_root(sv["b"])
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["a0"])], leaves_only=True))
         assert len(leaves) == 1 and sv["a0"] in leaves
-        leaves = np.unique(
-            cg.get_subgraph(
-                [cg.get_root(sv["b"])], leaves_only=True
-            )
-        )
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["b"])], leaves_only=True))
         assert len(leaves) == 1 and sv["b"] in leaves
 
         # verify old state
-        assert cg.get_root(
-            sv["a0"], time_stamp=fake_ts
-        ) == cg.get_root(sv["b"], time_stamp=fake_ts)
+        assert cg.get_root(sv["a0"], time_stamp=fake_ts) == cg.get_root(
+            sv["b"], time_stamp=fake_ts
+        )
         leaves = np.unique(
             cg.get_subgraph(
                 [cg.get_root(sv["a0"], time_stamp=fake_ts)],
@@ -181,12 +161,8 @@ class TestGraphSplit:
             timestamp=fake_ts,
         )
 
-        assert cg.get_root(sv["b0"]) == cg.get_root(
-            sv["b1"]
-        )
-        assert cg.get_root(sv["b0"]) == cg.get_root(
-            sv["c"]
-        )
+        assert cg.get_root(sv["b0"]) == cg.get_root(sv["b1"])
+        assert cg.get_root(sv["b0"]) == cg.get_root(sv["c"])
 
         new_root_ids = cg.remove_edges(
             "Jane Doe",
@@ -206,12 +182,8 @@ class TestGraphSplit:
 
         # verify new state
         assert len(new_root_ids) == 2
-        assert cg.get_root(sv["b0"]) != cg.get_root(
-            sv["b1"]
-        )
-        assert cg.get_root(sv["b0"]) == cg.get_root(
-            sv["c"]
-        )
+        assert cg.get_root(sv["b0"]) != cg.get_root(sv["b1"])
+        assert cg.get_root(sv["b0"]) == cg.get_root(sv["c"])
 
         assert len(get_latest_roots(cg)) == 2
         assert len(get_latest_roots(cg, fake_ts)) == 1
@@ -248,12 +220,8 @@ class TestGraphSplit:
             timestamp=fake_ts,
         )
 
-        assert cg.get_root(sv["b0"]) == cg.get_root(
-            sv["b1"]
-        )
-        assert cg.get_root(sv["b0"]) == cg.get_root(
-            sv["c0"]
-        )
+        assert cg.get_root(sv["b0"]) == cg.get_root(sv["b1"])
+        assert cg.get_root(sv["b0"]) == cg.get_root(sv["c0"])
 
         new_root_ids = cg.remove_edges(
             "Jane Doe",
@@ -351,9 +319,7 @@ class TestGraphSplit:
         assert len(leaves) == 3
 
         # verify old state
-        old_root_id = cg.get_root(
-            sv["a0"], time_stamp=fake_ts
-        )
+        old_root_id = cg.get_root(sv["a0"], time_stamp=fake_ts)
         assert new_root_ids[0] != old_root_id
         assert len(get_latest_roots(cg)) == 1
         assert len(get_latest_roots(cg, fake_ts)) == 1
@@ -396,9 +362,7 @@ class TestGraphSplit:
         assert len(leaves) == 3
 
         # verify old state
-        old_root_id = cg.get_root(
-            sv["a0"], time_stamp=fake_ts
-        )
+        old_root_id = cg.get_root(sv["a0"], time_stamp=fake_ts)
         assert new_root_ids[0] != old_root_id
         assert len(get_latest_roots(cg)) == 1
         assert len(get_latest_roots(cg, fake_ts)) == 1
@@ -492,12 +456,8 @@ class TestGraphSplit:
         ).new_root_ids
 
         assert len(new_roots) == 2
-        assert cg.get_root(sv["d"]) == cg.get_root(
-            sv["c"]
-        )
-        assert cg.get_root(sv["a0"]) == cg.get_root(
-            sv["a0"]
-        )
+        assert cg.get_root(sv["d"]) == cg.get_root(sv["c"])
+        assert cg.get_root(sv["a0"]) == cg.get_root(sv["a0"])
 
 
 class TestGraphSplitSkipConnections:

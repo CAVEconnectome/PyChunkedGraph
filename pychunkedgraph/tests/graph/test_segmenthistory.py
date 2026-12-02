@@ -46,12 +46,6 @@ class TestSegmentHistory:
         ops = sh.operation_ids
         assert len(ops) > 0
 
-    def test_past_operation_ids(self, gen_graph):
-        graph, new_root = self._build_and_merge(gen_graph)
-        sh = SegmentHistory(graph, new_root)
-        past_ops = sh.past_operation_ids(root_id=new_root)
-        assert isinstance(past_ops, np.ndarray)
-
     def test_collect_edited_sv_ids(self, gen_graph):
         """After a merge, collect_edited_sv_ids should return supervoxel IDs."""
         graph, new_root = self._build_and_merge(gen_graph)

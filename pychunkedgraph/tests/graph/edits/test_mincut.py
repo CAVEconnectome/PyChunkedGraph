@@ -45,13 +45,9 @@ class TestGraphMinCut:
         # verify new state
         assert len(new_root_ids) == 2
         assert cg.get_root(sv["a0"]) != cg.get_root(sv["b"])
-        leaves = np.unique(
-            cg.get_subgraph([cg.get_root(sv["a0"])], leaves_only=True)
-        )
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["a0"])], leaves_only=True))
         assert len(leaves) == 1 and sv["a0"] in leaves
-        leaves = np.unique(
-            cg.get_subgraph([cg.get_root(sv["b"])], leaves_only=True)
-        )
+        leaves = np.unique(cg.get_subgraph([cg.get_root(sv["b"])], leaves_only=True))
         assert len(leaves) == 1 and sv["b"] in leaves
 
     @pytest.mark.timeout(30)

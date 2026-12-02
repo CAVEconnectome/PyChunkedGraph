@@ -1,3 +1,4 @@
+import os
 from contextlib import ExitStack
 from datetime import timedelta
 from functools import partial
@@ -5,6 +6,7 @@ from functools import partial
 import numpy as np
 import pytest
 
+from kvdbclient_testing import BackendHarness
 from kvdbclient_testing import backends as _backend_harnesses
 
 from ..graph.chunkedgraph import ChunkedGraph
@@ -20,13 +22,55 @@ from .helpers import (
 # Skip the old monolithic test file if it still exists (e.g., during branch transitions)
 collect_ignore = ["test_uncategorized.py"]
 
-# Backends are discovered from KVDbClient; a new backend there is tested with no change here.
-_HARNESSES = {h.name: h for h in _backend_harnesses()}
+#: Names the backends a run tests: `all`, or backend names joined by commas.
+BACKENDS_ENV = "PCG_TEST_BACKENDS"
+#: The one backend a run tests when the variable is unset: production's.
+DEFAULT_BACKEND = "bigtable"
+
+
+def selected_harnesses(
+    harnesses: dict[str, BackendHarness], wanted: str | None
+) -> dict[str, BackendHarness]:
+    """The harnesses a run tests, by name, for the selection `wanted`: none or empty is
+    the default backend, `all` every one. A name no backend has is a usage error."""
+    wanted = wanted or DEFAULT_BACKEND
+    if wanted == "all":
+        return dict(harnesses)
+    names = [name.strip() for name in wanted.split(",")]
+    unknown = sorted(set(names) - set(harnesses))
+    if unknown:
+        raise pytest.UsageError(
+            f"{BACKENDS_ENV} names no backend {unknown}; known: {sorted(harnesses)}"
+        )
+    return {name: harnesses[name] for name in names}
+
+
+def running_instance(name: str, instances: dict[str, object]) -> object:
+    """The local instance of the selected backend `name`. A selected backend with none
+    fails its test, never skips it, so a green run always ran what it selected."""
+    if name not in instances:
+        pytest.fail(
+            f"backend {name!r} is selected and has no local instance here;"
+            f" {BACKENDS_ENV} can name another"
+        )
+    return instances[name]
+
+
+# Backends are discovered from KVDbClient; a new one there is tested with no change here,
+# by every run that sets `PCG_TEST_BACKENDS=all`.
+_HARNESSES = selected_harnesses(
+    {h.name: h for h in _backend_harnesses()}, os.environ.get(BACKENDS_ENV)
+)
+
+
+def pytest_report_header() -> str:
+    """Name the backends under test at the top of every run's output."""
+    return f"backends under test: {', '.join(_HARNESSES)} ({BACKENDS_ENV})"
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _backend_servers():
-    """Start every available backend's local instance once for the session."""
+    """Start the local instance of each selected backend that has one, once a session."""
     with ExitStack() as stack:
         handles = {}
         for name, harness in _HARNESSES.items():
@@ -38,10 +82,8 @@ def _backend_servers():
 @pytest.fixture(scope="function", params=list(_HARNESSES))
 def gen_graph(request, _backend_servers):
     name = request.param
-    if name not in _backend_servers:
-        pytest.skip(f"backend {name!r} unavailable in this environment")
     harness = _HARNESSES[name]
-    handle = _backend_servers[name]
+    handle = running_instance(name, _backend_servers)
 
     def _cgraph(request, n_layers=10, atomic_chunk_bounds: np.ndarray = np.array([])):
         config = {

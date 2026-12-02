@@ -3,7 +3,6 @@
 Tests lock acquisition, release, and behavior on operation failure.
 """
 
-
 import numpy as np
 import pytest
 
