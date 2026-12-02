@@ -200,7 +200,7 @@ jsonschema==4.26.0
     #   python-jsonschema-objects
 jsonschema-specifications==2025.9.1
     # via jsonschema
-kvdbclient @ https://github.com/seung-lab/KVDbClient/archive/c528cafd3b291b12ade21bc6433d8f2f724fb53c.zip
+kvdbclient @ https://github.com/seung-lab/KVDbClient/archive/742aa00e03e3c03875a97374e09842a13c4bd65c.zip
     # via
     #   -r requirements.in
     #   cave-pipeline
