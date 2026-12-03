@@ -2,8 +2,8 @@
 
 `init_app` is the only call the app makes. With `PCG_PROFILER_ENABLED` unset it does
 nothing. Set, it wraps the functions `spans.SPANS` names, opens a profiler scope around
-each edit request, and writes the scope's blocks to the diagnostics store once the
-response has been sent, so no answer waits on the bucket.
+each edit request, and queues the scope's blocks for the one thread that writes them,
+gzipped, to the diagnostics store, so no answer waits on the bucket.
 
 All of it is light by construction: a scope never traces allocations, starts one RSS
 sampler thread per request and none per span, and outside an edit request a wrapped
@@ -16,6 +16,8 @@ prints their percentiles, one table per endpoint and status.
 
 import functools
 import os
+import queue
+import threading
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
@@ -252,13 +254,13 @@ def _close(status: int) -> Optional[Timeline]:
 
 
 def _dump(timeline: Timeline, graph_of: Callable) -> None:
-    """Write a timeline beside its graph's meshes; with no such graph open in this
-    process there is no store to write to."""
+    """Write a timeline, gzipped, beside its graph's meshes; with no such graph open in
+    this process there is no store to write to."""
     cg = graph_of(timeline.graph_id)
     if cg is None:
         logger.warning(f"timeline dropped: no graph open for {timeline.graph_id}")
         return
-    diagnostics.put_json(cg, KIND, timeline.name, timeline.payload())
+    diagnostics.put_json(cg, KIND, timeline.name, timeline.payload(), compress=True)
 
 
 def _safely(hook: Callable) -> Callable:
@@ -276,6 +278,36 @@ def _safely(hook: Callable) -> Callable:
     return safe
 
 
+# Timelines waiting for the store. A request only queues its timeline; the one thread
+# a process keeps for it does the write, so no answer waits on the bucket.
+_pending: queue.Queue = queue.Queue()
+_writer: Optional[threading.Thread] = None
+_writer_lock = threading.Lock()
+
+
+def _write_pending() -> None:
+    """Write queued timelines for as long as the process lives."""
+    while True:
+        timeline, graph_of = _pending.get()
+        try:
+            _safely(_dump)(timeline, graph_of)
+        finally:
+            _pending.task_done()
+
+
+def _queue(timeline: Timeline, graph_of: Callable) -> None:
+    """Hand a timeline to the writer thread, starting it when this process has none: a
+    forked worker inherits no thread."""
+    global _writer
+    with _writer_lock:
+        if _writer is None or not _writer.is_alive():
+            _writer = threading.Thread(
+                target=_write_pending, name="pcg-timeline-writer", daemon=True
+            )
+            _writer.start()
+    _pending.put((timeline, graph_of))
+
+
 def init_app(app, graph_of: Callable) -> bool:
     """Time every edit request `app` serves, when the profiler's switch is on.
 
@@ -286,19 +318,17 @@ def init_app(app, graph_of: Callable) -> bool:
         return False
 
     def end(response):
-        """Close an edit's scope; its timeline is written once the response is sent."""
+        """Close an edit's scope and queue its timeline for the writer thread."""
         timeline = _close(response.status_code)
         if timeline is not None:
-            response.call_on_close(
-                functools.partial(_safely(_dump), timeline, graph_of)
-            )
+            _queue(timeline, graph_of)
         return response
 
     def teardown(_error):
         """Close a scope `end` never reached, which an unhandled raise leaves open."""
         timeline = _close(500)
         if timeline is not None:
-            _dump(timeline, graph_of)
+            _queue(timeline, graph_of)
 
     try:
         spans.install()

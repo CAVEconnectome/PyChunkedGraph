@@ -62,14 +62,18 @@ def store_dir(cg, kind: str) -> Optional[str]:
 
 
 @best_effort(lambda: None)
-def put_json(cg, kind: str, name: str, payload: dict[str, object]) -> Optional[str]:
-    """Write one JSON object into the store. Returns its URL, or None when it fails."""
+def put_json(
+    cg, kind: str, name: str, payload: dict[str, object], compress: bool = False
+) -> Optional[str]:
+    """Write one JSON object into the store, gzipped at the fastest level with
+    `compress`; the readers here take either. Returns its URL, or None when it fails."""
     base = store_dir(cg, kind)
     if base is None:
         return None
     from cloudfiles import CloudFiles
 
-    CloudFiles(base).put_json(name, payload)
+    encoding = {"compress": "gzip", "compression_level": 1} if compress else {}
+    CloudFiles(base).put_json(name, payload, **encoding)
     return f"{base}/{name}"
 
 

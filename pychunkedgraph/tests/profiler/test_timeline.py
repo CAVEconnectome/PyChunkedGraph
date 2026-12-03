@@ -1,5 +1,6 @@
 """Tests for pychunkedgraph.profiler.timeline: the request scope and its record."""
 
+import gzip
 import itertools
 import json
 import os
@@ -20,8 +21,14 @@ from ..helpers import SV, build_graph
 
 
 def _stored(tmp_path):
+    """The stored timeline files, once the writer thread has written all it was handed."""
+    timeline._pending.join()
     root = tmp_path / "ws" / "graphene_diagnostics" / "g1" / "timing"
-    return sorted(root.rglob("*.json"))
+    return sorted(root.rglob("*.json.gz"))
+
+
+def _record(path):
+    return json.loads(gzip.decompress(path.read_bytes()))
 
 
 def _graph(tmp_path):
@@ -92,15 +99,23 @@ def app(tmp_path, monkeypatch):
     return app
 
 
-def test_an_edit_leaves_one_timeline_only_once_its_response_has_closed(app, tmp_path):
+def test_an_edit_leaves_one_timeline_written_off_the_requests_thread(
+    app, tmp_path, monkeypatch
+):
+    writers = []
+    dump = timeline._dump
+    monkeypatch.setattr(
+        timeline,
+        "_dump",
+        lambda *args: writers.append(threading.get_ident()) or dump(*args),
+    )
     response = app.test_client().get("/merge/g1")
     assert response.status_code == 200
-    assert _stored(tmp_path) == []
-    response.close()
 
     (path,) = _stored(tmp_path)
-    record = json.loads(path.read_text())
-    assert path.name == "7.json" and path.parent.name == record["started"][:10]
+    assert writers and threading.get_ident() not in writers
+    record = _record(path)
+    assert path.name == "7.json.gz" and path.parent.name == record["started"][:10]
     assert record["endpoint"] == "handle_merge" and record["status"] == 200
     assert record["operation_id"] == 7 and record["graph_id"] == "g1"
     assert [block["path"] for block in record["blocks"]] == ["request.work", "request"]
@@ -142,8 +157,8 @@ def test_a_raising_edit_closes_its_scope_and_is_stored_under_its_operation(
         client.get("/split/g1").close()
 
     (path,) = _stored(tmp_path)
-    record = json.loads(path.read_text())
-    assert path.name == "9.json"
+    record = _record(path)
+    assert path.name == "9.json.gz"
     assert record["status"] == 500 and record["operation_id"] == 9
     assert main.active_scope() is None
 
@@ -161,14 +176,20 @@ def test_a_failing_hook_never_fails_its_request(app, monkeypatch):
     assert main.active_scope() is None
 
 
-def test_a_write_that_raises_at_close_never_reaches_the_server(app, monkeypatch):
+def test_a_write_that_raises_reaches_no_response_and_leaves_the_writer_running(
+    app, tmp_path, monkeypatch
+):
     def store_down(*_):
         raise RuntimeError("store down")
 
+    dump = timeline._dump
     monkeypatch.setattr(timeline, "_dump", store_down)
-    response = app.test_client().get("/merge/g1")
-    response.close()
-    assert response.status_code == 200
+    assert app.test_client().get("/merge/g1").status_code == 200
+    assert _stored(tmp_path) == []
+
+    monkeypatch.setattr(timeline, "_dump", dump)
+    assert app.test_client().get("/merge/g1").status_code == 200
+    assert len(_stored(tmp_path)) == 1
 
 
 def test_with_the_switch_off_nothing_is_installed(monkeypatch):
@@ -232,7 +253,7 @@ def test_a_stored_timeline_reads_back_as_the_record_written(app, tmp_path):
     app.test_client().get("/merge/g1").close()
     (path,) = _stored(tmp_path)
     (read,) = timeline.stored(_graph(tmp_path), path.parent.name)
-    assert read.payload() == json.loads(path.read_text())
+    assert read.payload() == _record(path)
     assert (read.operation_id, read.pid) == (7, os.getpid())
     assert read.name == f"{path.parent.name}/7.json"
 
