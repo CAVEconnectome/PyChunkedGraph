@@ -10,30 +10,24 @@ ARG BASE_IMAGE=python:${PYTHON_VERSION}-slim
 # Stage 1: Conda environment
 ######################################################
 FROM ${BASE_IMAGE} AS conda-deps
-ENV PATH="/root/miniconda3/bin:${PATH}"
+ENV MAMBA_ROOT_PREFIX=/opt/micromamba
 
-RUN apt-get update && apt-get install build-essential wget -y \
-  && wget -q https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-  && bash Miniconda3-latest-Linux-x86_64.sh -b \
-  && rm Miniconda3-latest-Linux-x86_64.sh \
-  && conda config --add channels conda-forge \
-  && conda update -y --override-channels -c conda-forge conda \
-  && conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main \
-  && conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r \
-  && conda install -y --override-channels -c conda-forge conda-pack
+# micromamba is one static binary, so the stage installs no conda distribution.
+RUN apt-get update && apt-get install -y build-essential curl bzip2 \
+  && curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest \
+     | tar -xj -C /usr/local bin/micromamba \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.yml requirements.txt requirements-dev.txt ./
 
+# The environment is created at the path the final stage serves it from, so nothing
+# relocates it, and both package caches are mounts that stay out of the layer.
 # Solve against baseline x86-64. conda picks microarch-optimized builds from the
 # *builder's* cpu (graph-tool ships v1/v3/v4 variants), so an image built on an
 # AVX-512 host raises SIGILL on import wherever it later lands on an older node.
-RUN --mount=type=cache,target=/opt/conda/pkgs \
-    CONDA_OVERRIDE_ARCHSPEC=x86_64 conda env create -n pcg -f requirements.yml
-
-RUN conda-pack -n pcg --ignore-missing-files -o /tmp/env.tar \
-  && mkdir -p /app/venv && cd /app/venv \
-  && tar xf /tmp/env.tar && rm /tmp/env.tar \
-  && /app/venv/bin/conda-unpack
+RUN --mount=type=cache,target=/opt/micromamba/pkgs \
+    --mount=type=cache,target=/root/.cache/pip \
+    CONDA_OVERRIDE_ARCHSPEC=x86_64 micromamba create -y -p /app/venv -f requirements.yml
 
 
 ######################################################

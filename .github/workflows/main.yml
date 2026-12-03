@@ -18,6 +18,10 @@ env:
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
+    env:
+      # A step's `if` cannot read `secrets`, so the job reads it here, once. A run that
+      # holds none, such as a fork's pull request, reads the cache and writes nothing.
+      CACHE_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -30,11 +34,22 @@ jobs:
           key=$(bash build-cache-key.sh)
           echo "ref=$CACHE_REF-$key" >> "$GITHUB_OUTPUT"
 
+      # A failed login leaves the build reading the public cache; its export then fails
+      # and is ignored.
+      - name: Log in to Docker Hub
+        if: env.CACHE_LOGIN == 'true'
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # This job never logs in: it reads the shared cache, which is public, and writes
-      # GitHub's own, which share-build-cache copies to the registry.
+      # The registry is the only cache. An export uploads just the layers the registry
+      # lacks, so a build served from it uploads none; `ignore-error` keeps a registry
+      # failure from failing the tests.
       - name: Build image
         uses: docker/build-push-action@v6
         with:
@@ -44,8 +59,7 @@ jobs:
           cache-from: |
             type=registry,ref=${{ steps.cache.outputs.ref }}
             type=registry,ref=${{ env.CACHE_REF }}
-            type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ env.CACHE_LOGIN == 'true' && format('type=registry,ref={0},mode=max,ignore-error=true', steps.cache.outputs.ref) || '' }}
 
       - name: Run tests with coverage
         run: |
@@ -68,49 +82,3 @@ jobs:
       - name: Cleanup
         if: always()
         run: docker rm pcg-tests || true
-
-  # Copies the build's layers from GitHub's cache to the registry cache every platform
-  # reads, once the tests pass. The Docker Hub login and the export live in this job, so
-  # a bad credential or a registry failure never fails the tests. A run that holds no
-  # credential, such as a fork's pull request, skips every step.
-  share-build-cache:
-    needs: unit-tests
-    runs-on: ubuntu-latest
-    env:
-      # A step's `if` cannot read `secrets`, so the job reads it here, once.
-      CACHE_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
-    steps:
-      - name: Check out code
-        if: env.CACHE_LOGIN == 'true'
-        uses: actions/checkout@v4
-
-      # Computed here again: a job output that holds a secret's value, as this ref holds
-      # the account name, is never passed between jobs.
-      - name: Key the build cache by the requirement files
-        if: env.CACHE_LOGIN == 'true'
-        id: cache
-        run: |
-          key=$(bash build-cache-key.sh)
-          echo "ref=$CACHE_REF-$key" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Docker Hub
-        if: env.CACHE_LOGIN == 'true'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        if: env.CACHE_LOGIN == 'true'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Export the layers to the registry cache
-        if: env.CACHE_LOGIN == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          outputs: type=cacheonly
-          cache-from: |
-            type=registry,ref=${{ steps.cache.outputs.ref }}
-            type=gha
-          cache-to: type=registry,ref=${{ steps.cache.outputs.ref }},mode=max
