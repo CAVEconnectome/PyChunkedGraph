@@ -377,7 +377,7 @@ def handle_merge(table_id, allow_same_segment_merge=False):
     assert len(nodes) == 2
 
     # Call ChunkedGraph
-    cg = app_utils.get_cg(table_id, skip_cache=True)
+    cg = app_utils.get_edit_cg(table_id)
     node_ids = []
     coords = []
     for node in nodes:
@@ -460,7 +460,7 @@ def handle_split(table_id):
     remesh = request.args.get("remesh", True, type=str2bool)
     mincut = request.args.get("mincut", True, type=str2bool)
 
-    cg = app_utils.get_cg(table_id, skip_cache=True)
+    cg = app_utils.get_edit_cg(table_id)
     current_app.logger.debug(data)
     sources, sinks, source_coords, sink_coords = _get_sources_and_sinks(cg, data)
     logger.note(f"split inputs: sources={sources}, sinks={sinks}")
@@ -507,7 +507,7 @@ def handle_undo(table_id):
     current_app.logger.debug(data)
 
     # Call ChunkedGraph
-    cg = app_utils.get_cg(table_id)
+    cg = app_utils.get_edit_cg(table_id)
     operation_id = np.uint64(data["operation_id"])
 
     try:
@@ -540,7 +540,7 @@ def handle_redo(table_id):
     current_app.logger.debug(data)
 
     # Call ChunkedGraph
-    cg = app_utils.get_cg(table_id)
+    cg = app_utils.get_edit_cg(table_id)
     operation_id = np.uint64(data["operation_id"])
 
     try:
@@ -575,7 +575,7 @@ def handle_rollback(table_id):
     )
 
     # Call ChunkedGraph
-    cg = app_utils.get_cg(table_id)
+    cg = app_utils.get_edit_cg(table_id)
     user_operations = all_user_operations(table_id)
     operation_ids = user_operations["operation_id"]
     timestamps = user_operations["timestamp"]

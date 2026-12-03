@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from google.api_core.exceptions import GoogleAPIError
 from flask import current_app, g, jsonify, request
 
+# `cloudvolume.compression` re-exports these functions; importing that package for
+# them costs a worker's first request more than a second.
+from cloudfiles import compression
+
 from pychunkedgraph.logging.log_db import get_log_db
 
 USER_NOT_FOUND = "-1"
@@ -59,8 +63,6 @@ def before_request():
     current_app.request_type = None
     content_encoding = request.headers.get("Content-Encoding", "")
     if "gzip" in content_encoding.lower():
-        from cloudvolume import compression
-
         request.data = compression.decompress(request.data, "gzip")
 
 
@@ -80,8 +82,6 @@ def after_request(response):
         or "Content-Encoding" in response.headers
     ):
         return response
-
-    from cloudvolume import compression
 
     # Level 1: at the default 9, gzip took 0.4 s of a 0.5 s million-id answer,
     # for 9% fewer bytes.
