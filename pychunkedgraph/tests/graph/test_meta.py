@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from pychunkedgraph.graph import chunkedgraph
 from pychunkedgraph.graph import meta as meta_module
 from pychunkedgraph.graph.meta import ChunkedGraphMeta, GraphConfig, DataSource
 from pychunkedgraph.meshing.mesh_meta import MeshMeta
+from pychunkedgraph.meshing.mesh_meta import core as mesh_meta_core
 from pychunkedgraph.tests.helpers import mock_ws_info
 
 
@@ -763,3 +765,29 @@ def test_a_copy_of_a_copy_reads_both_sources_oldest_first(infos):
 def test_a_copy_of_a_table_without_meshes_keeps_its_custom_data(infos, custom_data):
     meta = _meta(dict(custom_data)).for_copied_graph("c")
     assert meta.custom_data == custom_data
+
+
+@pytest.mark.parametrize("prefix", ["", "old_"])
+def test_a_copied_table_saves_its_rewritten_meta_on_first_open(
+    infos, gen_graph, monkeypatch, prefix
+):
+    """Later opens read the meta the first one saved, the time of that open included."""
+    copy = gen_graph(n_layers=4)
+    source_meta = ChunkedGraphMeta(
+        copy.meta.graph_config._replace(ID="source", ID_PREFIX=prefix),
+        DataSource(WATERSHED=OLD),
+        {"mesh": {"dir": "graphene_meshes"}},
+    )
+    copy.update_meta(source_meta, overwrite=True)
+    monkeypatch.setattr(
+        chunkedgraph, "get_client_class", lambda _type: lambda *_, **__: copy.client
+    )
+
+    def open_at(second):
+        clock = SimpleNamespace(time=lambda: second)
+        monkeypatch.setattr(mesh_meta_core, "time", clock)
+        return chunkedgraph.ChunkedGraph(graph_id="test").meta
+
+    first, later = open_at(1000), open_at(2000)
+    assert later.graph_config.ID == "test"
+    assert later.custom_data["mesh"] == first.custom_data["mesh"]

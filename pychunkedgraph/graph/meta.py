@@ -34,8 +34,8 @@ DataSource = namedtuple(
 
 
 _graphconfig_fields = (
-    "ID",  # ID_PREFIX and ID are together used when creating the graph
-    "ID_PREFIX",
+    "ID",
+    "ID_PREFIX",  # never read; kept since a stored meta unpickles by field position
     "CHUNK_SIZE",
     "FANOUT",
     "LAYER_ID_BITS",  # number of bits reserved for layer id
@@ -91,7 +91,7 @@ class ChunkedGraphMeta:
     @property
     def graph_id(self):
         assert self._graph_config.ID is not None, "graph_id required"
-        return self._graph_config.ID_PREFIX + self._graph_config.ID
+        return self._graph_config.ID
 
     @property
     def graph_config(self):

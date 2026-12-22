@@ -61,7 +61,7 @@ class ChunkedGraph:
         ClientClass = get_client_class(client_info.TYPE)
 
         if meta:
-            graph_id = meta.graph_config.ID_PREFIX + meta.graph_config.ID
+            graph_id = meta.graph_config.ID
             _client = ClientClass(
                 graph_id,
                 config=client_info.CONFIG,
@@ -90,7 +90,7 @@ class ChunkedGraph:
 
     @property
     def graph_id(self) -> str:
-        return self.meta.graph_config.ID_PREFIX + self.meta.graph_config.ID
+        return self.meta.graph_config.ID
 
     @property
     def version(self) -> str:
@@ -1056,9 +1056,7 @@ class ChunkedGraph:
         return self.get_chunk_layer(node_id) == self.meta.layer_count
 
     def get_serialized_info(self):
-        return {
-            "graph_id": self.meta.graph_config.ID_PREFIX + self.meta.graph_config.ID
-        }
+        return {"graph_id": self.graph_id}
 
     def get_node_id(
         self,
