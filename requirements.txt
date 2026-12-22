@@ -97,7 +97,6 @@ gevent==23.9.1
     #   task-queue
 google-api-core[grpc]==2.11.1
     # via
-    #   google-api-core
     #   google-cloud-bigtable
     #   google-cloud-core
     #   google-cloud-datastore
@@ -219,7 +218,7 @@ numpy==1.26.0
     #   zmesh
 orderedmultidict==1.0.1
     # via furl
-orjson==3.9.7
+orjson==3.13.0
     # via
     #   cloud-files
     #   task-queue
