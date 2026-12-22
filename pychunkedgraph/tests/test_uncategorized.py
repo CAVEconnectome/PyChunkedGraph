@@ -29,15 +29,19 @@ from ..graph import types
 from ..graph import attributes
 from ..graph import exceptions
 from ..graph import chunkedgraph
+from ..graph import meta as meta_module
 from ..graph.edges import Edges
 from ..graph.utils import basetypes
 from ..graph.misc import get_delta_roots
+from ..graph.client import BackendClientInfo
+from ..graph.client.bigtable import BigTableConfig
 from ..graph.cutting import run_multicut
 from ..graph.lineage import get_root_id_history
 from ..graph.lineage import get_future_root_ids
 from ..graph.utils.serializers import serialize_uint64
 from ..graph.utils.serializers import deserialize_uint64
 from ..ingest.create.abstract_layers import add_layer
+from ..meshing.mesh_meta import core as mesh_meta_core
 from ..pipeline.ingest import setup as setup_mod
 
 
@@ -3518,3 +3522,34 @@ def test_setup_exist_ok_is_idempotent(bigtable_emulator, monkeypatch, tmp_path):
     setup_mod.setup(gid, exist_ok=True, dataset_path=str(dataset))  # re-run: no-op, no raise
     with pytest.raises(ValueError):
         setup_mod.setup(gid, dataset_path=str(dataset))  # without exist_ok, still errors
+
+
+@pytest.mark.parametrize("prefix", ["", "old_"])
+def test_a_copied_table_saves_its_rewritten_meta_on_first_open(
+    gen_graph, monkeypatch, prefix
+):
+    """Later opens read the meta the first one saved, the time of that open included."""
+    monkeypatch.setattr(meta_module, "CloudVolume", lambda path: mock.Mock(info={}))
+    copy = gen_graph(n_layers=4)
+    source_meta = meta_module.ChunkedGraphMeta(
+        copy.meta.graph_config._replace(ID="source", ID_PREFIX=prefix),
+        copy.meta.data_source,
+        {"mesh": {"dir": "graphene_meshes"}},
+    )
+    copy.update_meta(source_meta, overwrite=True)
+    config = BigTableConfig(
+        ADMIN=True,
+        READ_ONLY=False,
+        PROJECT="IGNORE_ENVIRONMENT_PROJECT",
+        INSTANCE="emulated_instance",
+        CREDENTIALS=credentials.AnonymousCredentials(),
+    )
+
+    def open_at(second):
+        monkeypatch.setattr(mesh_meta_core, "time", mock.Mock(time=lambda: second))
+        client_info = BackendClientInfo(CONFIG=config)
+        return chunkedgraph.ChunkedGraph(graph_id="test", client_info=client_info).meta
+
+    first, later = open_at(1000), open_at(2000)
+    assert later.graph_config.ID == "test"
+    assert later.custom_data["mesh"] == first.custom_data["mesh"]

@@ -26,8 +26,8 @@ DataSource = namedtuple(
 
 
 _graphconfig_fields = (
-    "ID",  # ID_PREFIX and ID are together used when creating the graph
-    "ID_PREFIX",
+    "ID",
+    "ID_PREFIX",  # never read; kept since a stored meta unpickles by field position
     "CHUNK_SIZE",
     "FANOUT",
     "LAYER_ID_BITS",  # number of bits reserved for layer id
@@ -288,7 +288,7 @@ class ChunkedGraphMeta:
         self.__init__(
             state["graph_config"], state["data_source"], state.get("custom_data", {})
         )
-        graph_id = self._graph_config.ID_PREFIX + self._graph_config.ID
+        graph_id = self._graph_config.ID
         if graph_id in TEST_WATERSHEDS:
             self._stored = ChunkedGraphMeta(
                 self._graph_config, self._data_source, dict(self._custom_data)
