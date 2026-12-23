@@ -18,7 +18,8 @@ from pychunkedgraph import __version__, get_logger
 
 logger = get_logger(__name__)
 from pychunkedgraph.app import app_utils
-from pychunkedgraph.graph import attributes, cutting, segmenthistory, ChunkedGraph
+from pychunkedgraph.graph import attributes, segmenthistory, ChunkedGraph
+from pychunkedgraph.graph.edits import cutting
 from pychunkedgraph.graph import (
     edges as cg_edges,
 )

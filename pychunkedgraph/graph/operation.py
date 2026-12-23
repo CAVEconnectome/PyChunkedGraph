@@ -18,20 +18,20 @@ from functools import reduce
 import numpy as np
 from pychunkedgraph import get_logger
 
-from . import err_dump
-from . import locks
-from . import edits
-from . import sv_split
+from .edits import err_dump
+from .edits import locks
+from .edits import edits
+from .edits import sv_split
 from . import types
 from .ocdbt import write_seg_chunks
-from .dry_run import is_dry_run
+from .edits.dry_run import is_dry_run
 from pychunkedgraph.graph import attributes
 from .edges import Edges
 from .edges.utils import get_edges_status
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph import serializers
 from .cache import CacheService
-from .cutting import Cut, SvSplitRequired, run_multicut
+from .edits.cutting import Cut, SvSplitRequired, run_multicut
 from .exceptions import PreconditionError
 from .exceptions import PostconditionError
 from .utils.generic import get_bounding_box as get_bbox, assert_same_root

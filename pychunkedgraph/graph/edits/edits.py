@@ -14,17 +14,17 @@ import numpy as np
 from pychunkedgraph import get_logger
 from pychunkedgraph.profiler import HierarchicalProfiler, get_profiler
 
-from . import types
+from .. import types
 from pychunkedgraph.graph import attributes
-from . import cache as cache_utils
-from .edges import get_latest_edges_wrapper, get_new_nodes
-from .edges.utils import concatenate_cross_edge_dicts
-from .edges.utils import merge_cross_edge_dicts
+from .. import cache as cache_utils
+from ..edges import get_latest_edges_wrapper, get_new_nodes
+from ..edges.utils import concatenate_cross_edge_dicts
+from ..edges.utils import merge_cross_edge_dicts
 from pychunkedgraph.graph import basetypes
-from .utils import flatgraph
+from ..utils import flatgraph
 from pychunkedgraph.graph import serializers
-from ..utils.general import in2d
-from ..debug.utils import sanity_check, sanity_check_single
+from ...utils.general import in2d
+from ...debug.utils import sanity_check, sanity_check_single
 
 logger = get_logger(__name__)
 

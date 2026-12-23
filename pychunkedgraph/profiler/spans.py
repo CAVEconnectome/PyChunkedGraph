@@ -51,12 +51,12 @@ _HANDLERS = "pychunkedgraph.app.segmentation.common"
 _UTILS = "pychunkedgraph.app.app_utils"
 _CG = "pychunkedgraph.graph.chunkedgraph:ChunkedGraph"
 _OP = "pychunkedgraph.graph.operation"
-_LOCKS = "pychunkedgraph.graph.locks"
-_EDITS = "pychunkedgraph.graph.edits"
-_PARENTS = "pychunkedgraph.graph.edits:CreateParentNodes"
+_LOCKS = "pychunkedgraph.graph.edits.locks"
+_EDITS = "pychunkedgraph.graph.edits.edits"
+_PARENTS = "pychunkedgraph.graph.edits.edits:CreateParentNodes"
 _STALE = "pychunkedgraph.graph.edges.stale"
-_CUT = "pychunkedgraph.graph.cutting"
-_SV_SPLIT = "pychunkedgraph.graph.sv_split.edits"
+_CUT = "pychunkedgraph.graph.edits.cutting"
+_SV_SPLIT = "pychunkedgraph.graph.edits.sv_split.edits"
 _CACHE = "pychunkedgraph.graph.cache:CacheService"
 
 SPANS: tuple[Span, ...] = (
@@ -146,7 +146,7 @@ SPANS: tuple[Span, ...] = (
     Span("sanity_check", "pychunkedgraph.debug.utils:sanity_check"),
     # Stage 6: the write, and a failure's dump.
     Span("write", f"{_OP}:GraphEditOperation._write", memory=True),
-    Span("err_dump", "pychunkedgraph.graph.err_dump:dump_err_artifact"),
+    Span("err_dump", "pychunkedgraph.graph.edits.err_dump:dump_err_artifact"),
     # Readers, timed under whichever stage calls them.
     Span("get_parents", f"{_CG}.get_parents"),
     Span("get_children", f"{_CG}.get_children"),

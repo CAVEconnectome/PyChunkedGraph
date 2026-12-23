@@ -31,7 +31,7 @@ from pychunkedgraph.app.segmentation.common import _get_sources_and_sinks
 from pychunkedgraph.profiler import HierarchicalProfiler, get_profiler
 from . import edits
 from pychunkedgraph.graph import utils as _utils_pkg
-from pychunkedgraph.graph.dry_run import dry_run_scope
+from pychunkedgraph.graph.edits.dry_run import dry_run_scope
 from pychunkedgraph.graph.operation import Cut, MulticutOperation, SvSplitRequired
 from pychunkedgraph.graph.utils import generic as _utils_generic
 from pychunkedgraph.graph.sv_lookup import utils as _sv_lookup_utils

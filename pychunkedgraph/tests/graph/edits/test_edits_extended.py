@@ -1,11 +1,11 @@
-"""Tests for pychunkedgraph.graph.edits - extended coverage"""
+"""Tests for pychunkedgraph.graph.edits.edits - extended coverage"""
 
 from math import inf
 
 import numpy as np
 import pytest
 
-from pychunkedgraph.graph.edits import flip_ids
+from pychunkedgraph.graph.edits.edits import flip_ids
 from pychunkedgraph.graph import basetypes
 
 from ...helpers import SV, build_graph
@@ -30,7 +30,7 @@ class TestFlipIds:
 
 class TestInitOldHierarchy:
     def test_basic(self, gen_graph):
-        from pychunkedgraph.graph.edits import _init_old_hierarchy
+        from pychunkedgraph.graph.edits.edits import _init_old_hierarchy
 
         cg, sv = build_graph(
             gen_graph,

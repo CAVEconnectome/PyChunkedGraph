@@ -23,8 +23,8 @@ from .utils import (
 )
 from ..graph.chunkedgraph import ChunkedGraph, ChunkedGraphMeta
 from ..graph.ocdbt import OcdbtConfig
-from ..utils.redis import get_redis_connection
-from ..utils.redis import keys as r_keys
+from ..graph.utils.redis import get_redis_connection
+from ..graph.utils.redis import keys as r_keys
 
 logger = get_logger(__name__)
 

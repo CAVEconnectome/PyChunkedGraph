@@ -205,7 +205,7 @@ def get_activated_edges(
     Returns edges that were made active by a merge operation.
     """
     from datetime import timedelta
-    from .edits import merge_preprocess
+    from .edits.edits import merge_preprocess
     from .operation import GraphEditOperation
     from .operation import MergeOperation
     from .utils.generic import get_bounding_box as get_bbox

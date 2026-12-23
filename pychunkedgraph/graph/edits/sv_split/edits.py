@@ -27,13 +27,7 @@ from pychunkedgraph.graph.exceptions import PostconditionError
 from .splitter import get_splitter
 from ._coords import build_coords_by_label
 from .edges import _get_new_edges, add_new_edges, validate_split_edges
-from .state import (
-    ApplyResult,
-    SplitCtx,
-    SplitResult,
-    SvSplitOutcome,
-    SvSplitTask,
-)
+from .state import ApplyResult, SplitCtx, SplitResult, SvSplitOutcome, SvSplitTask
 from pychunkedgraph.graph.utils import get_local_segmentation
 
 if TYPE_CHECKING:

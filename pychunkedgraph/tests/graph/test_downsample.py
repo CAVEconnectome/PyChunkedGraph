@@ -1,4 +1,4 @@
-"""Tests for pychunkedgraph.graph.downsample."""
+"""Tests for pychunkedgraph.graph.ocdbt.downsample."""
 
 import shutil
 import tempfile
@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import tensorstore as ts
 
-from pychunkedgraph.graph import downsample as ds
-from pychunkedgraph.graph.locks import (
+from pychunkedgraph.graph.ocdbt import downsample as ds
+from pychunkedgraph.graph.edits.locks import (
     DownsampleBlockLock,
     _downsample_block_lock_row_key,
 )

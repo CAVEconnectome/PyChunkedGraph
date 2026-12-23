@@ -34,7 +34,7 @@ from ..graph.ocdbt import is_chunk_populated
 from ..graph.chunks.hierarchy import get_children_chunk_coords
 from ..io.edges import get_chunk_edges
 from ..io.components import get_chunk_components
-from ..utils.redis import keys as r_keys, get_redis_connection
+from ..graph.utils.redis import keys as r_keys, get_redis_connection
 from ..utils.general import chunked
 
 _CACHED_IMANAGER = None

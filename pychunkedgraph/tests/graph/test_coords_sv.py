@@ -1,10 +1,10 @@
-"""Tests for pychunkedgraph.graph.sv_split._coords."""
+"""Tests for pychunkedgraph.graph.edits.sv_split._coords."""
 
 import fastremap
 import numpy as np
 from scipy.spatial import cKDTree
 
-from pychunkedgraph.graph.sv_split._coords import build_coords_by_label
+from pychunkedgraph.graph.edits.sv_split._coords import build_coords_by_label
 
 
 def _coord_set(arr):

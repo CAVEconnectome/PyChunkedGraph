@@ -8,11 +8,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pychunkedgraph.graph import cutting, operation
+from pychunkedgraph.graph.edits import cutting
+from pychunkedgraph.graph import operation
 from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
-from pychunkedgraph.graph.sv_split import edits as sv_edits
-from pychunkedgraph.graph.sv_split import splitter
-from pychunkedgraph.graph.sv_split.state import SplitResult
+from pychunkedgraph.graph.edits.sv_split import edits as sv_edits
+from pychunkedgraph.graph.edits.sv_split import splitter
+from pychunkedgraph.graph.edits.sv_split.state import SplitResult
 from pychunkedgraph.profiler import main, spans
 
 from ..helpers import SV, build_graph

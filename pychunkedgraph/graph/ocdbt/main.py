@@ -39,7 +39,7 @@ from pychunkedgraph import get_logger
 
 from .debug import bbox_failure_payload, dump_failure_to_gcs
 from .meta import OcdbtConfig
-from ..dry_run import is_dry_run
+from ..edits.dry_run import is_dry_run
 from .utils import (
     _base_ocdbt_path,
     _ensure_trailing_slash,

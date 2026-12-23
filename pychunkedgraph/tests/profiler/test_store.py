@@ -1,12 +1,12 @@
-"""Tests for pychunkedgraph.utils.diagnostics and the error dump that writes through it."""
+"""Tests for pychunkedgraph.profiler.store and the error dump that writes through it."""
 
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from pychunkedgraph.graph import err_dump
-from pychunkedgraph.utils import diagnostics
+from pychunkedgraph.graph.edits import err_dump
+from pychunkedgraph.profiler import store as diagnostics
 
 
 def _graph(watershed=None, mesh_dir=None):

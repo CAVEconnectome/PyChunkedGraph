@@ -5,9 +5,9 @@ import pickle
 from . import IngestConfig
 from ..graph.meta import ChunkedGraphMeta
 from ..graph.chunkedgraph import ChunkedGraph
-from ..utils.redis import keys as r_keys
-from ..utils.redis import get_rq_queue
-from ..utils.redis import get_redis_connection
+from ..graph.utils.redis import keys as r_keys
+from ..graph.utils.redis import get_rq_queue
+from ..graph.utils.redis import get_redis_connection
 
 
 class IngestionManager:
