@@ -6,32 +6,38 @@ import os
 import time
 from datetime import datetime
 from collections import defaultdict
-from functools import reduce
 from typing import TYPE_CHECKING, List, Tuple
 
 import fastremap
 import numpy as np
 from pykdtree.kdtree import KDTree as cKDTree
 
-from pychunkedgraph import get_logger
-from pychunkedgraph.profiler import get_profiler
-from pychunkedgraph.graph import (
+from .... import get_logger
+from ....profiler import get_profiler
+from ... import (
     attributes,
-    cache as cache_utils,
     basetypes,
+    get_valid_timestamp,
     serializers,
 )
-from pychunkedgraph.graph.chunks.utils import chunks_overlapping_bbox
-from pychunkedgraph.graph.edges import Edges
-from pychunkedgraph.graph.exceptions import PostconditionError
+from ...cache import set_children
+from ...chunks.utils import chunks_overlapping_bbox
+from ...edges.utils import concatenate_edges
+from ...exceptions import PostconditionError
 from .splitter import get_splitter
 from ._coords import build_coords_by_label
 from .edges import _get_new_edges, add_new_edges, validate_split_edges
-from .state import ApplyResult, SplitCtx, SplitResult, SvSplitOutcome, SvSplitTask
-from pychunkedgraph.graph.utils import get_local_segmentation
+from .state import (
+    ApplyResult,
+    SplitCtx,
+    SplitResult,
+    SvSplitOutcome,
+    SvSplitTask,
+)
+from ...utils import get_local_segmentation
 
 if TYPE_CHECKING:
-    from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
+    from ...chunkedgraph import ChunkedGraph
 
 logger = get_logger(__name__)
 
@@ -683,7 +689,7 @@ def _fetch_subgraph_for_edges(cg, root, bbox, parent_ts, _prof):
     t0 = time.time()
     with _prof.profile("subgraph"):
         _, sg_edges_iter = cg.get_subgraph(root, bbox, bbox_is_coordinate=True)
-        edges_ = reduce(lambda x, y: x + y, sg_edges_iter, Edges([], []))
+        edges_ = concatenate_edges(list(sg_edges_iter))
     n_subgraph = len(edges_.get_pairs())
     t_subgraph = time.time() - t0
 
@@ -839,7 +845,11 @@ def _route_edges_and_rows(ctx: SplitCtx, old_new_map, new_id_label_map):
     )
 
     rows0 = copy_parents_and_add_lineage(
-        cg, ctx.operation_id, old_new_map, time_stamp=ctx.time_stamp
+        cg,
+        ctx.operation_id,
+        old_new_map,
+        time_stamp=ctx.time_stamp,
+        parent_ts=ctx.parent_ts,
     )
     rows1 = add_new_edges(cg, edges_tuple, old_new_map, time_stamp=ctx.time_stamp)
     return rows0 + rows1
@@ -914,12 +924,22 @@ def split_supervoxel(
     )
 
 
+def _parent_at(parent_cells: list[object], read_time: datetime = None):
+    """The parent a read at `read_time` returns from `parent_cells`, newest first;
+    the newest with no read time, none when every cell is later."""
+    for cell in parent_cells:
+        if read_time is None or cell.timestamp <= read_time:
+            return cell.value
+    return None
+
+
 def copy_parents_and_add_lineage(
     cg: "ChunkedGraph",
     operation_id: int,
     old_new_map: dict,
     *,
     time_stamp: datetime = None,
+    parent_ts: datetime = None,
 ) -> list:
     """Copy parent pointers from old SVs onto their new-ID fragments
     and write the lineage (FormerIdentity / NewIdentity) + L2 Child
@@ -931,15 +951,23 @@ def copy_parents_and_add_lineage(
     preserve the old cell's timestamp (so pre-op readers still see the
     old hierarchy via the old timestamp).
 
+    `parent_ts` is the edit's read time. The parent each old SV has then, with
+    its new children, is stated to the edit open on `cg` as stored: the edit's
+    readers answer the new fragments from it, and its rows are the caller's to
+    persist.
+
     Returns a list of mutations to be persisted.
     """
     result = []
     parents = set()
+    read_parents = set()
+    read_time = None if parent_ts is None else get_valid_timestamp(parent_ts)
     old_new_map = {k: list(v) for k, v in old_new_map.items()}
     parent_cells_map = cg.client.read_nodes(
         node_ids=list(old_new_map.keys()), properties=attributes.Hierarchy.Parent
     )
     for old_id, new_ids in old_new_map.items():
+        read_parents.add(_parent_at(parent_cells_map[old_id], read_time))
         for new_id in new_ids:
             val_dict = {
                 attributes.Hierarchy.FormerIdentity: np.array(
@@ -955,7 +983,6 @@ def copy_parents_and_add_lineage(
                 )
             )
             for cell in parent_cells_map[old_id]:
-                cache_utils.update(cg.cache.parents_cache, [new_id], cell.value)
                 parents.add(cell.value)
                 result.append(
                     cg.client.mutate_row(
@@ -987,7 +1014,10 @@ def copy_parents_and_add_lineage(
             mask = np.isin(cell.value, list(old_new_map.keys()))
             replace = np.concatenate([old_new_map[x] for x in cell.value[mask]])
             children = np.concatenate([cell.value[~mask], replace])
-            cg.cache.children_cache[parent] = children
+            if parent in read_parents:
+                set_children(
+                    cg, parent, children, time_stamp=cell.timestamp, stored=True
+                )
             result.append(
                 cg.client.mutate_row(
                     serializers.serialize_uint64(parent),

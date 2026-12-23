@@ -35,15 +35,16 @@ from datetime import datetime
 import fastremap
 import numpy as np
 
-from pychunkedgraph import get_logger
-from pychunkedgraph.profiler import get_profiler
-from pychunkedgraph.graph import attributes, basetypes, serializers
-from pychunkedgraph.graph.chunks import utils as chunk_utils
-from pychunkedgraph.graph.exceptions import PostconditionError
+from .... import get_logger
+from ....profiler import get_profiler
+from ... import attributes, basetypes, serializers
+from ...chunks import utils as chunk_utils
+from ...edges.utils import both_ways
+from ...exceptions import PostconditionError
 from pykdtree.kdtree import KDTree as cKDTree
 
 if TYPE_CHECKING:
-    from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
+    from ...chunkedgraph import ChunkedGraph
 
 logger = get_logger(__name__)
 
@@ -389,7 +390,7 @@ def validate_split_edges(edges, affinities, old_new_map, new_id_label_map=None):
 def _edges_to_bidirectional(edges_, affinities_, areas_):
     """Duplicate edges in both directions and map nodes to chunks."""
     return (
-        np.r_[edges_, edges_[:, ::-1]],
+        both_ways(edges_),
         np.r_[affinities_, affinities_],
         np.r_[areas_, areas_],
     )

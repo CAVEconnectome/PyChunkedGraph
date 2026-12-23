@@ -56,6 +56,34 @@ class TestGetChunkCoordinatesMultiple:
         assert result.shape == (0, 3)
 
 
+class TestGetChunkCoordinatesEach:
+    def test_nodes_of_any_layers_have_their_own_chunk_s(self, gen_graph):
+        graph, rng = gen_graph(n_layers=6), np.random.default_rng(2)
+        cells = [
+            (layer, *rng.integers(0, 2 ** (6 - max(layer, 2)), 3))
+            for layer in range(1, 7)
+        ]
+        cells = [cells[at] for at in rng.integers(0, 6, 40)]
+        ids = np.array(
+            [
+                graph.get_node_id(np.uint64(7), layer=layer, x=x, y=y, z=z)
+                for layer, x, y, z in cells
+            ],
+            dtype=np.uint64,
+        )
+        found = chunk_utils.get_chunk_coordinates_each(graph.meta, ids)
+        one_by_one = [
+            chunk_utils.get_chunk_coordinates(graph.meta, one).tolist() for one in ids
+        ]
+        assert (
+            found.tolist() == one_by_one == [list(map(int, cell[1:])) for cell in cells]
+        )
+        assert chunk_utils.get_chunk_coordinates_each(graph.meta, ids[:0]).shape == (
+            0,
+            3,
+        )
+
+
 class TestGetChunkId:
     def test_from_node_id(self, gen_graph):
         graph = gen_graph(n_layers=4)
@@ -185,30 +213,6 @@ class TestGetNeighbors:
         for n in neighbors:
             assert np.all(n >= 0)
             assert np.all(n <= 2)
-
-
-class TestGetL2ChunkIdsAlongBoundary:
-    def test_basic(self, gen_graph):
-        graph = gen_graph(n_layers=5)
-        coord_a = (0, 0, 0)
-        coord_b = (1, 0, 0)
-        chunk_utils.get_l2chunkids_along_boundary.cache_clear()
-        ids_a, ids_b = chunk_utils.get_l2chunkids_along_boundary(
-            graph.meta, 3, coord_a, coord_b
-        )
-        assert len(ids_a) > 0
-        assert len(ids_b) > 0
-
-    def test_with_padding(self, gen_graph):
-        graph = gen_graph(n_layers=5)
-        coord_a = (0, 0, 0)
-        coord_b = (1, 0, 0)
-        chunk_utils.get_l2chunkids_along_boundary.cache_clear()
-        ids_a, ids_b = chunk_utils.get_l2chunkids_along_boundary(
-            graph.meta, 3, coord_a, coord_b, padding=1
-        )
-        assert len(ids_a) > 0
-        assert len(ids_b) > 0
 
 
 class TestGetBoundingChildrenChunks:

@@ -34,9 +34,9 @@ from .manager import IngestionManager
 from ..graph import BackendClientInfo
 from ..graph.meta import ChunkedGraphMeta, DataSource, GraphConfig
 from ..graph.ocdbt import OcdbtConfig
-from ..utils.general import chunked
+from ..graph.utils import chunked
 from ..graph.utils.redis import get_redis_connection
-from ..graph.utils.redis import keys as r_keys
+from .manager import keys as r_keys
 
 logger = get_logger(__name__)
 
@@ -463,7 +463,7 @@ def purge_layer_state(redis, layer: int) -> None:
     """Reset per-layer state so a layer can be re-run from a previous
     layer's backup: drop the RQ queue (deletes jobs too), wipe each RQ
     registry by its own ``.key`` attribute (so we don't hardcode RQ's
-    internal key naming), and clear the pychunkedgraph completion set
+    internal key scheme), and clear the pychunkedgraph completion set
     ``f"{layer}c"``.
     """
     name = f"l{layer}"

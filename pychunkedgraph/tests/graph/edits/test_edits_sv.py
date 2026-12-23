@@ -3,8 +3,11 @@
 import numpy as np
 import pytest
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from pychunkedgraph.graph.edits.sv_split import edits as sv_edits
 from pychunkedgraph.graph.edits.sv_split.edits import (
     _coords_bbox,
     _voxel_crop,
@@ -13,6 +16,10 @@ from pychunkedgraph.graph.edits.sv_split.edits import (
     plan_sv_splits,
 )
 from pychunkedgraph.graph import attributes, basetypes
+from pychunkedgraph.graph.cache import edit_scope, newest_cells, pending_rows
+from kvdbclient.base import NewestCells
+
+from ...helpers import Cell
 
 
 # ============================================================
@@ -149,18 +156,22 @@ class TestParseResults:
 # ============================================================
 # Tests: copy_parents_and_add_lineage
 # ============================================================
-class _FakeCell:
-    """Mimics a bigtable cell with .value and .timestamp."""
+def _stated_parents(cg, node_ids):
+    """Storage answers nothing here: what comes back is what the edit was told."""
+    cells = newest_cells(cg, node_ids, (attributes.Hierarchy.Parent,))
+    return {node_ids[at]: value for at, value in zip(cells.row, cells.values)}
 
-    def __init__(self, value, timestamp=None):
-        self.value = value
-        self.timestamp = timestamp
+
+def _stated_children(cg, node_ids):
+    cells = newest_cells(cg, node_ids, (attributes.Hierarchy.Child,))
+    return {node_ids[at]: value for at, value in zip(cells.row, cells.each())}
 
 
 class TestCopyParentsAndAddLineage:
     def _make_cg(self, parent_cells_map, children_cells_map=None):
 
         cg = MagicMock()
+        cg.client.read_newest.return_value = NewestCells.laid([])
         cg.client.read_nodes.side_effect = lambda node_ids, properties: (
             parent_cells_map
             if properties is attributes.Hierarchy.Parent
@@ -171,8 +182,6 @@ class TestCopyParentsAndAddLineage:
             val_dict,
             kw,
         )
-        cg.cache.parents_cache = {}
-        cg.cache.children_cache = {}
         return cg
 
     def test_single_old_to_two_new(self):
@@ -181,10 +190,10 @@ class TestCopyParentsAndAddLineage:
         new1, new2 = np.uint64(101), np.uint64(102)
         parent = np.uint64(1000)
 
-        parent_cells_map = {old: [_FakeCell(parent, timestamp=42)]}
+        parent_cells_map = {old: [Cell(parent, timestamp=42)]}
         children_cells_map = {
             parent: [
-                _FakeCell(
+                Cell(
                     np.array([old, np.uint64(20)], dtype=basetypes.NODE_ID),
                     timestamp=42,
                 )
@@ -192,9 +201,14 @@ class TestCopyParentsAndAddLineage:
         }
         cg = self._make_cg(parent_cells_map, children_cells_map)
 
-        result = copy_parents_and_add_lineage(
-            cg, operation_id=5, old_new_map={old: {new1, new2}}
-        )
+        with edit_scope(cg):
+            result = copy_parents_and_add_lineage(
+                cg, operation_id=5, old_new_map={old: {new1, new2}}
+            )
+            parents = _stated_parents(cg, [new1, new2])
+            children = _stated_children(cg, [parent])[parent]
+            # the rows are the caller's to persist: the edit writes none of them
+            assert pending_rows(cg) == []
 
         # Should produce mutations:
         # - FormerIdentity + OperationID for each new SV (2)
@@ -202,13 +216,10 @@ class TestCopyParentsAndAddLineage:
         # - NewIdentity on old SV (1)
         # - Updated children on parent (1)
         assert len(result) >= 5
-        # Parent cache should have entries for both new SVs
-        assert new1 in cg.cache.parents_cache or new2 in cg.cache.parents_cache
-        # Children cache should replace old with new1, new2
-        assert parent in cg.cache.children_cache
-        children = cg.cache.children_cache[parent]
-        assert new1 in children or int(new1) in children
-        assert new2 in children or int(new2) in children
+        # The edit reads both new SVs under the parent
+        assert parents == {new1: parent, new2: parent}
+        # and the parent's children with old replaced by new1, new2
+        assert sorted(children.tolist()) == [20, 101, 102]
 
     def test_multiple_old_svs(self):
         """Two old SVs each split into new SVs, sharing the same parent."""
@@ -217,12 +228,12 @@ class TestCopyParentsAndAddLineage:
         parent = np.uint64(1000)
 
         parent_cells_map = {
-            old1: [_FakeCell(parent, timestamp=42)],
-            old2: [_FakeCell(parent, timestamp=42)],
+            old1: [Cell(parent, timestamp=42)],
+            old2: [Cell(parent, timestamp=42)],
         }
         children_cells_map = {
             parent: [
-                _FakeCell(
+                Cell(
                     np.array([old1, old2, np.uint64(30)], dtype=basetypes.NODE_ID),
                     timestamp=42,
                 )
@@ -231,13 +242,14 @@ class TestCopyParentsAndAddLineage:
         cg = self._make_cg(parent_cells_map, children_cells_map)
 
         old_new_map = {old1: {new1, new2}, old2: {new3}}
-        result = copy_parents_and_add_lineage(
-            cg, operation_id=7, old_new_map=old_new_map
-        )
+        with edit_scope(cg):
+            result = copy_parents_and_add_lineage(
+                cg, operation_id=7, old_new_map=old_new_map
+            )
+            children = _stated_children(cg, [parent])[parent]
 
         assert len(result) > 0
         # Children should replace old1 and old2 with new1, new2, new3, keep 30
-        children = cg.cache.children_cache[parent]
         assert np.uint64(30) in children
         for nid in [new1, new2, new3]:
             assert nid in children or int(nid) in children
@@ -245,8 +257,52 @@ class TestCopyParentsAndAddLineage:
     def test_empty_old_new_map(self):
         """Empty map produces no mutations."""
         cg = self._make_cg({})
-        result = copy_parents_and_add_lineage(cg, operation_id=1, old_new_map={})
+        with edit_scope(cg):
+            result = copy_parents_and_add_lineage(cg, operation_id=1, old_new_map={})
         assert len(result) == 0
+
+    def test_edit_reads_the_parent_of_its_read_time(self):
+        """An old SV with two parents over time: the edit reads its new SVs under
+        the parent a read at `parent_ts` returns, the newest with none, and never
+        under an older one; every parent's Child list is still rewritten."""
+        from datetime import datetime, timedelta, timezone
+
+        old, new1 = np.uint64(10), np.uint64(101)
+        first, latest = np.uint64(1000), np.uint64(2000)
+        t_first = datetime(2026, 4, 1, tzinfo=timezone.utc)
+        t_latest = t_first + timedelta(days=2)
+
+        # cells come newest first
+        parent_cells_map = {
+            old: [
+                Cell(latest, timestamp=t_latest),
+                Cell(first, timestamp=t_first),
+            ]
+        }
+        children_cells_map = {
+            first: [Cell(np.array([old], dtype=basetypes.NODE_ID), timestamp=t_first)],
+            latest: [
+                Cell(np.array([old], dtype=basetypes.NODE_ID), timestamp=t_latest)
+            ],
+        }
+        for parent_ts, read_parent in [
+            (None, latest),
+            (t_latest, latest),
+            (t_first + timedelta(days=1), first),
+        ]:
+            cg = self._make_cg(parent_cells_map, children_cells_map)
+            with edit_scope(cg):
+                result = copy_parents_and_add_lineage(
+                    cg, operation_id=3, old_new_map={old: {new1}}, parent_ts=parent_ts
+                )
+                assert _stated_parents(cg, [new1]) == {new1: read_parent}
+                assert set(_stated_children(cg, [first, latest])) == {read_parent}
+            rewritten = [
+                key
+                for key, val_dict, _ in result
+                if attributes.Hierarchy.Child in val_dict
+            ]
+            assert len(rewritten) == 2
 
     def test_operation_id_stored(self):
         """Each new SV mutation includes the operation_id."""
@@ -254,15 +310,16 @@ class TestCopyParentsAndAddLineage:
         new1 = np.uint64(101)
         parent = np.uint64(1000)
 
-        parent_cells_map = {old: [_FakeCell(parent, timestamp=1)]}
+        parent_cells_map = {old: [Cell(parent, timestamp=1)]}
         children_cells_map = {
-            parent: [_FakeCell(np.array([old], dtype=basetypes.NODE_ID), timestamp=1)]
+            parent: [Cell(np.array([old], dtype=basetypes.NODE_ID), timestamp=1)]
         }
         cg = self._make_cg(parent_cells_map, children_cells_map)
 
-        result = copy_parents_and_add_lineage(
-            cg, operation_id=99, old_new_map={old: {new1}}
-        )
+        with edit_scope(cg):
+            result = copy_parents_and_add_lineage(
+                cg, operation_id=99, old_new_map={old: {new1}}
+            )
 
         # Check that mutate_row was called with OperationID=99
         calls = cg.client.mutate_row.call_args_list
@@ -290,19 +347,18 @@ class TestCopyParentsAndAddLineage:
         old_cell_ts = 42  # old cell's timestamp, preserved on Parent/Child copies
         op_ts = datetime(2026, 4, 23, tzinfo=timezone.utc)  # op's logical write time
 
-        parent_cells_map = {old: [_FakeCell(parent, timestamp=old_cell_ts)]}
+        parent_cells_map = {old: [Cell(parent, timestamp=old_cell_ts)]}
         children_cells_map = {
             parent: [
-                _FakeCell(
-                    np.array([old], dtype=basetypes.NODE_ID), timestamp=old_cell_ts
-                )
+                Cell(np.array([old], dtype=basetypes.NODE_ID), timestamp=old_cell_ts)
             ]
         }
         cg = self._make_cg(parent_cells_map, children_cells_map)
 
-        copy_parents_and_add_lineage(
-            cg, operation_id=7, old_new_map={old: {new1}}, time_stamp=op_ts
-        )
+        with edit_scope(cg):
+            copy_parents_and_add_lineage(
+                cg, operation_id=7, old_new_map={old: {new1}}, time_stamp=op_ts
+            )
 
         # Classify each mutate_row call by which column it writes.
         for call in cg.client.mutate_row.call_args_list:
@@ -402,3 +458,15 @@ class TestCoordsBbox:
         np.testing.assert_array_equal(
             tasks[0].bbe, np.array([150 + 64, 250 + 64, 350 + 64])
         )
+
+
+def test_a_parent_every_cell_of_which_is_later_is_none():
+    early, late = (datetime(2026, 1, day, tzinfo=timezone.utc) for day in (1, 3))
+    cells = [
+        SimpleNamespace(value=2, timestamp=late),
+        SimpleNamespace(value=1, timestamp=early),
+    ]
+    between = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    assert sv_edits._parent_at(cells) == 2
+    assert sv_edits._parent_at(cells, between) == 1
+    assert sv_edits._parent_at(cells, early - timedelta(days=1)) is None

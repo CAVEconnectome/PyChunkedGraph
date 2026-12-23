@@ -30,7 +30,8 @@ from .simple_tests import run_all
 from .create.parent_layer import add_parent_chunk
 from ..graph.chunkedgraph import ChunkedGraph
 from ..graph.ocdbt import OcdbtConfig
-from ..graph.utils.redis import get_redis_connection, keys as r_keys
+from ..graph.utils.redis import get_redis_connection
+from .manager import keys as r_keys
 
 group_name = "ingest"
 ingest_cli = AppGroup(group_name)

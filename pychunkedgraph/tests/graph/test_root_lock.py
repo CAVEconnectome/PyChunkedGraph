@@ -3,12 +3,23 @@
 Tests lock acquisition, release, and behavior on operation failure.
 """
 
+import copy
+import threading
+import time
+from types import SimpleNamespace
+
+import networkx as nx
 import numpy as np
 import pytest
 
-from ..helpers import SV, build_graph
-from ...graph import exceptions
+from ..helpers import SV, StorageReads, build_graph, while_written
+from ...graph import attributes, exceptions
+from ...graph.edits import locks
 from ...graph.edits.locks import RootLock
+from ...graph.lineage import lineage_graph
+
+#: An operation id no edit of these tests draws.
+_ANOTHER_EDIT = np.uint64(999_999)
 
 
 class TestRootLock:
@@ -70,3 +81,175 @@ class TestRootLock:
         new_root = cg.get_root(sv["a0"])
         with RootLock(cg, np.array([new_root])) as lock:
             assert lock.lock_acquired
+
+
+class TestWhatALockReads:
+    """The roots that replaced the asked ones are followed, those before them never."""
+
+    @pytest.fixture()
+    def edited(self, gen_graph):
+        """Five supervoxels in a row and one alone: four merged one by one, the row then
+        split in two, one part of it merged on. Returns the graph, its supervoxels and
+        every root it ever had, the oldest first."""
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={
+                name: SV(x=at % 2, seg=at) for at, name in enumerate("abcdef")
+            },
+        )
+        everything = np.array(list(sv.values()), dtype=np.uint64)
+        roots = [np.unique(cg.get_roots(everything))]
+        for one, other in ("ab", "bc", "cd"):
+            pair = [sv[one], sv[other]]
+            roots.append(cg.add_edges("user", pair, affinities=[0.3]).new_root_ids)
+        parts = dict(source_ids=sv["b"], sink_ids=sv["c"], mincut=False)
+        roots.append(cg.remove_edges("user", **parts).new_root_ids)
+        roots.append(
+            cg.add_edges("user", [sv["d"], sv["e"]], affinities=[0.3]).new_root_ids
+        )
+        return cg, sv, np.concatenate(roots).astype(np.uint64)
+
+    @pytest.mark.timeout(60)
+    def test_no_root_its_roots_came_from_is_read(self, edited, monkeypatch):
+        """A merge of an object with a history and one as old as the graph asks storage
+        for neither's former roots, however many edits lie between the two."""
+        cg, sv, roots = edited
+        asked = np.unique(cg.get_roots(np.array([sv["e"], sv["f"]], dtype=np.uint64)))
+        assert asked.size == 2
+        reads = StorageReads(monkeypatch, cg.client)
+        with RootLock(cg, asked) as lock:
+            assert sorted(lock.locked_root_ids) == asked.tolist()
+        assert reads.asked[None] & set(roots.tolist()) == set(asked.tolist())
+
+    @pytest.mark.timeout(60)
+    def test_each_root_leads_to_every_one_after_it(self, edited):
+        """As the whole lineage has them, split and merged, none for a live root."""
+        cg, _, roots = edited
+        whole = lineage_graph(cg, roots)
+        after = locks._replaced_by(cg, roots)
+        assert {int(root): sorted(after[root]) for root in roots} == {
+            int(root): sorted(nx.descendants(whole, root)) for root in roots
+        }
+        live = set(roots[cg.is_latest_roots(roots)].tolist())
+        assert {int(root) for root in roots if not after[root].size} == live
+        assert 1 < len(live) < roots.size
+
+    @pytest.mark.timeout(60)
+    def test_the_lock_of_a_write_finds_them_itself_when_not_told(self, edited):
+        """Handed no successors, it locks for good what replaced a root it was given."""
+        cg, sv, _ = edited
+        root = cg.get_root(sv["a"])
+        assert cg.client.lock_root(root, _ANOTHER_EDIT)
+        with locks.IndefiniteRootLock(cg, _ANOTHER_EDIT, root) as lock:
+            assert lock.acquired and list(lock.root_ids) == [root]
+            assert not lock.future_root_ids_d[root].size
+
+
+class TestATreeHalfWritten:
+    """A new root has a row once its whole tree has landed, and no edit locks one before."""
+
+    @pytest.fixture()
+    def graph(self, gen_graph):
+        """Two chunks with one edge between them, a supervoxel alone in the second, and a
+        second graph object on them."""
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={"a": SV(), "b": SV(x=1), "c": SV(x=1, seg=1)},
+            edges=[("a", "b", 0.5)],
+        )
+        return cg, copy.copy(cg), sv
+
+    @staticmethod
+    def _split(cg, one: int, other: int):
+        return cg.remove_edges("user", source_ids=one, sink_ids=other, mincut=False)
+
+    @pytest.mark.timeout(60)
+    def test_an_edit_waits_for_the_root_an_edit_still_writes(self, graph, monkeypatch):
+        """It climbs to the new root, waits as for a root held, drops what it read, and
+        goes on once the root's row is there."""
+        cg, reader, sv = graph
+        waits, seen, ended = [], [], threading.Event()
+
+        def merge():
+            seen.append(reader.get_root(sv["b"]))
+            reader.add_edges("other", [sv["b"], sv["c"]], affinities=[0.3])
+
+        def waited(seconds):
+            waits.append(seconds)
+            ended.wait(20)
+
+        monkeypatch.setattr(locks, "time", SimpleNamespace(sleep=waited))
+        other = threading.Thread(target=merge)
+
+        def begin():
+            other.start()
+            while not waits and other.is_alive():
+                time.sleep(0.01)
+
+        while_written(monkeypatch, cg.client, begin)
+        made = self._split(cg, sv["a"], sv["b"])
+        ended.set()
+        other.join(30)
+        assert seen[0] in made.new_root_ids and waits == [0.5]
+        root = cg.get_root(sv["b"])
+        assert root == cg.get_root(sv["c"]) != cg.get_root(sv["a"])
+        assert root not in made.new_root_ids
+
+    @pytest.mark.timeout(60)
+    def test_no_edit_locks_a_root_whose_write_died(self, graph, monkeypatch):
+        cg, reader, sv = graph
+
+        def die():
+            raise RuntimeError("the process is gone")
+
+        while_written(monkeypatch, cg.client, die)
+        with pytest.raises(RuntimeError, match="gone"):
+            self._split(cg, sv["a"], sv["b"])
+        waits = []
+        monkeypatch.setattr(locks, "time", SimpleNamespace(sleep=waits.append))
+        root = reader.get_root(sv["b"])
+        assert not reader.is_latest_roots(np.array([root], dtype=np.uint64)).any()
+        with pytest.raises(exceptions.LockingError, match="not finished writing"):
+            reader.add_edges("other", [sv["b"], sv["c"]], affinities=[0.3])
+        assert len(waits) == 6 and reader.get_root(sv["b"]) == root
+
+    @pytest.mark.timeout(60)
+    def test_no_edit_locks_in_a_root_s_place_one_still_written(
+        self, graph, monkeypatch
+    ):
+        """The old root says which replaced it a moment before their own rows are there."""
+        cg, reader, sv = graph
+        former, refused = cg.get_root(sv["a"]), []
+
+        def lock():
+            with pytest.raises(exceptions.LockingError, match="that replaced these"):
+                with RootLock(reader, np.array([former])):
+                    pass
+            refused.append(former)
+
+        while_written(monkeypatch, cg.client, lock, landed=[former])
+        made = self._split(cg, sv["a"], sv["b"])
+        assert refused == [former]
+        for root in made.new_root_ids:
+            assert cg.client.lock_root(root, _ANOTHER_EDIT)
+
+    @pytest.mark.timeout(60)
+    def test_a_last_write_that_fails_reads_as_one_not_ended(self, graph, monkeypatch):
+        """Some of its rows are in storage, the log row's among them, and no new root's:
+        the operation reads as unfinished, as it is, and its object stays closed."""
+        cg, _, sv = graph
+        former, number = cg.get_root(sv["a"]), 1
+
+        def fail():
+            raise ConnectionError("the storage server is gone")
+
+        while_written(monkeypatch, cg.client, fail, landed=[number])
+        with pytest.raises(ConnectionError):
+            self._split(cg, sv["a"], sv["b"])
+        assert cg.id_client.get_max_operation_id() == number
+        log, _ = cg.client.read_log_entry(number)
+        started = attributes.OperationLogs.StatusCodes.WRITE_STARTED
+        assert log[attributes.OperationLogs.Status] == started.value
+        assert not cg.client.lock_root(former, _ANOTHER_EDIT)

@@ -1,8 +1,8 @@
 from typing import Dict, Iterable
 
 import numpy as np
-from cloudfiles import CloudFiles
 
+from . import store
 from .protobuf.chunkComponents_pb2 import ChunkComponentsMsg
 from ..graph import basetypes
 
@@ -37,21 +37,15 @@ def put_chunk_components(components_dir, components, chunk_coord) -> None:
     # filename format - components_x_y_z.serliazation
     components_message = serialize(components)
     filename = f"components_{'_'.join(str(coord) for coord in chunk_coord)}.proto"
-    cf = CloudFiles(components_dir)
-    cf.put(
-        filename,
-        content=components_message.SerializeToString(),
-        compress=None,
-        cache_control="no-cache",
-    )
+    content = components_message.SerializeToString()
+    store.kept_store(components_dir).write(filename, content).result()
 
 
 def get_chunk_components(components_dir, chunk_coord) -> Dict:
     # filename format - components_x_y_z.serliazation
     filename = f"components_{'_'.join(str(coord) for coord in chunk_coord)}.proto"
 
-    cf = CloudFiles(components_dir)
-    content = cf.get(filename)
+    content = store.kept_store(components_dir).read(filename).result().value
     if not content:
         return {}
     components_message = ChunkComponentsMsg()

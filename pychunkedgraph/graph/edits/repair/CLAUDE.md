@@ -1,0 +1,337 @@
+# Repair module: the details
+
+[How to use this file](#how-to-use-this-file) · [Where does each part live](#where-does-each-part-live) · [How does an edit reach a repair run](#how-does-an-edit-reach-a-repair-run) · [What does the gate hold](#what-does-the-gate-hold) · [What does the gate cost](#what-does-the-gate-cost) · [What can the gate still miss](#what-can-the-gate-still-miss) · [How does the proof work](#how-does-the-proof-work) · [How does each repair work](#how-does-each-repair-work) · [What does each finding kind mean](#what-does-each-finding-kind-mean) · [What does a tree hold](#what-does-a-tree-hold) · [What does an edit meet](#what-does-an-edit-meet) · [Which causes are verified](#which-causes-are-verified) · [What was checked and is no cause](#what-was-checked-and-is-no-cause) · [How is a suspected cause verified](#how-is-a-suspected-cause-verified) · [What was tried and removed](#what-was-tried-and-removed) · [Which rules bind a change here](#which-rules-bind-a-change-here)
+
+### How to use this file
+- `README.md` beside it is for people and stays high level: every function, mechanism and number belongs here.
+- A change to a repair updates both files in the same change.
+- New ID, old ID, stale node, partner, cx edge and the other words here mean what `README.md`'s word table says, the edit code's own terms.
+- The gate's cost and what it can still miss live here alone; `README.md` says them at a high level and points here.
+
+### Where does each part live
+| part | where |
+|---|---|
+| the switch `GATED`; what the gate works out beside the build, `ahead`; the first run's entry `gate`, which times both; the gate itself, `check_edit` | `gate.py` |
+| the check of the tree along the edit's path, `read_tree` and `judge`, and its rules, `lineage` and `detached` among them; the stored nodes behind a cx edge only a new node holds, `lone_holders`; the judging of stored trees along a path, `judge_stored`, and what a repair's rounds ask once, `Asked`; the damage behind a supervoxel two level 2 nodes list, `listed_twice_damage` | `check.py` |
+| the checks of the rows an edit writes, and their entry `check_writes` | `writes.py` |
+| what a repair's rounds have met, `Met`; the judging of every tree involved, `judge_involved`, and how far it reads, `_Reach`; the sort `sort_findings` and its sets `_SURE_AS_READ` and `_SURE_ON_UNJOINED` | `judging.py` |
+| the damaged nodes, `_damaged`; their corrections of storage, `_correct`; the retry's rebuild, `repair_edit` | `rebuild.py` |
+| where the trees' own rows say a parent is wrong, `rejoined`, and which replaced level 2 nodes to drop, `held_elsewhere` | `rejoin.py` |
+| the root flag, the log texts | `state.py` |
+| the proof `_unjoined` and `_apart`, the false-edge test `unbacked` and the supervoxel edges it counts, `Evidence`, the edit's `unresolved` for stale resolution, `unresolved_damage`, and `refuse_left_out` | `proof.py` |
+| the resolution of stale cx edges | `../../edges/stale.py` |
+| the layer test `active_pairs` | `../../edges/utils.py` |
+| the rebuild's grouping, its layer 2 pass's `_refuse_unbacked`, `_checked`, `CreateParentNodes.facts`, and what a repair has of the rebuild: `held`, `dropped`, the kept children `_left_children` brings in, and `_repaired_lineage_rows`; a split's check of the cx edges it would drop, `_refuse_dropped` | `../edits.py` |
+| the strict first run, the judging and the retry: `execute`, `_repeatable`, `_apply_scoped`, `_rerun`, `_judge_held`, `_rebuilt`, `_fail_damaged`; the log row's times, `_timing_row`; the `gate` and `ahead` it hands the edit functions, and `check_edit` a repair's run | `../../operation.py` |
+| the pairs the open edit adds: `state_added`, `added_pairs`; a repair's corrections of storage, which every read of the edit answers at the edit's read time or later, `correct_parent` and `correct_children`; `Rows` | `../../cache.py` |
+| `Damage`, `Finding`, `Repair` | `records.py` |
+| `DamagedHierarchy` | `exceptions.py` |
+| `ListedTwice`, which a reader of level 2 nodes raises on a supervoxel two of them list | `../../exceptions.py`, raised in `../../edges/utils.py` and `../../chunkedgraph.py` |
+| the edges a multicut chooses from, past such nodes, `local_graph` | `../cutting.py` |
+| `EditFacts` | `../edits.py` |
+
+- It takes nothing from `pychunkedgraph/replay`.
+- `../edits.py` imports only `records.py`, `exceptions.py` and `proof.py` from here, which import nothing else of repair, and `../../edges/stale.py` nothing: `add_edges` and `remove_edges` take the gate as `check`, a required keyword, and `operation.py` passes them `gate`.
+- `gate.py` imports `check.py` and `writes.py`, and neither imports it.
+- `rebuild.py` imports `CreateParentNodes` from `../edits.py`, `Scope` from `judging.py` and `rejoin.py`, none of which imports it; `operation.py` imports it and `judging.py`, and `gate.py`.
+- `Repair.scope` holds the `judging.Scope` opaque, so `records.py` imports nothing else of repair.
+
+### How does an edit reach a repair run
+1. `execute` runs the edit's first run through `_apply_scoped` with no `Repair`: strict, it raises on any damage, inside an edit scope, so nothing of it is written.
+2. Inside the edit the rebuild runs. Beside it, in turns with its reads, `gate.ahead` begins what the gate judges that nothing the rebuild makes can change: the walk below the old path's children, `walk_ahead`, and the evidence of the partners the rebuild can write. The rebuild's layer 2 pass first asks `unbacked`, through `_refuse_unbacked`, of every current cx partner of the new level 2 IDs, then `_checked`: `check_new_nodes`, whose failure is a `FAILED_CHECK` finding, then the edit function's `check`, `gate`, which does nothing with `GATED` off and else runs and times `check_edit`: `read_tree` along the path of the edit's new nodes and `judge` on that tree, then `check_writes` on the rows the edit writes.
+3. A first run that raises nothing returns and is written.
+4. A `DamagedHierarchy` goes to `_rerun`, which marks the locked roots `INVALID` and dumps it; an edit `_repeatable` refuses, any with `GATED` off, a dry run, stitch mode or one that wrote a supervoxel split, fails there.
+5. Otherwise `_rerun` renews the locks, or in a replay, `privileged_mode`, asks `RootLock.hold` whether its operation's write left the roots locked for good, drops every row the request kept, `forget`, and repairs in rounds, `_REPAIR_ROUNDS`, 6, at most. Each round's judging is `_judge_held`: its `judge_involved` judges every tree under the roots judged so far, at first the locked roots, along a path: the level 2 nodes the edit replaces, the nodes of what the runs met, `Met`, and each node these lead to, a finding's, a lister of one or a stale node, with the live root of each finding's node, until none is new; a later round goes on from where the last one's judging ended. Damage off it is left to the edit that meets it.
+6. `sort_findings` splits the findings into sure and unsure; any unsure one, or no sure one, fails the edit with no further repair, in any round.
+7. `RootLock.hold` locks the roots involved it does not hold in one `lock_roots` call; one refused raises `LockingError`. With any newly held, `_judge_held` drops the kept rows and what `Met.asked` holds, and judges and sorts again, until none is left. A path node, `Scope.path`, whose newest children cell is of the edit's time or later then raises `LockingError`. The roots newly held join those of earlier rounds.
+8. The round runs `_apply_scoped` with `Repair(retry=True)` holding the scope, its findings the sure ones, and in `beside` every root locked beyond the edit's own so far; each operation's `_apply` then calls `_rebuilt`, which runs `repair_edit` in place of `add_edges` or `remove_edges`.
+9. A round's run the gate passes is written: its log row holds `repair_text`, and `_repaired_lineage_rows` marks each root it replaced `REPAIRED`.
+10. A round's run raising `DamagedHierarchy` starts the next round when `records.unmet` keeps a finding of it, one holding a node outside the run's new IDs that no met finding of its kind and layer holds, and each kept finding is of a kind in `judging.PROVABLE`; the kept findings join those met, whole. A new finding of any other kind, such as `DETACHED`, ends the rounds on that raise, since no sort proves it. `_apply_scoped` lets that raise out undumped; a round another follows dumps nothing, and `_rerun` dumps and logs the ending round's raise once, an operation having one dump object.
+11. Each failure from step 4 on goes to `_fail_damaged`: a raise with no finding not met before, any other raise, and the last round's among them. The log row holds `failure_text` of the last round's `Repair`, and the edit's own roots read `REPAIR_ATTEMPTED` once a round's `Repair` exists.
+
+- The first run never repairs: `_apply_scoped` tells the retry from it by `Repair.retry`.
+- `DamagedHierarchy.made` holds the raising run's new IDs, which `check_edit` states; `stored_findings()` leaves out a finding holding only those, so a first run's `LINEAGE` on its own nodes blocks no repair, and `DamagedHierarchy.level2`, the stored level 2 nodes the run was replacing, leads the judging to what is behind it.
+- A `ListedTwice` any run raises becomes a `DamagedHierarchy` in `_apply_scoped`, once the edit's scope has ended: `listed_twice_damage` asks storage which of its nodes an edit replaced, but of none the run made, which has no row there, and makes one `STALE_NODE` finding of them. With none replaced it goes on as an error, and no repair runs.
+- A multicut meets one before its first run checks anything, where `local_graph` reads its box. That run works its cut out on the level 2 nodes the supervoxels' own parent cells name, states those the cut touches by `state_level2`, so the judging reads along them, and raises it; a retry makes the same cut. With a supervoxel split still to make it raises first, since no retry can repeat that write.
+- `DamagedHierarchy.created` holds every ID the raising run created, which `_apply_scoped` records on any damage raise; only `_rerun` reads it, through `records.unmet`, to tell a stored node from a discarded run's.
+- `Met.judged` is asked of a round's last judging alone, so judging again for a lock is not taken for a round that found nothing new.
+- Stitch mode runs `check_new_nodes` alone: no tree check, no `check_writes` and no retry.
+- No edit calls `sanity_check`; it stays in `debug/utils.py` for debugging, and `LISTED_TWICE` finds what it found.
+
+### What does the gate hold
+| part | what it judges | how it reads |
+|---|---|---|
+| `check_new_nodes` and the rebuild's asserts | the states they name | the graph's readers, inside the edit |
+| `judge`, the check along the edit's path | the tree under the new roots, each node classed by the path of the edit's new nodes: path, a new node or an ancestor of one; frontier, a child a path node lists; deep, the rest. Path and frontier nodes by every rule of `check.py`; `listed_twice` on each child listed twice that a path or frontier node lists, whatever its own class; a deep node by `partners_apart` and `partners_elsewhere` alone, in its cx rows at or above its frontier layer, `spread_from`, the rows through which its damage can spread into a new node; `groups_apart` on path and frontier parents, a frontier parent's deep children joined by their rows one layer below it, which `needed` keeps; `no_supervoxel_edge` on each level 2 node with a cx edge cell in the write set: the partners `run` rewrites and the new level 2 IDs its layer 2 pass restates, active edges only, its removed edges left out; in a retry, `detached` on what the replaced trees held below the path they were judged along | `read_tree`: at most four reads a level, path and frontier nodes apart from deep ones, each split at level 2; path and frontier nodes every column, deep nodes their children and their cx edge columns from the level's lowest `needed` up, no parent cell, with `keep=False`; each deep row below its node's `needed` dropped before any rule, but every cx cell the edit wrote, `write_set`'s, kept whatever its node's class; the newest cells, the edit's laid over storage by `newest_cells`, for the columns asked alone |
+| `check_writes` | every cell `CreateParentNodes.run` changed, or owes, against storage and `EditFacts` | `write_set` for the cells `run` changed; the old IDs' stored rows with `stored=True`, which in a retry answer the repair's corrections |
+
+- The gate judges what `CreateParentNodes.run` does, its layer 2 pass included.
+  - The level 2 rebuild before `run` is not its to judge: a cell only it wrote, a new level 2 ID's children, its supervoxels' parent cells or its cx edges, is no finding.
+  - `run`'s layer 2 pass tests a new level 2 ID's current cx edges itself, by `unbacked`, before any parent lifts them: `_refuse_unbacked` fails the run on a partner no active supervoxel edge leads to.
+  - A split's new level 2 IDs hold only what its active pairs give them, so its level 2 step asks the same of the old ones, before it makes a node: `_refuse_dropped` fails the run on a cx edge the split would leave out with none of its pairs cut, a stale partner's read as one to each node now in its place.
+    - Such a one is false, or a wrong parent over one of its ends makes its pairs read inactive; left out in silence, it would leave in two an object the split did not cut there.
+  - Stale resolution tells the nodes of its object a stale partner stood for whose supervoxel edge reads inactive, `Unresolved.APART`: `unresolved_damage` fails the run on them as `PARTNER_APART`, which else would go without a word.
+    - `_left_apart` says which those are: the level 2 node over the far end at that partner's own time held the node back, and one of the two words was a level 2 node. One above level 2 also lies over nodes that only touch, and two such words can meet over a pair that never was an edge.
+  - Where an edit made a level 2 node anew while a true pair read inactive, neither end holds the edge but the node across, by the node replaced. So a split's level 2 step, and a repair's, ask it of the nodes across each inactive pair of the nodes they make anew: `refuse_left_out` fails the run on what `left_out` finds.
+  - In a retry `run` starts from `before_run`, the `written_rows` taken once the level 2 nodes are remade, so the nodes above them the repair makes are judged as `run`'s.
+- The write set, `write_set`, is the cells `run` changed, found by when they were written, never by their node's kind.
+  - `CreateParentNodes.run` takes `written_rows` before its first statement and keeps it, `_before_run`: the level 2 rebuild's cells.
+  - `write_set` keeps a cell of `written_rows` only when that snapshot holds no cell at its node, time stamp and column, or holds another value there, arrays compared by value.
+  - A cell `run` restates is judged whole, a name the rebuild copied into it included; a new level 2 ID's cx edges at a layer are judged exactly when `run` restated them there.
+  - `check_edit` computes it once and hands it to `read_tree`, `judge`, which passes it to `no_supervoxel_edge`, and `check_writes`.
+- `EditFacts` is the gate's one record of the edit, built once at the start of `_checked` by `CreateParentNodes.facts`: `parent_ts`, `time_stamp`, `joins_roots`, `replaced`, `new_roots`, `former_roots`, `removed`, `before_run`, and in a retry `repaired` and `held`.
+  - `replaced` holds every old ID, from each edited level 2 node up to its old root: the set `CreateParentNodes.__init__` builds from `_old_hierarchy_d` for `Staleness`.
+  - `held` holds the cut of the judged trees below their path, each path node at level 2 and each other child a path node lists, with the root it was under; a plain edit holds none.
+- `check_edit` reads through the edit's read cache: a row the run read whole is not read again.
+  - A row the cache lacks is storage's, read whole and kept, but a deep node's, kept nowhere.
+  - The edit record answers the cells the edit states and those a retry's repair corrected: the gate sees storage, as the run first read it and that repair corrected it, overlaid by the write.
+- A finding of `check_writes` fails the run like any other, and `sort_findings` counts its kind unsure, so the edit fails with no repair.
+
+| rule | kind | holds the edit to |
+|---|---|---|
+| `replacement` | `REPLACEMENT` | the new IDs above level 2 list, once each and in their parent's chunk, the stored children of the old IDs above level 2, less the old IDs, whose stored parent is that old ID and that it does not drop, and the new IDs below the new roots; every such new ID lists a child; each new root is a new ID at the top layer |
+| `root_lineage` | `ROOT_LINEAGE` | the former roots the lineage is written from, `EditFacts.former_roots`, are exactly the old roots the old IDs climb to; `root_lineage_rows` writes the lineage cells outside the edit's rows, so none is read back |
+| `cx_edges_written` | `CROSS_EDGE_WRITE` | cx edges in the write set on a new ID, a new level 2 ID's included, name no old ID; those on any other node, a partner, name an old ID only beside a new ID |
+| `lineage` | `LINEAGE` | every new level 2 ID climbs to a new root and every new root has one under it; in a retry it also starts at each new node listing no new node, roots included |
+| `detached` | `DETACHED` | in a retry, each node a replaced tree held, per `held`, sits in the new trees, is replaced, or climbs to a live root the edit leaves alone, each Parent step confirmed by the parent's Child cell |
+
+- On a partner, a cx edge resting on removed edges alone is `NO_SUPERVOXEL_EDGE`: `no_supervoxel_edge` leaves the removed edges out of its evidence.
+  - On a new level 2 ID the layer 2 pass meets such a cx edge first, in `_refuse_unbacked`: `unbacked` leaves them out for both.
+- A node listed twice, a child outside its chunk and a child another parent holds are refused first by `LISTED_TWICE`, `PLACEMENT` and `KEPT_SIBLING`; `replacement` holds them too.
+
+### What does the gate cost
+| part | what it reads | in which edits |
+|---|---|---|
+| `read_tree` | at most four keyed reads a level of the tree under the new roots, two when the level holds one layer: parent, children and every cx edge column of its path and frontier nodes, children and the cx edge columns from the level's lowest `needed` up of its deep nodes, newest cells only; a deep node only within `SHELL` level 2 chunks of a face of its frontier chunk, or listed by a path or frontier node, or under no frontier node, the rest entered unread; then the fill, a request a pass, reads the Child cell alone of each unread node whose region holds a partner a kept row names; a row the client's read cache keeps is cut from it, so a row the edit read before is not read again; a deep row it lacks is read once with those columns alone and not kept, `keep=False`. What lies below the path was read beside the rebuild: `_Walk.takes` tells whether that walk is this one, any node met twice making it read all itself, and `join` reads again only what the edit states, those nodes' parents and its cx cells | every edit but stitch mode |
+| `no_supervoxel_edge` | through `unbacked`, the pairs `Evidence` counts for every level 2 node with a cx edge cell in the write set, each node's worked out once an edit, beside the rebuild: one read of its chunk's edge file, all but the in-chunk edges, and a root read one layer above for each edge's ends; then one climb of every active edge's far end to the highest cx partner, by `_led_to` | every edit but stitch mode |
+| `_refuse_unbacked` | the new level 2 IDs' stored cx edges, the stale judgement of their partners that `_judge_names_once` already made, then `unbacked` on the current ones as above | every edit but stitch mode |
+| `_refuse_dropped` | the old level 2 IDs' stored cx edges, begun beside the read of their chunks' edges; `unbacked` on the active pairs that read gave; only for a partner no pair leads to, whether it is stale, its resolution, and `unbacked` again on what that gave | every split's first run |
+| `refuse_left_out` | the inactive cross pairs that read gave, and the cx cells of the nodes across, whose rows the activity test read; then the children, a read a level, of the cx partners those hold in a chunk over the near end and not over it now; only for one that did lie over it, the root of both ends and what `_left_apart` reads | every split, and each round of a repair |
+| `partners_elsewhere` | the children of the cx partners outside the tree, in one read, then the edit's `Staleness` for them | every edit but stitch mode |
+| `replacement`, `root_lineage` | the stored children of the old IDs above level 2, then the stored parents of those children and of every old ID; before this scoping, over 1,911 stored edits, a median of 10 rows, 76 at the 90th percentile, 1,450 at most | every edit but stitch mode |
+| `cx_edges_written` | nothing: the write set comes from `written_rows`, and `run` holds one more `written_rows` build in memory, over the level 2 rebuild's cells, from its start | every edit but stitch mode |
+| `detached` | nothing for a plain edit; membership tests over the tree read, then, for the held nodes the new trees do not hold, a climb of at most `layer_count` rounds, each one `get_parents` and one `get_children` | a retry |
+
+- The gate runs inside the edit's request, so its time adds to every edit's: correctness first, then speed.
+  - No rule is dropped: every finding on the edit's path or its frontier, and every deep one that can spread into a new node, still refuses; stored damage deep off the path, which cannot spread, is not the edit's to refuse. Each read is batched.
+  - `_read_classes` reads a level in at most four requests, path and frontier nodes apart from deep ones, each split at level 2; `_read_level` makes each by `newest_cells`, which gives every node's cells as arrays, and asks a deep request only the cx edge columns its nodes keep, with `keep=False` so the read cache holds no partial row, since a deep node's cx columns were most of the whole-tree read's cost.
+  - `no_supervoxel_edge` climbs once for every level 2 node and layer it judges together, however many an edit writes cx edges on.
+- Measured, for the whole-tree gate before the path, by replaying stored edits of a production graph on the gate's build against the build before it:
+  - 1,895 edits: 0.10 s added at the median, 0.35 s at the 90th percentile, 4.1 s at most.
+  - The path's saving is not yet measured.
+- The cost grows with the objects under the new roots; a deep node costs its children and its upper cx columns alone, and one deeper inside its frontier chunk than `SHELL` costs nothing: an edge file joins supervoxels at most one chunk apart, and a farther fake edge is held, lifted, by the frontier row the fill follows.
+- The tree is read along the edit's path on every edit, chosen over the whole-tree read, 63% of edit time on a replay, and over a mark on each root whose tree passed, which reads less but trusts every writer of the table.
+- The repair's `judge_stored` reads its trees along a path as the gate does, and keeps the deep rows, since the path grows as it judges and the tree is read again: the path and its children alone first, `near`, then the tree, then its stale cx partners.
+  - From then on the tree holds a cx row each way between a node and each node now in its stale partner's place, `Asked.named_now`, so `partners_apart` and `rejoined` read an edge to a replaced node, in the tree or out of it, as one both ends hold to the node now there.
+  - It then judges every row its trees keep by `partners_apart`, those of a frontier node's children one layer below it too: they say whether two kept siblings the rebuild regroups are one node.
+
+### What can the gate still miss
+- Out of scope, and never listed here: two edits on one object at once, a lost lock, a write that stops halfway; the gate judges each edit as if it ran alone, and the root lock guards the rest. What keeps a half-written tree from every edit is outside the gate too: `GraphEditOperation._write` lands the roots' own rows last, `RootLock` waits for a root that has none, and a repair that would take a node of one for a node of no live tree fails, `check.settled`.
+
+| case | why it passes |
+|---|---|
+| an edit in stitch mode | `_checked` runs `check_new_nodes` alone |
+| damage in an object no edit touches, or in a part no node of the edited tree holds | nothing scans |
+| stored damage deep in the edited tree that cannot spread into a new node: a deep node's parent cell, placement or cx rows below its frontier layer, a node only deep parents list twice, a deep parent's split group | the gate refuses what the edit writes or spreads; a later edit whose path meets the damage refuses on it and repairs it. `groups_apart` leaves deep parents on the assumption that an edit cannot write their split, which no rule checks |
+| an edge an earlier edit left out at a level 2 node this edit keeps, when a split parts that node, with others, from the node across | the edit writes no cx edge of the node and reads none of its pairs; one it makes anew is asked by `refuse_left_out` |
+| an edge an earlier edit left out that both its ends hold by nodes above level 2, or that neither holds | two such words can meet over a pair that only touches, and with none nothing stored says there was an edge |
+| a fault of the level 2 rebuild in a cell `run` leaves unchanged: a new level 2 ID's children, its supervoxels' parent cells, its own cx edges but one to a current partner no supervoxel edge backs, which `_refuse_unbacked` refuses | that rebuild runs before `run`, outside the gate's scope, and the write set holds only the cells `run` changed |
+| a cell `run` restates to the very value the rebuild wrote, at the same time stamp | it is no change, so out of the write set; storage gets the rebuild's value, which `run` did not change |
+| a partner's cx edge holding an old ID beside a new ID that does not replace it | `cx_edges_written` asks only that some new ID stands beside the old ID |
+| above level 2, a partner's cx edges that its children's cx edges do not hold, or one of theirs that its own lack | `cx_edges_not_lifted` runs on new IDs alone; `partners_apart`, `partners_elsewhere` and `groups_apart` judge only where the IDs its cx edges name sit |
+| a cell written at a wrong time stamp, or a wrong older cell | `write_set` reads each cell's time stamp only to compare it with the snapshot `run` took, and the rules see none; `read_tree` reads the newest cell |
+| the lineage cells, the operation log row and the `Integrity` flag | they are written outside the edit's rows; `root_lineage` checks the former roots the lineage is written from |
+| a plain edit that leaves a level 2 node in no live tree | `detached` reads only a retry's `held`, and a plain edit holds none |
+| a wrong edge file | edge files are the ground truth every rule rests on |
+| the rows of a supervoxel split | the gate was neither designed nor tested for them |
+
+- Passes by design, and is no damage: a partner the neighbour rewrite left holding an old ID.
+  - `partners_elsewhere` leaves a cx partner the edit's `Staleness` calls stale, and a later edit resolves it.
+- A split that removes an edge closing a loop passes with its object whole, repaired or not: a split asks for no separation.
+
+### How does the proof work
+- The one proof: no supervoxel edge joins a supervoxel under one side to one under the other.
+- The proofs run in `sort_findings`, before any lock or build, on the findings whose kind needs one:
+  - `NO_REPLACEMENT` and `NO_CHILD_EDGE` are sure once `_unjoined` returns every partner the finding reports;
+  - `GROUP_APART` is sure once the parent's children make two groups at least by their cx edges, and `_apart` holds for each group against the rest.
+    - `_but_parted` takes out, before the sort, a parent whose children `rejoined` puts in one group, a child left holding nothing, or nothing but what `held_elsewhere` drops, in none, and one `rejoined` empties, when the node that takes its children has them in one group: what parts them, a `PARTNER_APART`, a `LISTED_TWICE` or a `STALE_NODE`, is a finding of its own.
+- `lone_holders` finds the cause of a `CROSS_EDGES_NOT_LIFTED`, a cx edge a new node holds and no child of it does. An edit lifts a kept node's cx edges into its new parent and gives each edge back to the node across; where that one is new too, its own children say the edge is false.
+  - From the kept nodes under the partner whose cx edges lead to the new node it goes down by stored child lists, each node's stale partners replaced as the edit replaces them, to the lowest that still lead there: a node over one of those is made anew with it.
+  - It tells one only with the proof done: at level 2 no active supervoxel edge of the node leads there, so the finding is `NO_SUPERVOXEL_EDGE`; above, where no child holds the edge, `_unjoined` returns every partner, so it is `NO_CHILD_EDGE`. An edge either cannot disprove may be true and the other half lost: nothing is told, and the run fails as it did.
+  - It names stored partners alone: a node the failed run made has no rows, and would be proved apart from anything.
+- `_unjoined(cg, node, partners, parent_ts)` returns the partners no supervoxel edge joins to `node`.
+- `_apart(cg, nodes, others, parent_ts)` says whether none joins two sets of live nodes.
+- `_level2_under` lists every level 2 node under a side, by the children each node lists, a level a pass, with no cap.
+- Both sides are walked whole, and the side with fewer level 2 nodes is read: `node`'s, or `nodes`, on a tie.
+  - `_unjoined` reads the node's side once, against the union of the sides of the partners it is the smaller for.
+- `_far_ends(cg, side, other side)` gives the far ends of the read side's supervoxel edges that can reach the other side.
+  - `_near` picks the side's slab: its level 2 nodes in a chunk within one, on every axis, of a chunk of the other side's level 2 nodes.
+  - `_near` rests on one fact: every edge of a chunk's edge file joins supervoxels of one chunk or of two that share a face.
+  - A slab node is read in full through `_edge_pairs`: its chunk's supervoxel cross edges, active or not, then the pairs the open edit adds, from `added_pairs`.
+  - The rest of the side is read through `_edge_pairs` too, for the nodes `_edited` names: those in a chunk whose row holds a fake edge or an end of a pair the open edit adds, so one reader decides every node's cross edges.
+  - With an empty slab only the nodes `_edited` names are read; with none, no edge file is read, and two sides that touch nowhere are proved apart.
+  - `add_edges` states the open edit's pairs on entry; storage holds them only once the edit is written.
+- `_far_ends` yields the far ends a batch at a time, in the order `_batches` reads the side.
+  - The slab goes first, by whole chunks: those in a chunk of the other side, then those beside one, as `_near` orders them.
+  - Its first read takes `_FIRST_BATCH`, 16, chunks, and each read after it twice as many; the nodes `_edited` names come last.
+  - A batch holds whole chunks, so a supervoxel two level 2 nodes list raises its `ValueError` in one batch, as in a whole read.
+- A proof stops at its first joining edge: one already means not apart, and later batches can only add more.
+  - `_apart` stops at its first batch with an end `_joined` places under the other side.
+  - `_unjoined`'s shared read of `node`'s side stops once every partner it serves has a joining end; a read of a partner's own side stops at its first.
+  - A reader `ValueError` in any batch makes the proof undecided.
+- `_joined` tests each far end against the other side.
+  - A stored node, stale or live, is read by its ancestors at its own creation time, where its subtree is whole.
+  - A new ID of the open edit has no stored time and is read through the parents the edit stated.
+- Undecided, never proved: any edge found, or a reader `ValueError`, raised for a supervoxel two level 2 nodes list.
+- Nothing bounds a proof's time but what it reads: a slab is as wide as the two sides' contact.
+  - A side costs its subtree's rows: at most 1.8 s for the largest root measured, 14,281 level 2 nodes.
+  - The root lock keeps a long run safe: a renewal needs only that the lock cell holds the edit's id and the root has no `NewParent`.
+  - Once another edit has taken the root after the lock's 3 minutes, the write's renewal fails with `LockingError`, and nothing is written.
+- `_reads` owns which side a proof reads: the one with fewer level 2 nodes, the first on a tie.
+- Its limit: the other side's chunks are those of the level 2 nodes its walk lists.
+  - A supervoxel whose parent cells climb under that side through a node it does not list can sit in a chunk the slab leaves out.
+  - That takes a parent cell holding a node that does not list the child, which no verified cause writes; the read side's unlisted nodes go unread too.
+- A supervoxel edge alone never proves a cx edge true: an edge that exists may have been cut, and no node's cx edges store a cut.
+- `_parted` in `rejoin.py` takes a cx edge for true when both ends' cells hold it, `_unjoined` finds a supervoxel edge behind it, and both ends climb to one root.
+  - An edit replaces the level 2 node at each end of a pair it cuts, and so every node over it: of two nodes both current, none of the pairs between them was cut since their cells were written.
+  - The verified causes write a false cx edge at one end alone, or with no supervoxel edge behind it.
+  - Between two roots it is judged false as any other: which objects two roots hold is never changed.
+- Cross edges alone are read, because an in-chunk edge never joins two level 2 nodes.
+  - An edit that joins two level 2 nodes of one chunk makes them one node; one that cuts between them leaves the cut edge in the file between two nodes.
+- No edge now means no edge when the faulty tree was made: edge files never change, and every fake edge ever stored is read.
+- Fake edges, the edges merges add, are in `FakeEdges`, column family 4, which never expires.
+  - Version 2 of the graph kept them in family 3, `FakeEdgesCF3`, which did not expire there; its migration copies every cell to family 4 at its own time stamp.
+  - This version's family 3 expires and holds only a level 2 node's own supervoxel cross edges; no proof reads it.
+- The strict run's resolution of a level 2 node's stale cx partner reads `edge_file_pairs` in `../../edges/utils.py`, the chunk's pairs alone, with no pair the open edit adds; those of the level 2 nodes the edit replaces in a read of their own, since the nodes it made list their supervoxels too.
+
+### How does each repair work
+| what the judging found | what the retry does | where it is decided |
+|---|---|---|
+| a node a sure finding names, inside the trees read | replaces it: a level 2 one over its supervoxels, one above by regrouping the children it keeps | `_damaged_in`, `_remade`, `CreateParentNodes._left_children` |
+| a `STALE_NODE` each of whose supervoxels a live tree holds under another node, by the climb in which each parent lists its child, `listed_root` | drops it from each node listing it | `held_elsewhere`, `_damaged_in` |
+| children two parents of one object hold though a cx edge `_parted` takes for true joins them | the lower of the two parents keeps its child and takes the other's; two of one layer are one node, the one with more children taking the other's; a lower one hangs from a higher it would pass over; and so with the nodes each hung from, up to the first over both; again until `_parted` finds none, since a child that goes under a lower parent can part from another partner | `rejoined`, `_Parents` |
+| a `GROUP_APART` parent | replaces its children in its place, so the parent step regroups them | `_damaged_in` |
+| a `NO_CHILD_EDGE` | replaces the node, and no partner for that finding alone, which says nothing against it | `_damaged` |
+| a child a node lists whose stored parent is another node under a live root | the listing parent drops it and is replaced without it | `_damaged_in`, `_kept` |
+| the same child whose stored parent sits under no live root, or that has none, one live node listing it | keeps it with that listing parent: `_correct` corrects its parent cell to the listing parent, by `correct_parent`, before any old row is read | `_moved_children`, `_correct`, `repair_edit` |
+| a misplaced child, `PLACEMENT` | each node listing it drops it and is replaced without it | `_damaged_in`, `_kept` |
+| a seed above level 2 keeping no child | each node listing it drops it and becomes a seed, until no seed is empty; the empty one's own row is not corrected, since what it held says what a cx edge holding it stood for | `_kept` |
+
+- A seed keeps a child only when the child's stored parent is that seed and the seed does not drop it; a moved child counts as the parent's it goes to.
+- Corrections hold from the edit's read time on: stale resolution reads a replaced node at its own time stamp, where its subtree is whole, and there storage answers as it was.
+- What the repair drops with none in its place, `Seeds.gone`, counts among the nodes the edit replaces, `CreateParentNodes`' `dropped`, so a cx edge holding one is resolved from below as one holding any replaced node.
+- `repair_edit` remakes the level 2 seeds and the level 2 parents of the edit's own supervoxels together.
+  - `_listing` takes their supervoxels; one two of them list goes to its stored parent, else to the first.
+  - `_touching_pairs` reads the pairs with an end among them from the edge files and fake edges of their chunks, `_CHUNKS_A_READ`, 64, chunks a read, past the open edit's memo.
+  - A pair is kept when both its ends have a level 2 node and `active_pairs` holds it active, or it is one the edit adds; a pair the edit cuts is dropped.
+  - `_remade` groups the supervoxels by the kept pairs inside one old node, and by the edit's added pairs inside one chunk; each group is a new level 2 ID.
+  - `_cx` states each new level 2 ID's cx edges at every layer from the kept cross-chunk pairs, so no stored cx edge survives.
+- `CreateParentNodes` then starts from the new level 2 IDs and rebuilds their ancestors as an edit does. Every upper seed and its ancestors are old IDs of it.
+  - At each layer it also brings in the children the old IDs one layer up keep, `_left_children`, those no layer below has put under a new parent: an old ID may have no new node below it, when only kept children are left or its successor below skips above it.
+  - So no node above level 2 is made over a fixed list, and children no cx edge joins come out under nodes of their own.
+  - A new node over kept children alone carries the old identity of the node they were under, for the lineage.
+  - Its siblings are each old parent's children as `_correct` corrected them, by `correct_children`, so a child a listing parent drops is no sibling.
+  - `_kept_by_another_parent` reads a moved child's parent as corrected, its live listing parent, an old ID the edit replaces, so the sibling check does not count the child kept by another parent.
+  - `_repaired_lineage_rows` lets several new roots replace several old ones: each new root's lineage holds the roots above its old nodes as former.
+- `_checked` then runs the gate on the result; the rows are built only after it returns, so a retry that fails writes nothing.
+- `repair_edit` gives the new root over the edit's added pairs first: a merge answers with all its new roots, and a viewer takes the first for the merged object.
+- The retry refuses, nothing written:
+  - a child two live nodes list while its stored parent sits under no live root, `LISTED_TWICE`;
+  - a root that would keep no child;
+  - any finding of the gate on the result, `DETACHED` among them.
+- The judging reads the trees along its path, `read_tree`, again each time the path grows, its rows kept by the request; `get_stale_nodes` once for each path or frontier node; and stale resolution for the cx edges leaving the trees, once each.
+- `_damaged` reads the roots of the stored parents of children another node lists once, through `check.roots_of` and `check.live`.
+- Where that says no live tree holds a child, or `held_elsewhere` that none holds a supervoxel, `check.settled` reads the rows over it again, once: a row missing among them, or another answer, raises `LockingError`. No lock covers such a node, since the root to lock is not known.
+- `Repair` records the live roots beside the edit's own that the rounds so far locked, `beside`, and the roots its round made, `rebuilt`, which the log texts read.
+
+### What does each finding kind mean
+| kind | raised by | repaired |
+|---|---|---|
+| `NO_REPLACEMENT` | the stale resolution above level 2, in the edit and in `judge_stored` | when sure: once `_unjoined` proves every partner it reports unjoined |
+| `NO_SUPERVOXEL_EDGE` | the level 2 stale resolution, in the edit and in `judge_stored`; `_refuse_unbacked` on the new level 2 IDs; `_refuse_dropped` on a split's old ones; `no_supervoxel_edge` on the level 2 nodes with a cx edge cell in the write set; `lone_holders` | sure as read |
+| `NO_CHILD_EDGE` | the stale resolution from a node's children; `lone_holders` | when sure: once `_unjoined` proves every partner it reports unjoined |
+| `KEPT_PARTNER`, `KEPT_SIBLING` | the grouping | sure as read |
+| `STALE_NODE` | `judge_stored`, on path and frontier nodes at level 2; a stale one above leads the path down to it | sure as read |
+| `FAILED_CHECK` | `_checked`, when `check_new_nodes` fails | never |
+| `PARENT_LINK`, `LISTED_TWICE`, `PLACEMENT` | the path check, on path and frontier nodes, `LISTED_TWICE` on a child one of them lists, and `judge_stored`, likewise; `LISTED_TWICE` also `_moved_children` | sure as read; the one `_moved_children` raises fails the retry |
+| `GROUP_APART` | the path check, on path and frontier parents, and `judge_stored`, likewise; a parent sharing a child with another by its own whole list, `own_groups` | when sure: once `_apart` proves its groups apart |
+| `PARTNER_APART`, `PARTNER_ELSEWHERE` | the path check, on path and frontier nodes and a deep node's rows from its frontier layer up, and `judge_stored`, likewise; `PARTNER_APART` also the level 2 stale resolution, and `refuse_left_out` | sure as read |
+| `CROSS_EDGES_NOT_LIFTED` | the path check, on new IDs | never; of the first run it is left out of the sort, as every kind no sort proves, and its stored nodes lead the judging; `lone_holders` tells the stored nodes behind it |
+| `LINEAGE` | the path check | never; left out of the sort when it names only the first run's new IDs |
+| `DETACHED` | the path check, in a retry | never: it fails the retry |
+| `REPLACEMENT`, `ROOT_LINEAGE`, `CROSS_EDGE_WRITE` | `check_writes` | never |
+
+- Sure as read: two stored rows contradict each other; a cx partner in another tree, kept apart, or kept by another parent shares no node one layer above the edge's layer with its node, so no active pair backs the edge.
+- One unsure finding fails the whole edit, sure ones beside it included.
+
+### What does a tree hold
+- Two kinds of fact: a node's cx edges at each layer, and a parent link, kept in the child's parent cell and in the parent's child cell.
+- A node's cx edges at a layer hold its cx partners there; a cx edge is a node and one cx partner.
+- The grouping follows from the cx edges: the nodes a layer's cx edges connect share a parent.
+- A wrong tree holds a wrong cx edge, a wrong link, or a grouping its cx edges do not give.
+
+### What does an edit meet
+| state | the edit fails with |
+|---|---|
+| a node's cx edges hold a cx partner it has no edge to | "Edge not found" |
+| a node is listed by two parents | "inconsistent hierarchy": a partner has another parent |
+| a child's parent cell holds a stale node | the same |
+| two nodes hold each other as cx partners under different parents | the same |
+| an object holds supervoxels no edge joins to it, or lacks ones an edge does | nothing: its shape is valid |
+
+- A repair works on the state, since several causes write one state.
+- "Edge not found" is repaired when no active supervoxel edge of a level 2 node backs the cx edge, or when `_unjoined` proves the partner unjoined.
+- A node two parents list, and a child whose parent cell holds a stale node, go with the stored parent when it sits under a live root, else with the one live listing parent.
+- Two nodes holding each other as cx partners under different parents are taken as `_parted` finds them: of one object, with a supervoxel edge behind the cx edge, their parents are one node; else they share no node one layer above, so both are replaced.
+- The last is beyond a repair until an edit meets one of its cx edges.
+- No repair rejoins a branch left under a stale root: a new level 2 node keeps only active pairs and the edit's added ones.
+
+### Which causes are verified
+| cause | what it writes | where |
+|---|---|---|
+| the stale search answers a stale cx partner with a node that has no edge to the searching node, and the write-back stores it | a cx edge with no supervoxel edge behind it | `graph/edges/stale.py` |
+| the neighbour rewrite renames an old ID to a new ID by lineage, whichever new ID holds the edge | a cx edge with no supervoxel edge, carried onto a live node | `edits._update_neighbor_cx_edges_single` |
+| the grouping reads no cx edge of a node it brings in from outside its node set | a child left under a stale parent; a merge that ends with two roots | `edits.CreateParentNodes._get_connected_components` |
+| the neighbour rewrite puts the one new ID of an old ID's layer in its place, though another part of it has a parent that passes over that layer | a cx edge held from one side alone: the partner loses that part | `edits._keep_passed_over` |
+
+- Each was shown by one logged edit replayed read-only on two code trees that differ by that cause alone.
+- Each is fixed in this code; a tree written before the fixes can still hold what they wrote.
+- A grouping that takes a node another parent holds follows from the first cause.
+- Each rebuild above a wrong cx edge copies it upward.
+
+### What was checked and is no cause
+| suspect | what its check on a production graph found |
+|---|---|
+| workers' clocks out of step | no root replaced at a time not after its creation |
+| two edits on one root at once | no root with two successors |
+| rows left by an earlier build of a chunk | common; an edit reads the latest parent and never the older one |
+| a migration from version 2 | none of its marks on stale nodes |
+| a supervoxel split inside an edit | none can run where the graph has no OCDBT segmentation |
+
+### How is a suspected cause verified
+- A fault read in the code is a suspect until one logged edit shows it.
+- That edit is replayed read-only, on the table's rows as they stood at its time, on two code trees that differ by the suspect alone.
+- It is a cause when the edit writes a wrong tree on one and a right one on the other.
+- A replay stands for production only when it rebuilds the nodes, cx edges and roots production stored for that edit.
+- A merge's log holds the pair the user gave and not the edges the merge added, so a merge's replay is exact only when the two agree.
+
+### What was tried and removed
+- Adopting a child another live parent holds: no stored fact proves it, and the parent step refuses it as `KEPT_SIBLING` or `KEPT_PARTNER`.
+- Repairing inside the edit's first run: that run raises at the first damage it meets, so it saw only part of what the trees hold.
+- Rebuilding every locked tree whole: it read the edge file of every chunk under every tree.
+- Making a damaged node above level 2 anew over the list of children it keeps: the grouping claims the same children through the cx edges of a node beside it, and the clash holds no stored damage to repair in another round.
+- A guard on the older column family of fake edges: version 2 never expired it and the migration copies it, so no edge is missing.
+- Judging a cx edge that has a supervoxel edge behind it by its history: on stored trees none was provably false.
+- Rejoining a left-behind branch by a merge: its nodes no longer fit the live tree, and the checks refuse most such merges.
+- Failing a repaired split whose cut pairs still share a root: a split cuts edges near its points, and an object other edges hold together stays whole, so the rule refused repairs whose trees were sound.
+- Reading a large side's edge files whole: such a proof costs minutes inside one request.
+- A cap on the level 2 nodes of a side: a side past it was never decided, whatever its contact.
+
+### Which rules bind a change here
+- A first run never repairs: it carries no `Repair`, and its only act on damage is to raise.
+- A run that meets no damage writes what it would with no repair: the retry runs only after a raise, `detached` and `_left_children` act only in a retry, a plain edit states no correction, so its reads are unchanged, and `REPAIRED` goes on the retry's rows alone.
+- A round's run starts only when every finding is sure and every root involved is locked.
+- No earlier check's condition or message changes without the owner's word.
+- A repair acts only on sure findings, records what it made in `Repair`, and its result passes the gate.
+- A kind added to a sure set needs tests: the retry written when it is sure, the edit failed with no repair when it is not, and failed when an unsure finding stands beside it.
+- A test helper takes the ids it needs, never the fixture's supervoxel mapping.

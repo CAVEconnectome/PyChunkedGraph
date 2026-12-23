@@ -5,6 +5,8 @@ from itertools import combinations, chain
 import fastremap
 import numpy as np
 
+from . import unique
+
 
 def build_gt_graph(
     edges, weights=None, is_directed=True, make_directed=False, hashed=False
@@ -24,7 +26,7 @@ def build_gt_graph(
         assert len(weights) == len(edges)
         weights = np.array(weights)
 
-    unique_ids, edges = np.unique(edges, return_inverse=True)
+    unique_ids, edges = unique(edges, return_inverse=True)
     edges = edges.reshape(-1, 2)
 
     edges = np.array(edges)
@@ -65,7 +67,7 @@ def connected_components(graph):
         return []
 
     idx_sort = np.argsort(cc_labels)
-    _, idx_start = np.unique(cc_labels[idx_sort], return_index=True)
+    _, idx_start = unique(cc_labels[idx_sort], return_index=True)
 
     return np.split(idx_sort, idx_start[1:])
 

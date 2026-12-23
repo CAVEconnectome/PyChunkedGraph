@@ -275,6 +275,12 @@ class TestCustomData:
         )
         assert meta.split_bounding_offset == (100, 100, 10)
 
+    def test_a_graph_given_no_custom_data_has_its_own(self):
+        gc = GraphConfig(CHUNK_SIZE=[64, 64, 64])
+        ds = DataSource(DATA_VERSION=4)
+        ChunkedGraphMeta(gc, ds).custom_data["split_bounding_offset"] = (1, 1, 1)
+        assert ChunkedGraphMeta(gc, ds).custom_data == {}
+
     def test_custom_data_preserved_through_getstate(self):
         gc = GraphConfig(CHUNK_SIZE=[64, 64, 64])
         ds = DataSource(DATA_VERSION=4)

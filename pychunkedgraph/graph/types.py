@@ -20,6 +20,8 @@ a level 2 ID and it's supervoxels and edges.
     and neighboring agglomeration.
 `cross_edges_d`
     dict of cross edges {layer: cross_edges_relevant_on_that_layer}
+`inactive_cross_edges`
+    where the active edges alone were asked for, the cross edges that were not.
 """
 _agglomeration_fields = (
     "node_id",
@@ -28,6 +30,7 @@ _agglomeration_fields = (
     "out_edges",
     "cross_edges",
     "cross_edges_d",
+    "inactive_cross_edges",
 )
 _agglomeration_defaults = (
     None,
@@ -36,6 +39,7 @@ _agglomeration_defaults = (
     empty_2d.copy(),
     empty_2d.copy(),
     {},
+    empty_2d.copy(),
 )
 Agglomeration = namedtuple(
     "Agglomeration", _agglomeration_fields, defaults=_agglomeration_defaults

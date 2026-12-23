@@ -11,13 +11,13 @@ Recovery = cleanup + replay. The cleanup step reverts the stuck op's
 partial OCDBT writes by copying pre-op voxel values (read from a
 version-pinned OCDBT handle at the op's `OperationTimeStamp`) back to
 the latest manifest. The replay then runs the op normally via the
-existing `repair.edits.repair_operation` path — reads latest (clean on
+existing `replay.edits.repair_operation` path — reads latest (clean on
 the stuck op's chunks, current on everyone else's), writes fresh SV
 IDs, and `IndefiniteL2ChunkLock`'s privileged-mode exit deletes the
 crashed op's pre-existing cells.
 
-See `pychunkedgraph/graph/sv_split/recovery.md` for the full
-architecture and correctness argument.
+See section 7 of `pychunkedgraph/graph/edits/sv_split/README.md` for the
+full architecture and correctness argument.
 """
 
 import argparse
@@ -205,7 +205,7 @@ def replay(cg: ChunkedGraph, op_id: int):
     don't actually own.
 
     On clean verification, `cleanup_partial_writes` reverts the op's
-    partial OCDBT writes, then `repair.edits.repair_operation` reruns
+    partial OCDBT writes, then `replay.edits.repair_operation` reruns
     `operation.execute(..., privileged_mode=True, parent_ts=<previous-
     edit ts>)`. `IndefiniteL2ChunkLock.__enter__` in privileged mode
     populates `acquired_keys` from the scope so `__exit__` releases the

@@ -22,14 +22,6 @@ import tensorstore as ts
 _logger = logging.getLogger(__name__)
 
 
-def humanize_count(n: int) -> str:
-    """Compact count for log lines: 1234567 → '1.2M', 950 → '950'."""
-    for unit, scale in (("G", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)):
-        if n >= scale:
-            return f"{n / scale:.1f}{unit}"
-    return str(n)
-
-
 def failure_envelope(exc: BaseException, dump_tag: Optional[str]) -> dict:
     """Generic metadata for any failure dump — host, pod, versions,
     timestamp, traceback, coordinator env. Caller merges with the

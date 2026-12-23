@@ -18,7 +18,9 @@ from pychunkedgraph.graph.ocdbt import (
     read_populate_meta,
 )
 
-from .utils.generic import compute_bitmasks
+from kvdbclient import attributes
+
+from .utils import compute_bitmasks
 from .chunks.utils import get_chunks_boundary
 from .utils.redis import get_redis_connection
 
@@ -83,14 +85,17 @@ def _redis_cached_json(key: str, loader):
 
 class ChunkedGraphMeta:
     def __init__(
-        self, graph_config: GraphConfig, data_source: DataSource, custom_data: Dict = {}
+        self,
+        graph_config: GraphConfig,
+        data_source: DataSource,
+        custom_data: Dict | None = None,
     ):
         """
         `custom_data`: stores arbitray key value information, for flexibility.
         """
         self._graph_config = graph_config
         self._data_source = data_source
-        self._custom_data = custom_data
+        self._custom_data = {} if custom_data is None else custom_data
 
         self._ws_cv = None
         self._ws_ts_scales = {}
@@ -283,7 +288,7 @@ class ChunkedGraphMeta:
 
     @property
     def layer_count(self) -> int:
-        from .utils.generic import log_n
+        from .utils import log_n
 
         if self._layer_count:
             return self._layer_count
@@ -302,6 +307,18 @@ class ChunkedGraphMeta:
             self._layer_count,
             s_bits_atomic_layer=self._graph_config.SPATIAL_BITS,
         )
+
+    @property
+    def cross_edge_layers(self) -> range:
+        """The layers a node holds a cx edge column at: 2 up to below the root's, at
+        least 2."""
+        return range(2, max(3, self.layer_count))
+
+    @property
+    def cross_edge_columns(self) -> list[attributes._Attribute]:
+        """The table's cx edge columns, one for each of `cross_edge_layers`."""
+        cross_edges = attributes.Connectivity.CrossChunkEdge
+        return [cross_edges[layer] for layer in self.cross_edge_layers]
 
     @property
     def cv(self):

@@ -17,6 +17,19 @@ class PostconditionError(ChunkedGraphError):
     pass
 
 
+class ListedTwice(ValueError):
+    """
+    Raised where a reader of level 2 nodes meets a supervoxel two of them list, with every
+    such node it was given as `nodes`. The run of an edit it ends notes on it what it
+    created and the stored level 2 nodes it was replacing, as on a `DamagedHierarchy`.
+    """
+
+    def __init__(self, nodes) -> None:
+        super().__init__("Found conflicting parents.")
+        self.nodes = nodes
+        self.created, self.level2 = frozenset(), ()
+
+
 class ChunkedGraphAPIError(ChunkedGraphError):
     """Base class for exceptions raised by calling API methods.
 
@@ -77,12 +90,6 @@ class InternalServerError(ServerError):
     """Exception mapping a ``500 Internal Server Error`` response."""
 
     status_code = http_client.INTERNAL_SERVER_ERROR
-
-
-class GatewayTimeout(ServerError):
-    """Exception mapping a ``504 Gateway Timeout`` response."""
-
-    status_code = http_client.GATEWAY_TIMEOUT
 
 
 class SupervoxelSplitRequiredError(ChunkedGraphError):

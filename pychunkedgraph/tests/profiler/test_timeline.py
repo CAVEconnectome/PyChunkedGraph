@@ -7,7 +7,6 @@ import os
 import threading
 import tracemalloc
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,9 +14,9 @@ from flask import Flask, current_app
 
 from pychunkedgraph.app.segmentation.v1 import routes as v1_routes
 from pychunkedgraph.profiler import main, spans, timeline
-from pychunkedgraph.profiler import store as diagnostics
+from pychunkedgraph.profiler.store import put_json
 
-from ..helpers import SV, build_graph
+from ..helpers import SV, build_graph, store_graph
 
 
 def _stored(tmp_path):
@@ -33,13 +32,7 @@ def _record(path):
 
 def _graph(tmp_path):
     """A stand-in graph whose diagnostics store is a local folder."""
-    return SimpleNamespace(
-        graph_id="g1",
-        meta=SimpleNamespace(
-            custom_data={},
-            data_source=SimpleNamespace(WATERSHED=f"file://{tmp_path}/ws"),
-        ),
-    )
+    return store_graph(f"file://{tmp_path}/ws", None)
 
 
 def _timeline(endpoint="handle_merge", status=200, **fields):
@@ -72,8 +65,10 @@ def _table_rows(printed):
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
-    """A small app: one edit view, one edit view that raises, and one other view."""
-    monkeypatch.setattr(main, "PROFILER_ENABLED", True)
+    """A small app: one edit view, one edit view that raises, and one other view; every
+    edit's timeline is kept."""
+    monkeypatch.setattr(main, "TIMELINES", True)
+    monkeypatch.setattr(timeline, "SLOW_S", 0.0)
     monkeypatch.setattr(spans, "install", lambda: 0)
     graph = _graph(tmp_path)
     app = Flask(__name__)
@@ -163,6 +158,33 @@ def test_a_raising_edit_closes_its_scope_and_is_stored_under_its_operation(
     assert main.active_scope() is None
 
 
+def test_an_edit_under_the_threshold_leaves_no_timeline(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(timeline, "SLOW_S", 3600.0)
+    response = app.test_client().get("/merge/g1")
+    response.close()
+    assert response.status_code == 200 and _stored(tmp_path) == []
+    assert main.active_scope() is None
+
+
+def test_a_failed_edit_over_the_threshold_leaves_its_timeline_with_its_status(
+    app, tmp_path, monkeypatch
+):
+    # Any time at all passes zero, so the raising edit is the slow one.
+    monkeypatch.setattr(timeline, "SLOW_S", 0.0)
+    app.test_client().get("/split/g1").close()
+    (path,) = _stored(tmp_path)
+    record = _record(path)
+    assert record["status"] == 500 and record["total_s"] > timeline.SLOW_S
+
+
+@pytest.mark.parametrize("route", ["/merge/g1", "/split/g1"])
+def test_an_edit_queues_one_timeline_whichever_hook_closes_it(app, monkeypatch, route):
+    queued = []
+    monkeypatch.setattr(timeline, "_queue", lambda record, _: queued.append(record))
+    app.test_client().get(route).close()
+    assert len(queued) == 1
+
+
 def test_an_edit_on_a_table_with_no_open_graph_is_dropped_quietly(app, tmp_path):
     response = app.test_client().get("/merge/other")
     response.close()
@@ -193,7 +215,7 @@ def test_a_write_that_raises_reaches_no_response_and_leaves_the_writer_running(
 
 
 def test_with_the_switch_off_nothing_is_installed(monkeypatch):
-    monkeypatch.setattr(main, "PROFILER_ENABLED", False)
+    monkeypatch.setattr(main, "TIMELINES", False)
     monkeypatch.setattr(spans, "install", lambda: pytest.fail("installed"))
     app = Flask(__name__)
     assert timeline.init_app(app, {}.get) is False
@@ -205,7 +227,7 @@ def test_a_span_table_that_fails_to_install_leaves_the_app_untimed(monkeypatch):
     def broken():
         raise KeyError("a renamed target")
 
-    monkeypatch.setattr(main, "PROFILER_ENABLED", True)
+    monkeypatch.setattr(main, "TIMELINES", True)
     monkeypatch.setattr(spans, "install", broken)
     app = Flask(__name__)
     assert timeline.init_app(app, {}.get) is False
@@ -237,13 +259,15 @@ def test_overlapping_scopes_report_their_tallies_incomplete():
 
 def test_a_scope_traces_no_allocation_and_only_its_root_starts_a_thread():
     profiler = main.ScopeProfiler()
-    before = threading.active_count()
+    # Threads an earlier test left may end meanwhile; only threads started here count.
+    before = set(threading.enumerate())
     with profiler.profile(timeline.ROOT_BLOCK, with_rss=True):
-        assert threading.active_count() == before + 1
+        started = set(threading.enumerate()) - before
+        assert len(started) == 1
         with profiler.profile("stage", sampled_rss=True):
-            assert threading.active_count() == before + 1
+            assert set(threading.enumerate()) - before == started
             assert not tracemalloc.is_tracing()
-    assert threading.active_count() == before
+    assert not (set(threading.enumerate()) - before)
     stage, root = profiler.blocks
     assert stage.rss_start_bytes > 0
     assert root.rss_peak_bytes >= root.rss_start_bytes > 0
@@ -300,8 +324,8 @@ def test_a_record_this_code_cannot_read_is_left_out_of_its_day(tmp_path, monkeyp
     store = _graph(tmp_path)
     good = _timeline()
     other = {**_timeline(operation_id=8).payload(), "version": timeline.VERSION + 1}
-    diagnostics.put_json(store, timeline.KIND, good.name, good.payload())
-    diagnostics.put_json(store, timeline.KIND, "2026-01-02/8.json", other)
+    put_json(store, timeline.KIND, good.name, good.payload())
+    put_json(store, timeline.KIND, "2026-01-02/8.json", other)
 
     assert timeline.stored(store, "2026-01-02") == [good]
     (warning,) = warned
@@ -348,7 +372,7 @@ def test_the_report_prints_a_row_for_every_span_of_a_real_edit(
         tallies=profiler.tallies,
     )
     store = _graph(tmp_path)
-    diagnostics.put_json(store, timeline.KIND, written.name, written.payload())
+    put_json(store, timeline.KIND, written.name, written.payload())
 
     timeline.report(timeline.stored(store, "2026-01-02"))
 

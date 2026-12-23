@@ -51,6 +51,30 @@ class TestBuildGtGraph:
         np.testing.assert_array_equal(unique_ids, [100, 200, 300])
 
 
+class TestAboveFastremapsLine:
+    """`build_gt_graph` and `connected_components` over 512 ids and more, as numpy's
+    `unique` gave them."""
+
+    def test_answers_as_numpy(self):
+        from pychunkedgraph.graph.utils._graph_tool import topology
+
+        rng = np.random.default_rng(512)
+        ids = rng.choice(2**40, size=900, replace=False).astype(np.uint64)
+        pairs = ids[rng.integers(0, ids.size, size=(1500, 2))] + np.uint64(2**58)
+        graph, _, g_edges, unique_ids = build_gt_graph(pairs, is_directed=False)
+        expected_ids, expected_edges = np.unique(pairs, return_inverse=True)
+        assert unique_ids.dtype == expected_ids.dtype and unique_ids.size > 512
+        assert unique_ids.tolist() == expected_ids.tolist()
+        assert g_edges.tolist() == expected_edges.reshape(-1, 2).tolist()
+        labels = topology.label_components(graph)[0].a
+        order = np.argsort(labels)
+        _, starts = np.unique(labels[order], return_index=True)
+        expected = np.split(order, starts[1:])
+        ccs = connected_components(graph)
+        assert len(ccs) == len(expected) > 1
+        assert [cc.tolist() for cc in ccs] == [cc.tolist() for cc in expected]
+
+
 class TestConnectedComponents:
     def test_two_components(self):
         edges = np.array([[0, 1], [2, 3]], dtype=np.uint64)

@@ -17,7 +17,7 @@ from ...graph import attributes, basetypes, serializers, get_valid_timestamp
 from ...graph.chunkedgraph import ChunkedGraph
 from ...graph.edges import Edges
 from ...graph.edges import EDGE_TYPES
-from ...graph.utils.generic import compute_indices_pandas
+from ...graph.utils import compute_indices_pandas
 from ...graph.utils.flatgraph import build_gt_graph
 from ...graph.utils.flatgraph import connected_components
 

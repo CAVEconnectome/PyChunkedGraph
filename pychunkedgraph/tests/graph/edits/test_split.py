@@ -4,7 +4,8 @@ from warnings import warn
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph, fake_timestamp, assert_graph_unchanged
+from ...helpers import SV, above, build_graph, fake_timestamp, partners
+from ...helpers import assert_graph_unchanged
 from ....graph import exceptions
 from ....graph.misc import get_latest_roots
 
@@ -47,7 +48,6 @@ class TestGraphSplit:
         assert len(leaves) == 1 and sv["a1"] in leaves
 
         # verify old state
-        cg.cache = None
         assert cg.get_root(sv["a0"], time_stamp=fake_ts) == cg.get_root(
             sv["a1"], time_stamp=fake_ts
         )
@@ -548,3 +548,77 @@ class TestGraphSplitSkipConnections:
         # Both roots should be valid
         assert root1 in result.new_root_ids
         assert root2 in result.new_root_ids
+
+    @pytest.mark.timeout(180)
+    def test_a_branch_cut_off_whole_leaves_no_old_node_a_parent(self, gen_graph):
+        """
+        Rows along x, each cut at the face of a layer 3 or 4 chunk its left part ends at,
+        so the new parent of that part is the root and its old ones have no successor:
+
+            x=1   2   3   4   5
+            1 ╳ 2 ─ 3               y=0, a layer 3 face
+                2 ─ 3 ╳ 4 ─ 5       y=2, a layer 4 face
+                    3 ╳ 4 ─ 5       y=4, a layer 4 face, one node beside it
+
+        The old parents taken for siblings of the other part's new ones, as a third root
+        or beside them.
+        """
+        rows = {0: (range(1, 4), 1), 2: (range(2, 6), 3), 4: (range(3, 6), 3)}
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=6,
+            supervoxels={f"{y}{x}": SV(x=x, y=y) for y in rows for x in rows[y][0]},
+            edges=[
+                (f"{y}{x}", f"{y}{x + 1}", 0.5)
+                for y, (row, _) in rows.items()
+                for x in row[:-1]
+            ],
+        )
+        for y, (row, last) in rows.items():
+            ends = {"source_ids": sv[f"{y}{last}"], "sink_ids": sv[f"{y}{last + 1}"]}
+            made = cg.remove_edges("Jane Doe", **ends, mincut=False).new_root_ids
+            parts = [{int(cg.get_root(sv[f"{y}{x}"])) for x in row if x <= last}]
+            parts += [{int(cg.get_root(sv[f"{y}{x}"])) for x in row if x > last}]
+            assert [len(part) for part in parts] == [1, 1]
+            assert sorted(map(int, made)) == sorted(parts[0] | parts[1])
+
+
+@pytest.mark.timeout(120)
+def test_a_partner_keeps_the_part_with_no_node_at_its_old_partner_s_layer(gen_graph):
+    """
+    A split of `p` from `r`, chunks in a row along x in a five layer graph:
+
+        x=2      x=3         x=4       x=5
+        w ────── u ┅┅┅┅┅┅┅┅┅ p ─────── q
+                 ┗┅┅┅┅┅┅┅┅┅┅ r
+
+    The layer 3 node over `w` and `u` holds at layer 4 the one over `p`, `r` and `q`. Of
+    its two parts `p` and `q` get a new layer 3 node, and `r`, with cross edges at layer 4
+    alone, a parent at that layer: the node over `w` and `u` holds both parts from now on.
+    """
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=5,
+        supervoxels={
+            "w": SV(x=2),
+            "u": SV(x=3),
+            "p": SV(x=4),
+            "r": SV(x=4, seg=1),
+            "q": SV(x=5),
+        },
+        edges=[
+            ("w", "u", 0.5),
+            ("u", "p", 0.5),
+            ("u", "r", 0.5),
+            ("p", "r", 0.5),
+            ("p", "q", 0.5),
+        ],
+    )
+    over_u = above(cg, sv["u"])
+    assert over_u == above(cg, sv["w"]) and cg.get_chunk_layer(over_u) == 3
+    assert partners(cg, over_u, 4) == [above(cg, sv["p"])]
+    cg.remove_edges("user", source_ids=sv["p"], sink_ids=sv["r"], mincut=False)
+    over_p, over_r = above(cg, sv["p"]), above(cg, sv["r"])
+    assert [cg.get_chunk_layer(node) for node in (over_p, over_r)] == [3, 4]
+    assert above(cg, sv["u"]) == over_u
+    assert partners(cg, over_u, 4) == sorted([over_p, cg.get_parent(sv["r"])])

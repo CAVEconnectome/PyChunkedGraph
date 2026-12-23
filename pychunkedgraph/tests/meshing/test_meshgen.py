@@ -3,12 +3,15 @@
 import numpy as np
 import pytest
 
+from pychunkedgraph.meshing import meshgen
 from pychunkedgraph.meshing.meshgen import (
     black_out_dust_from_segmentation,
     calculate_quantization_bits_and_range,
     remap_seg_using_unsafe_dict,
     transform_draco_vertices,
 )
+
+from ..helpers import SV, build_graph
 
 
 class TestBlackOutDust:
@@ -162,3 +165,32 @@ class TestRemapSegUsingUnsafeDict:
         seg[1, 1, 1] = 100  # interior, no neighbors on boundary
         result = remap_seg_using_unsafe_dict(seg, {100: [42]})
         assert result[1, 1, 1] == 0
+
+
+class TestRemeshing:
+    @pytest.mark.timeout(60)
+    def test_each_node_over_the_ones_given_is_meshed_once(self, gen_graph, monkeypatch):
+        """The remesh of an edit up to a layer, its two mesh steps noted in place of done:
+        a node passed over, meshed twice, or under another chunk."""
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=5,
+            supervoxels={"a": SV(), "b": SV(x=1), "c": SV(x=2), "d": SV(x=7)},
+            edges=[("a", "b", 0.5), ("b", "c", 0.5), ("c", "d", 0.5)],
+        )
+        meshed = []
+
+        def noted(_, chunk_id, *, node_id_subset, **options):
+            meshed.extend((int(chunk_id), int(node)) for node in node_id_subset)
+
+        monkeypatch.setattr(meshgen, "chunk_initial_mesh_task", noted)
+        monkeypatch.setattr(meshgen, "chunk_stitch_remeshing_task", noted)
+        level2 = cg.get_parents(list(sv.values()))
+        meshgen.remeshing(cg, level2, "sharded", "unsharded", stop_layer=4)
+        nodes, front = set(), set(level2.tolist())
+        while front:
+            nodes |= front
+            front = {int(cg.get_parent(np.uint64(node))) for node in front}
+            front = {node for node in front if cg.get_chunk_layer(np.uint64(node)) < 5}
+        expected = [(int(cg.get_chunk_id(np.uint64(n))), n) for n in nodes]
+        assert sorted(meshed) == sorted(expected)

@@ -1,8 +1,9 @@
 """One timeline per edit request: its spans from the request's arrival to its answer.
 
-`init_app` is the only call the app makes. With `PCG_PROFILER_ENABLED` unset it does
-nothing. Set, it wraps the functions `spans.SPANS` names, opens a profiler scope around
-each edit request, and queues the scope's blocks for the one thread that writes them,
+`init_app` is the only call the app makes. `PCG_PROFILER_ENABLED`, read once as
+`main.TIMELINES`, is on unless set to `0` or `false`, and off installs nothing. On, it
+wraps the functions `spans.SPANS` lists, opens a profiler scope around each edit request,
+and queues the blocks of one slower than `SLOW_S` for the one thread that writes them,
 gzipped, to the diagnostics store, so no answer waits on the bucket.
 
 All of it is light by construction: a scope never traces allocations, starts one RSS
@@ -27,9 +28,8 @@ from typing import Callable, NamedTuple, Optional
 from flask import current_app, g, request
 
 from pychunkedgraph import __version__, get_logger
-from pychunkedgraph.profiler import store as diagnostics
 
-from . import main, spans
+from . import main, spans, store
 from .hierarchical import BlockMetrics, HierarchicalProfiler
 
 logger = get_logger(__name__)
@@ -49,6 +49,8 @@ ROOT_BLOCK = "request"
 # The diagnostics store's kind for an edit's timeline.
 KIND = "timing"
 VERSION = 1
+# The seconds an edit request must pass for its timeline to be written.
+SLOW_S = 3.0
 # What a tally's row starts with in a report: a root of its own, since a pool thread's
 # calls sit under no block, and a name no block's path can equal.
 TALLY_ROOT = "thread:"
@@ -137,9 +139,13 @@ class Timeline(NamedTuple):
             return f"{day}/{self.operation_id}.json"
         return f"{day}/{self.started.strftime('%H%M%S%f')}_{self.pid}.json"
 
+    @property
+    def total_s(self) -> float:
+        """The request's seconds, from its arrival to its answer: its root block's."""
+        return next((b.elapsed_s for b in self.blocks if b.path == ROOT_BLOCK), 0.0)
+
     def payload(self) -> dict[str, object]:
         """The record as JSON-ready values."""
-        total = next((b.elapsed_s for b in self.blocks if b.path == ROOT_BLOCK), 0.0)
         return {
             "version": VERSION,
             "started": self.started.isoformat(),
@@ -148,7 +154,7 @@ class Timeline(NamedTuple):
             "status": self.status,
             "operation_id": self.operation_id,
             "user_id": self.user_id,
-            "total_s": total,
+            "total_s": self.total_s,
             "pid": self.pid,
             "pcg_version": self.pcg_version,
             "blocks": [block._asdict() for block in self.blocks],
@@ -260,7 +266,7 @@ def _dump(timeline: Timeline, graph_of: Callable) -> None:
     if cg is None:
         logger.warning(f"timeline dropped: no graph open for {timeline.graph_id}")
         return
-    diagnostics.put_json(cg, KIND, timeline.name, timeline.payload(), compress=True)
+    store.put_json(cg, KIND, timeline.name, timeline.payload(), compress=True)
 
 
 def _safely(hook: Callable) -> Callable:
@@ -308,27 +314,31 @@ def _queue(timeline: Timeline, graph_of: Callable) -> None:
     _pending.put((timeline, graph_of))
 
 
+def _finish(status: int, graph_of: Callable) -> None:
+    """End the request's scope, if it has one open, and queue its timeline when the
+    request took longer than `SLOW_S`."""
+    timeline = _close(status)
+    if timeline is not None and timeline.total_s > SLOW_S:
+        _queue(timeline, graph_of)
+
+
 def init_app(app, graph_of: Callable) -> bool:
-    """Time every edit request `app` serves, when the profiler's switch is on.
+    """Time every edit request `app` serves, unless the profiler's switch is off.
 
     `graph_of` returns the graph this process holds open for a table id, or None.
     Returns whether the hooks were installed.
     """
-    if not main.PROFILER_ENABLED:
+    if not main.TIMELINES:
         return False
 
     def end(response):
-        """Close an edit's scope and queue its timeline for the writer thread."""
-        timeline = _close(response.status_code)
-        if timeline is not None:
-            _queue(timeline, graph_of)
+        """Close an edit's scope and queue its timeline when it was slow."""
+        _finish(response.status_code, graph_of)
         return response
 
     def teardown(_error):
         """Close a scope `end` never reached, which an unhandled raise leaves open."""
-        timeline = _close(500)
-        if timeline is not None:
-            _queue(timeline, graph_of)
+        _finish(500, graph_of)
 
     try:
         spans.install()
@@ -346,9 +356,9 @@ def stored(cg, day: str) -> list[Timeline]:
     """The timelines `cg`'s store holds for `day`, a UTC date written `YYYY-MM-DD`.
 
     A record this code cannot read, of another version or malformed, is left out, and
-    one warning counts those and names the first.
+    one warning counts those and identifies the first.
     """
-    rows = diagnostics.get_jsons(cg, KIND, f"{day}/")
+    rows = store.get_jsons(cg, KIND, f"{day}/")
     read: list[Timeline] = []
     unread: list[str] = []
     for name, row in rows.items():

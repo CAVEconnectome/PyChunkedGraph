@@ -9,11 +9,17 @@ from typing import Sequence
 from typing import Iterable
 
 from ..utils import flatgraph
-from pychunkedgraph.graph import basetypes
-from ..utils.generic import get_bounding_box, assert_same_root
+from .. import basetypes
+from ..utils import get_bounding_box, assert_same_root
 from ..edges import Edges
-from ..exceptions import PreconditionError, SupervoxelSplitRequiredError
+from ..edges.utils import concatenate_edges, in2d
+from ..exceptions import (
+    ListedTwice,
+    PreconditionError,
+    SupervoxelSplitRequiredError,
+)
 from ..exceptions import PostconditionError
+from ..types import empty_1d
 
 DEBUG_MODE = False
 
@@ -465,14 +471,7 @@ class LocalMincutGraph:
 
         remapped_cutset = np.array(remapped_cutset, dtype=np.uint64)
 
-        remapped_cutset_flattened_view = remapped_cutset.view(dtype="u8,u8")
-        edges_flattened_view = self.cg_edges.view(dtype="u8,u8")
-
-        cutset_mask = np.isin(
-            remapped_cutset_flattened_view, edges_flattened_view
-        ).ravel()
-
-        return remapped_cutset[cutset_mask]
+        return remapped_cutset[in2d(remapped_cutset, self.cg_edges)]
 
     def _remap_graph_ids_to_cg_supervoxels(self, graph_ids):
         supervoxel_list = []
@@ -744,6 +743,33 @@ def run_multicut(
     return Cut(mincut_output)
 
 
+def local_graph(cg, root_id, bbox, time_stamp=None) -> Tuple[Edges, np.ndarray]:
+    """
+    The edges a cut in `bbox` chooses from, each pair of touching supervoxels the object
+    `root_id` holds there; and the level 2 nodes there that list a supervoxel another of
+    them lists too, none in a sound object. With such nodes the object's supervoxels are
+    those of the level 2 nodes their own parent cells name, where these climb to
+    `root_id`: a node an edit replaced still lists what others hold now.
+    """
+    box, twice = dict(bbox=bbox, bbox_is_coordinate=True), empty_1d
+    try:
+        held, edges = cg.get_subgraph(root_id, time_stamp=time_stamp, **box)
+    except ListedTwice as err:
+        twice = err.nodes
+        level2 = cg.get_subgraph(root_id, nodes_only=True, **box)[2]
+        svs = np.unique(cg.get_children(np.unique(level2), flatten=True))
+        named = dict(time_stamp=time_stamp, fail_to_zero=True)
+        holders = np.unique(cg.get_parents(svs, **named))
+        holders = holders[holders != 0]
+        holders = holders[np.asarray(cg.get_roots(holders, **named)) == root_id]
+        held, edges = cg.get_l2_agglomerations(holders, time_stamp=time_stamp)
+    edges = concatenate_edges(list(edges))
+    supervoxels = np.concatenate([agg.supervoxels for agg in held.values()])
+    supervoxels = supervoxels.astype(basetypes.NODE_ID)
+    inside = np.isin(edges.node_ids1, supervoxels)
+    return edges[inside & np.isin(edges.node_ids2, supervoxels)], twice
+
+
 def run_split_preview(
     cg,
     source_ids: Sequence[np.uint64],
@@ -763,17 +789,7 @@ def run_split_preview(
     )
 
     bbox = get_bounding_box(source_coords, sink_coords, bb_offset)
-    l2id_agglomeration_d, edges = cg.get_subgraph(
-        root_ids.pop(), bbox=bbox, bbox_is_coordinate=True
-    )
-    in_edges, out_edges, cross_edges = edges
-    edges = in_edges + out_edges + cross_edges
-    supervoxels = np.concatenate(
-        [agg.supervoxels for agg in l2id_agglomeration_d.values()]
-    )
-    mask0 = np.isin(edges.node_ids1, supervoxels)
-    mask1 = np.isin(edges.node_ids2, supervoxels)
-    edges = edges[mask0 & mask1]
+    edges, _ = local_graph(cg, root_ids.pop(), bbox)
     result = run_multicut(
         edges,
         source_ids,

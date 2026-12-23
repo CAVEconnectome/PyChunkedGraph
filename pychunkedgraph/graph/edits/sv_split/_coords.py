@@ -5,7 +5,7 @@ from typing import Dict, Iterable, Optional
 import fastremap
 import numpy as np
 
-from pychunkedgraph.profiler import get_profiler
+from ....profiler import get_profiler
 
 _prof = get_profiler()
 

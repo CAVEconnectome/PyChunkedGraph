@@ -17,6 +17,19 @@ class TestGetSegmentIdLimit:
         assert isinstance(limit, np.uint64)
 
 
+class TestChunkIdRange:
+    def test_first_and_last_node_ids_of_a_chunk(self, gen_graph):
+        graph = gen_graph(n_layers=4)
+        for layer, x in ((1, 1), (2, 1), (4, 0)):
+            chunk_id = chunk_utils.get_chunk_id(graph.meta, layer=layer, x=x, y=0, z=0)
+            first, last = id_helpers.chunk_id_range(graph.meta, chunk_id)
+            limit = id_helpers.get_segment_id_limit(graph.meta, chunk_id)
+            assert first == chunk_id
+            assert last == chunk_id | limit
+            assert id_helpers.get_segment_id(graph.meta, last) == limit
+            assert chunk_utils.get_chunk_id(graph.meta, last) == chunk_id
+
+
 class TestGetSegmentId:
     def test_basic(self, gen_graph):
         graph = gen_graph(n_layers=4)

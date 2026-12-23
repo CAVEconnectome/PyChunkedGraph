@@ -16,11 +16,11 @@ import numpy as np
 from pychunkedgraph import get_logger
 
 from ...graph import types, attributes, basetypes, serializers, get_valid_timestamp
-from ...utils.general import chunked
+from ...graph.utils import chunked
 from ...graph.utils import flatgraph
 from ...graph.chunkedgraph import ChunkedGraph
 from ...graph.edges.utils import concatenate_cross_edge_dicts
-from ...graph.utils.generic import filter_failed_node_ids
+from ...graph.utils import filter_failed_node_ids
 from ...graph.chunks.hierarchy import get_children_chunk_coords
 from .cross_edges import get_children_chunk_cross_edges
 from .cross_edges import get_chunk_nodes_cross_edge_layer
@@ -247,7 +247,7 @@ def _write(
                 # layer 2 chunks at this time will only have atomic cross edges
                 cx_edges_d = cg.get_atomic_cross_edges(children)
             else:
-                cx_edges_d = cg.get_cross_chunk_edges(children, raw_only=True)
+                cx_edges_d = cg.get_cross_chunk_edges(children, stored=True)
             _rows, cx_edges = _children_rows(cg, parent, children, cx_edges_d, ts)
             rows.extend(_rows)
             row_id = serializers.serialize_uint64(parent)

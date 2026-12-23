@@ -13,7 +13,7 @@ from . import ChunkedGraph
 from pychunkedgraph.graph import attributes
 from .edges import Edges
 from .utils import flatgraph
-from .types import Agglomeration
+from .types import Agglomeration, empty_2d
 
 
 def _read_delta_root_rows(
@@ -182,11 +182,13 @@ def get_agglomerations(
     ot_edges: Edges,
     cx_edges: Edges,
     sv_parent_d: Dict,
+    inactive: np.ndarray = empty_2d,
 ) -> Dict[np.uint64, Agglomeration]:
     l2id_agglomeration_d = {}
     _in = fastremap.remap(in_edges.node_ids1, sv_parent_d, preserve_missing_labels=True)
     _ot = fastremap.remap(ot_edges.node_ids1, sv_parent_d, preserve_missing_labels=True)
     _cx = fastremap.remap(cx_edges.node_ids1, sv_parent_d, preserve_missing_labels=True)
+    _no = fastremap.remap(inactive[:, 0], sv_parent_d, preserve_missing_labels=True)
     for l2id in l2id_children_d:
         l2id_agglomeration_d[l2id] = Agglomeration(
             l2id,
@@ -194,6 +196,7 @@ def get_agglomerations(
             in_edges[_in == l2id],
             ot_edges[_ot == l2id],
             cx_edges[_cx == l2id],
+            inactive_cross_edges=inactive[_no == l2id],
         )
     return l2id_agglomeration_d
 
@@ -208,7 +211,7 @@ def get_activated_edges(
     from .edits.edits import merge_preprocess
     from .operation import GraphEditOperation
     from .operation import MergeOperation
-    from .utils.generic import get_bounding_box as get_bbox
+    from .utils import get_bounding_box as get_bbox
 
     log, time_stamp = cg.client.read_log_entry(operation_id)
     assert (
@@ -232,6 +235,7 @@ def get_activated_edges(
         bbox=bbox,
         bbox_is_coordinate=True,
         edges_only=True,
+        time_stamp=time_stamp,
     )
     return merge_preprocess(
         cg,

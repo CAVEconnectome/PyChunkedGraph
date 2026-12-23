@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import numpy as np
 
 if TYPE_CHECKING:
-    from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
+    from ...chunkedgraph import ChunkedGraph
 
 
 @dataclass

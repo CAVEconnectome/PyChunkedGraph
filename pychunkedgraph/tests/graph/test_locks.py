@@ -325,6 +325,7 @@ def _make_mock_cg():
     )
     cg.client.unlock_indefinitely_locked_root.return_value = None
     cg.get_node_timestamps.return_value = [MagicMock()]
+    cg.client.read_nodes.return_value = {np.uint64(100): [MagicMock()]}
     return cg
 
 

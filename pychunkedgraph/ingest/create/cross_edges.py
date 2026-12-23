@@ -9,10 +9,10 @@ import numpy as np
 from ...graph import attributes, basetypes
 from ...graph.types import empty_2d
 from ...graph.chunkedgraph import ChunkedGraph
-from ...graph.utils.generic import filter_failed_node_ids
+from ...graph.utils import filter_failed_node_ids
 from ...graph.chunks.atomic import get_touching_atomic_chunks
 from ...graph.chunks.atomic import get_bounding_atomic_chunks
-from ...utils.general import chunked
+from ...graph.utils import chunked
 
 
 def get_children_chunk_cross_edges(

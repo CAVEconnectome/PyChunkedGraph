@@ -42,3 +42,12 @@ def get_node_id(
         return chunk_id | segment_id
     else:
         return chunk_utils.get_chunk_id(meta, layer=layer, x=x, y=y, z=z) | segment_id
+
+
+def chunk_id_range(
+    meta: ChunkedGraphMeta, chunk_id: basetypes.CHUNK_ID
+) -> tuple[basetypes.NODE_ID, basetypes.NODE_ID]:
+    """The first and the last node id chunk `chunk_id` can hold: its segment ids 0 and
+    `get_segment_id_limit`."""
+    first = get_node_id(meta, np.uint64(0), chunk_id=chunk_id)
+    return first, chunk_id | get_segment_id_limit(meta, chunk_id)

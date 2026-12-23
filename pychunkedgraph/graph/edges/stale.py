@@ -1,49 +1,104 @@
 """
-Stale node detection and edge update logic.
+Stale cross edges: finding the cx partners a later edit replaced, and replacing them.
+
+A node's cx edges at a layer cache its supervoxel edges as the ids of their far ends. An
+edit rewrites only the cx edges of its new nodes' direct partners, so any other node's
+cx edges can keep holding an ID since replaced. Such an ID is never searched for: the
+cx edges holding it are rebuilt from the cx edges one level down, which edits leave
+fresher, and a level 2 node's from its own supervoxel edges.
 """
 
 import datetime
-from os import environ
-
-from pychunkedgraph import get_logger
-
-logger = get_logger(__name__)
-from typing import Iterable
+from collections import defaultdict
+from enum import Enum
+from typing import Callable, Iterable, NamedTuple
 
 import numpy as np
 from cachetools import LRUCache
 
-from pychunkedgraph.graph import types
-from pychunkedgraph.graph.chunks.utils import get_l2chunkids_along_boundary
-
+from pychunkedgraph import get_logger
 from pychunkedgraph.graph import basetypes
-from ..utils.generic import get_parents_at_timestamp
+from pychunkedgraph.graph import types
 
+from ..cache import new_nodes
+from ..chunks.hierarchy import get_chunk_coords_over
+from ..utils import find_sorted, get_parents_at_timestamp, parents_by_time
+from .utils import active_pairs, cx_rows, edge_file_pairs, in2d
+
+logger = get_logger(__name__)
+
+
+class Unresolved(Enum):
+    """Why resolution found no node, or not every one, to take a stale partner's place."""
+
+    NO_SUPERVOXEL_EDGE = "no active supervoxel edge lay under it"
+    NO_CHILD_EDGE = "no child records an edge at its layer"
+    NO_REPLACEMENT = "no node over any of its supervoxels is a cx partner now"
+    APART = "a supervoxel edge of one object that lay under it is not active"
+
+
+#: What a caller does with the stale cx partners `lost` of `node` at `layer` that nothing
+#: replaces, for `why`; at level 2, `unpaired` holds those no supervoxel pair lay under.
+#: For `APART`, `lost` holds the level 2 nodes, of `node`'s object, at the far ends of the
+#: edges not active.
+UnresolvedFn = Callable[[int, int, Unresolved, np.ndarray, np.ndarray], None]
+
+# Set by the upgrade alone, for one worker's task: each parent a node ever had, by time
+# stamp, and a node's children. Every reader below goes through them when they are set.
 PARENTS_CACHE: LRUCache = None
 CHILDREN_CACHE: LRUCache = None
 
 
 def get_new_nodes(
-    cg, nodes: np.ndarray, layer: int, parent_ts: datetime.datetime = None
+    cg,
+    nodes: np.ndarray,
+    layer,
+    parent_ts: datetime.datetime = None,
+    *,
+    stored: bool = False,
 ):
-    unique_nodes, inverse = np.unique(nodes, return_inverse=True)
-    node_root_map = {n: n for n in unique_nodes}
-    lookup = np.ones(len(unique_nodes), dtype=unique_nodes.dtype)
-    while np.any(lookup):
-        roots = np.fromiter(node_root_map.values(), dtype=basetypes.NODE_ID)
-        roots = cg.get_parents(roots, time_stamp=parent_ts, fail_to_zero=True)
-        layers = cg.get_chunk_layers(roots)
-        lookup[layers > layer] = 0
-        lookup[roots == 0] = 0
+    """
+    Each of `nodes` lifted: its highest ancestor at or below `layer`, as of `parent_ts`.
+    `layer` is one layer for all of them, or one for each.
+    `stored=True` climbs storage's rows alone, leaving out what an open edit stated.
+    """
+    lifted = np.array(nodes, dtype=basetypes.NODE_ID).ravel()
+    for places, parents in _climb(cg, lifted, layer, parent_ts, stored):
+        lifted[places] = parents
+    return lifted
 
-        layer_mask = layers <= layer
-        non_zero_mask = roots != 0
-        mask = layer_mask & non_zero_mask
-        for node, root in zip(unique_nodes[mask], roots[mask]):
-            node_root_map[node] = root
 
-    unique_results = np.fromiter(node_root_map.values(), dtype=basetypes.NODE_ID)
-    return unique_results[inverse]
+def get_ancestors(
+    cg, nodes: np.ndarray, layer, parent_ts: datetime.datetime = None
+) -> np.ndarray:
+    """
+    Every ancestor of `nodes` at or below `layer`, as of `parent_ts`: each node a lift
+    to any layer up to that one can end at. `layer` is one layer, or one for each node.
+    """
+    passed = [types.empty_1d]
+    for _, parents in _climb(cg, nodes, layer, parent_ts, False):
+        passed.append(parents)
+    return np.unique(np.concatenate(passed))
+
+
+def _climb(cg, nodes: np.ndarray, layer, parent_ts, stored: bool):
+    """
+    `nodes` climbing to `layer` together, a level a read: yields, for each level, the
+    places in `nodes` of those that moved up and the parents they moved to. A node is
+    asked for only while it still climbs, and the empty id never.
+    """
+    at = np.array(nodes, dtype=basetypes.NODE_ID).ravel()
+    layers = np.broadcast_to(np.asarray(layer), at.shape)
+    climbing = np.flatnonzero(at)
+    while climbing.size:
+        asked, inverse = np.unique(at[climbing], return_inverse=True)
+        parents = cg.get_parents(
+            asked, time_stamp=parent_ts, fail_to_zero=True, stored=stored
+        )[inverse]
+        up = (parents != 0) & (cg.get_chunk_layers(parents) <= layers[climbing])
+        climbing, parents = climbing[up], parents[up]
+        at[climbing] = parents
+        yield climbing, parents
 
 
 def get_stale_nodes(
@@ -55,449 +110,1057 @@ def get_stale_nodes(
     if it has a new parent at the same layer as the node.
     """
     nodes = np.unique(np.array(nodes, dtype=basetypes.NODE_ID))
-    new_ids = set() if cg.cache is None else cg.cache.new_ids
-    nodes = nodes[~np.isin(nodes, new_ids)]
+    if nodes.size:
+        nodes = nodes[~np.isin(nodes, new_nodes(cg))]
+    if nodes.size == 0:
+        return types.empty_1d.copy()
     supervoxels = cg.get_single_leaf_multiple(nodes)
-    # nodes can be at different layers due to skip connections
+    # nodes can be at different layers due to skip connections: each supervoxel
+    # climbs to its own node's layer, all of them in the one climb
     node_layers = cg.get_chunk_layers(nodes)
-    stale_nodes = [types.empty_1d]
-    for layer in np.unique(node_layers):
-        _mask = node_layers == layer
-        layer_nodes = nodes[_mask]
-        _nodes = get_new_nodes(cg, supervoxels[_mask], layer, parent_ts)
-        stale_mask = layer_nodes != _nodes
-        stale_nodes.append(layer_nodes[stale_mask])
-    return np.concatenate(stale_nodes)
+    stale = get_new_nodes(cg, supervoxels, node_layers, parent_ts) != nodes
+    return nodes[stale][np.argsort(node_layers[stale], kind="stable")]
 
 
-class LatestEdgesFinder:
+class Staleness:
     """
-    For each of stale_edges [[`node`, `partner`]], get their L2 edge equivalent.
-    Then get supervoxels of those L2 IDs and get parent(s) at `node` level.
-    These parents would be the new identities for the stale `partner`.
+    Which nodes are stale as of one read time, each judged once: one per edit.
+
+    A node the edit does not replace stays as first judged, since no row under it
+    changes while the edit runs. One of `replaced`, the nodes the edit replaces, turns
+    stale as the edit builds: it is stale once the edit has built up to its layer,
+    and is judged afresh each time before that. `fresh` holds the level 2 nodes whose
+    cross edges the edit read from the supervoxel edges themselves. `met` turns true
+    once a stale cx partner in a current node's cx edges was replaced for the edit.
     """
 
     def __init__(
         self,
         cg,
-        stale_edges: Iterable,
-        edge_layers: Iterable,
         parent_ts: datetime.datetime = None,
+        replaced: Iterable = (),
+        fresh: Iterable = (),
     ):
-        self.cg = cg
-        self.stale_edges = stale_edges
-        self.edge_layers = edge_layers
-        self.parent_ts = parent_ts
+        self._cg = cg
+        self._parent_ts = parent_ts
+        self.fresh = np.array(list(fresh), dtype=basetypes.NODE_ID)
+        self.replaced = np.unique(np.array(list(replaced), dtype=basetypes.NODE_ID))
+        self._replaced_layers = cg.get_chunk_layers(self.replaced)
+        self.met = False
+        # Each sorted, no node twice: a judged node is looked up, never scanned for.
+        self._current = types.empty_1d.copy()
+        self._stale = types.empty_1d.copy()
 
-        _nodes = np.unique(stale_edges)
-        self.nodes_ts_map = dict(
-            zip(
-                _nodes,
-                cg.get_node_timestamps(_nodes, return_numpy=False, normalize=True),
-            )
-        )
-        layers, coords = cg.get_chunk_layers_and_coordinates(_nodes)
-        self.layers_d = dict(zip(_nodes, layers))
-        self.coords_d = dict(zip(_nodes, coords))
-
-    def _get_children_from_cache(self, nodes):
-        children = []
-        non_cached = []
-        for node in nodes:
-            try:
-                v = CHILDREN_CACHE[node]
-                children.append(v)
-            except KeyError:
-                non_cached.append(node)
-
-        children_map = self.cg.get_children(non_cached)
-        for k, v in children_map.items():
-            CHILDREN_CACHE[k] = v
-            children.append(v)
-        return np.concatenate(children)
-
-    def _get_normalized_coords(self, node_a, node_b) -> tuple:
-        max_layer = self.layers_d[node_a]
-        coord_a, coord_b = self.coords_d[node_a], self.coords_d[node_b]
-        if self.layers_d[node_a] != self.layers_d[node_b]:
-            # normalize if nodes are not from the same layer
-            max_layer = max(self.layers_d[node_a], self.layers_d[node_b])
-            chunk_a = self.cg.get_parent_chunk_id(node_a, parent_layer=max_layer)
-            chunk_b = self.cg.get_parent_chunk_id(node_b, parent_layer=max_layer)
-            coord_a, coord_b = self.cg.get_chunk_coordinates_multiple(
-                [chunk_a, chunk_b]
-            )
-        return max_layer, tuple(coord_a), tuple(coord_b)
-
-    def _get_filtered_l2ids(self, node_a, node_b, padding: int):
-        """
-        Finds L2 IDs along opposing faces for given nodes.
-        Filterting is done by first finding L2 chunks along these faces.
-        Then get their parent chunks iteratively.
-        Then filter children iteratively using these chunks.
-        """
-        chunks_map = {}
-
-        def _filter(node):
-            result = []
-            children = np.array([node], dtype=basetypes.NODE_ID)
-            while True:
-                chunk_ids = self.cg.get_chunk_ids_from_node_ids(children)
-                mask = np.isin(chunk_ids, chunks_map[node])
-                children = children[mask]
-
-                mask = self.cg.get_chunk_layers(children) == 2
-                result.append(children[mask])
-
-                mask = self.cg.get_chunk_layers(children) > 2
-                if children[mask].size == 0:
-                    break
-                if PARENTS_CACHE is None:
-                    children = self.cg.get_children(children[mask], flatten=True)
-                else:
-                    children = self._get_children_from_cache(children[mask])
-            return np.concatenate(result)
-
-        mlayer, coord_a, coord_b = self._get_normalized_coords(node_a, node_b)
-        chunks_a, chunks_b = get_l2chunkids_along_boundary(
-            self.cg.meta, mlayer, coord_a, coord_b, padding
+    def built(self, layer: int) -> None:
+        """Tell that the edit's new nodes exist up to `layer`: what it replaced there is stale."""
+        self._stale = np.union1d(
+            self._stale, self.replaced[self._replaced_layers <= layer]
         )
 
-        chunks_map[node_a] = [[self.cg.get_chunk_id(node_a)]]
-        chunks_map[node_b] = [[self.cg.get_chunk_id(node_b)]]
-        _layer = 2
-        while _layer < mlayer:
-            chunks_map[node_a].append(chunks_a)
-            chunks_map[node_b].append(chunks_b)
-            chunks_a = np.unique(self.cg.get_parent_chunk_id_multiple(chunks_a))
-            chunks_b = np.unique(self.cg.get_parent_chunk_id_multiple(chunks_b))
-            _layer += 1
-        chunks_map[node_a] = np.concatenate(chunks_map[node_a])
-        chunks_map[node_b] = np.concatenate(chunks_map[node_b])
-        return int(mlayer), _filter(node_a), _filter(node_b)
+    def among(self, nodes: Iterable[basetypes.NODE_ID]) -> np.ndarray:
+        """The stale ones of `nodes`."""
+        nodes = np.unique(np.array(nodes, dtype=basetypes.NODE_ID))
+        known = find_sorted(self._stale, nodes) >= 0
+        asked = ~known & (find_sorted(self._current, nodes) < 0)
+        found = get_stale_nodes(self._cg, nodes[asked], parent_ts=self._parent_ts)
+        settled = nodes[asked & ~self.replaces(nodes)]
+        if settled.size:
+            is_stale = np.isin(settled, found)
+            self._stale = np.union1d(self._stale, settled[is_stale])
+            self._current = np.union1d(self._current, settled[~is_stale])
+        return np.concatenate([nodes[known], found])
 
-    def _populate_parents_cache(self, children: np.ndarray):
-        global PARENTS_CACHE
+    def known_stale(self, nodes: np.ndarray, mask: bool = False) -> np.ndarray:
+        """Those of `nodes` already judged stale, or a mask over them; nothing is read."""
+        known = find_sorted(self._stale, nodes) >= 0
+        return known if mask else nodes[known]
 
-        not_cached = []
-        for child in children:
-            try:
-                # reset lru index, these will be needed soon
-                _ = PARENTS_CACHE[child]
-            except KeyError:
-                not_cached.append(child)
+    def current(self, nodes: np.ndarray) -> None:
+        """Take `nodes` as current: each is where a climb of today's rows ended."""
+        nodes = nodes[~self.replaces(nodes)]
+        if nodes.size:
+            self._current = np.union1d(self._current, nodes)
 
-        all_parents = self.cg.get_parents(not_cached, current=False)
-        for child, parents in zip(not_cached, all_parents):
-            PARENTS_CACHE[child] = {}
-            for parent, ts in parents:
-                PARENTS_CACHE[child][ts] = parent
-
-    def _get_hierarchy(self, nodes, layer):
-        _hierarchy = [nodes]
-        for _a in nodes:
-            _hierarchy.append(
-                self.cg.get_root(
-                    _a,
-                    time_stamp=self.parent_ts,
-                    stop_layer=layer,
-                    get_all_parents=True,
-                    ceil=False,
-                    raw_only=True,
-                )
-            )
-            _children = self.cg.get_children(_a, raw_only=True)
-            _children_layers = self.cg.get_chunk_layers(_children)
-            _hierarchy.append(_children[_children_layers == 2])
-            _children = _children[_children_layers > 2]
-            while _children.size:
-                _hierarchy.append(_children)
-                _children = self.cg.get_children(_children, flatten=True, raw_only=True)
-                _children_layers = self.cg.get_chunk_layers(_children)
-                _hierarchy.append(_children[_children_layers == 2])
-                _children = _children[_children_layers > 2]
-        return np.concatenate(_hierarchy)
-
-    def _check_cross_edges_from_a(self, node_b, nodes_a, layer, parent_ts):
-        """
-        Checks to match cross edges from partners_a
-        to hierarchy of potential node from partner b.
-        """
-        if len(nodes_a) == 0:
-            return False
-
-        _hierarchy_b = self.cg.get_root(
-            node_b,
-            time_stamp=parent_ts,
-            stop_layer=layer,
-            get_all_parents=True,
-            ceil=False,
-            raw_only=True,
-        )
-        _hierarchy_b = np.append(_hierarchy_b, node_b)
-        _cx_edges_d_from_a = self.cg.get_cross_chunk_edges(
-            nodes_a, time_stamp=parent_ts
-        )
-        for _edges_d_from_a in _cx_edges_d_from_a.values():
-            _edges_from_a = _edges_d_from_a.get(layer, types.empty_2d)
-            nodes_b_from_a = _edges_from_a[:, 1]
-            hierarchy_b_from_a = self._get_hierarchy(nodes_b_from_a, layer)
-            _mask = np.isin(hierarchy_b_from_a, _hierarchy_b)
-            if np.any(_mask):
-                return True
-        return False
-
-    def _check_hierarchy_a_from_b(self, parents_a, nodes_a_from_b, layer, parent_ts):
-        """
-        Checks for overlap between hierarchy of a,
-        and hierarchy of a identified from partners of b.
-        """
-        if len(nodes_a_from_b) == 0:
-            return False
-
-        _hierarchy_a = [parents_a]
-        for _a in parents_a:
-            _hierarchy_a.append(
-                self.cg.get_root(
-                    _a,
-                    time_stamp=parent_ts,
-                    stop_layer=layer,
-                    get_all_parents=True,
-                    ceil=False,
-                    raw_only=True,
-                )
-            )
-        hierarchy_a = np.concatenate(_hierarchy_a)
-        hierarchy_a_from_b = self._get_hierarchy(nodes_a_from_b, layer)
-        return np.any(np.isin(hierarchy_a_from_b, hierarchy_a))
-
-    def _get_parents_b(self, edges, parent_ts, layer, fallback: bool = False):
-        """
-        Attempts to find new partner side nodes.
-        Gets new partners at parent_ts using supervoxels, at `parent_ts`.
-        Searches for new partners that may have any edges to `edges[:,0]`.
-        """
-        if PARENTS_CACHE is None:
-            # this cache is set only during migration
-            # also, fallback is not applicable if no migration
-            children_b = self.cg.get_children(edges[:, 1], flatten=True)
-            parents_b = np.unique(self.cg.get_parents(children_b, time_stamp=parent_ts))
-            fallback = False
-        else:
-            children_b = self._get_children_from_cache(edges[:, 1])
-            self._populate_parents_cache(children_b)
-            _parents_b, missing = get_parents_at_timestamp(
-                children_b, PARENTS_CACHE, time_stamp=parent_ts, unique=True
-            )
-            # handle cache miss cases
-            _parents_b_missed = np.unique(
-                self.cg.get_parents(missing, time_stamp=parent_ts)
-            )
-            parents_b = np.concatenate([_parents_b, _parents_b_missed])
-
-        parents_a = np.unique(edges[:, 0])
-        stale_a = get_stale_nodes(self.cg, parents_a, parent_ts=parent_ts)
-        if stale_a.size == parents_a.size or fallback:
-            # this is applicable only for v2 to v3 migration
-            # handle cases when source nodes in `edges[:,0]` are stale
-            atomic_edges_d = self.cg.get_atomic_cross_edges(stale_a)
-            partners = [types.empty_1d]
-            for _edges_d in atomic_edges_d.values():
-                _edges = _edges_d.get(layer, types.empty_2d)
-                partners.append(_edges[:, 1])
-            partners = np.concatenate(partners)
-            return np.unique(self.cg.get_parents(partners, time_stamp=parent_ts))
-
-        _cx_edges_d = self.cg.get_cross_chunk_edges(parents_b, time_stamp=parent_ts)
-        _parents_b = []
-        for _node, _edges_d in _cx_edges_d.items():
-            _edges = _edges_d.get(layer, types.empty_2d)
-            if self._check_cross_edges_from_a(_node, _edges[:, 1], layer, parent_ts):
-                _parents_b.append(_node)
-            elif self._check_hierarchy_a_from_b(
-                parents_a, _edges[:, 1], layer, parent_ts
-            ):
-                _parents_b.append(_node)
-            else:
-                _new_ids = list(self.cg.cache.new_ids)
-                if np.any(np.isin(_new_ids, parents_a)):
-                    _parents_b.append(_node)
-        return np.array(_parents_b, dtype=basetypes.NODE_ID)
-
-    def _get_parents_b_with_chunk_mask(
-        self,
-        l2ids_b: np.ndarray,
-        nodes_b_from_a: np.ndarray,
-        max_ts: datetime.datetime,
-        edge,
-    ):
-        chunks_old = self.cg.get_chunk_ids_from_node_ids(l2ids_b)
-        chunks_new = self.cg.get_chunk_ids_from_node_ids(nodes_b_from_a)
-        chunk_mask = np.isin(chunks_new, chunks_old)
-        nodes_b_from_a = nodes_b_from_a[chunk_mask]
-        _stale_nodes = get_stale_nodes(self.cg, nodes_b_from_a, parent_ts=max_ts)
-        assert _stale_nodes.size == 0, (
-            f"stale nodes remain after latest-edge resolve; "
-            f"edge={edge} stale_nodes={_stale_nodes.tolist()} max_ts={max_ts}"
-        )
-        return nodes_b_from_a
-
-    def _get_cx_edges(self, l2ids_a, max_node_ts, edge_layer, raw_only: bool = True):
-        _edges_d = self.cg.get_cross_chunk_edges(
-            node_ids=l2ids_a, time_stamp=max_node_ts, raw_only=raw_only
-        )
-        _edges = []
-        for v in _edges_d.values():
-            if edge_layer in v:
-                _edges.append(v[edge_layer])
-        return np.concatenate(_edges)
-
-    def _get_dilated_edges(self, edges):
-        layers_b = self.cg.get_chunk_layers(edges[:, 1])
-        _mask = layers_b == 2
-        _l2_edges = [edges[_mask]]
-        for _edge in edges[~_mask]:
-            _node_a, _node_b = _edge
-            _nodes_b = self.cg.get_l2children([_node_b])
-            _l2_edges.append(
-                np.array([[_node_a, _b] for _b in _nodes_b], dtype=basetypes.NODE_ID)
-            )
-        return np.unique(np.concatenate(_l2_edges), axis=0)
-
-    def _get_new_edge(
-        self, edge, edge_layer, parent_ts, padding, fallback: bool = False
-    ):
-        """
-        Attempts to find new edge(s) for the stale `edge`.
-            * Find L2 IDs on opposite sides of the face in L2 chunks along the face.
-            * Find new edges between them (before the given timestamp).
-            * If none found, expand search by adding another layer of L2 chunks.
-        """
-        node_a, node_b = edge
-        mlayer, l2ids_a, l2ids_b = self._get_filtered_l2ids(
-            node_a, node_b, padding=padding
-        )
-        if l2ids_a.size == 0 or l2ids_b.size == 0:
-            return types.empty_2d.copy()
-
-        max_ts = max(self.nodes_ts_map[node_a], self.nodes_ts_map[node_b])
-        is_l2_edge = node_a in l2ids_a and node_b in l2ids_b
-        if is_l2_edge and (l2ids_a.size == 1 and l2ids_b.size == 1):
-            _edges = np.array([edge], dtype=basetypes.NODE_ID)
-        else:
-            try:
-                _edges = self._get_cx_edges(l2ids_a, max_ts, edge_layer)
-            except ValueError:
-                _edges = self._get_cx_edges(l2ids_a, max_ts, edge_layer, raw_only=False)
-            except ValueError:
-                return types.empty_2d.copy()
-
-        mask = np.isin(_edges[:, 1], l2ids_b)
-        if np.any(mask):
-            parents_b = self._get_parents_b(_edges[mask], parent_ts, edge_layer)
-        else:
-            # partner nodes likely lifted, dilate and retry
-            _edges = self._get_dilated_edges(_edges)
-            mask = np.isin(_edges[:, 1], l2ids_b)
-            if np.any(mask):
-                parents_b = self._get_parents_b(_edges[mask], parent_ts, edge_layer)
-            else:
-                # if none of `l2ids_b` were found in edges, `l2ids_a` already have new edges
-                # so get the new identities of `l2ids_b` by using chunk mask
-                try:
-                    parents_b = self._get_parents_b_with_chunk_mask(
-                        l2ids_b, _edges[:, 1], max_ts, edge
-                    )
-                except AssertionError:
-                    parents_b = []
-                    if fallback:
-                        parents_b = self._get_parents_b(
-                            _edges, parent_ts, edge_layer, True
-                        )
-
-        parents_b = np.unique(get_new_nodes(self.cg, parents_b, mlayer, parent_ts))
-        parents_a = np.array([node_a] * parents_b.size, dtype=basetypes.NODE_ID)
-        return np.column_stack((parents_a, parents_b))
-
-    def run(self):
-        result = [types.empty_2d]
-        for edge_layer, _edge in zip(self.edge_layers, self.stale_edges):
-            max_chebyshev_distance = int(environ.get("MAX_CHEBYSHEV_DISTANCE", 3))
-            for pad in range(0, max_chebyshev_distance + 1):
-                fallback = pad == max_chebyshev_distance
-                _new_edges = self._get_new_edge(
-                    _edge,
-                    edge_layer,
-                    self.parent_ts,
-                    padding=pad,
-                    fallback=fallback,
-                )
-                if _new_edges.size:
-                    break
-                logger.note(f"{_edge}, expanding search with padding {pad+1}.")
-            assert (
-                _new_edges.size
-            ), f"No new edge found {_edge}; {edge_layer}, {self.parent_ts}"
-            result.append(_new_edges)
-        return np.concatenate(result)
+    def replaces(self, nodes: np.ndarray) -> np.ndarray:
+        """A mask over `nodes`: those the edit replaces."""
+        return find_sorted(self.replaced, nodes) >= 0
 
 
-def get_latest_edges(
-    cg,
-    stale_edges: Iterable,
-    edge_layers: Iterable,
-    parent_ts: datetime.datetime = None,
+def _through_cache(
+    cache: LRUCache, nodes: Iterable, read: Callable[[list], dict], keep: bool
+) -> dict | None:
+    """
+    Each of `nodes` through `cache`, a module LRU: a node it holds is looked up, which
+    marks it used; those it misses are read in one `read(missed)` call, each answer the
+    read gives stored. The answers by node when `keep`, else None, the cache filled alone.
+    """
+    found, missed = {}, []
+    for node in nodes:
+        try:
+            found[node] = cache[node]
+        except KeyError:
+            missed.append(node)
+    for node, answer in read(missed).items():
+        cache[node] = found[node] = answer
+    return found if keep else None
+
+
+def _children(cg, nodes: np.ndarray) -> dict[int, np.ndarray]:
+    """The children of each of `nodes`, through `CHILDREN_CACHE` when it is set."""
+    if CHILDREN_CACHE is None:
+        return cg.get_children(nodes)
+    return _through_cache(CHILDREN_CACHE, nodes, cg.get_children, keep=True)
+
+
+def _populate_parents_cache(cg, children: np.ndarray) -> None:
+    """`PARENTS_CACHE` holding the parents by time of each of `children`, those it holds
+    marked used, since they are needed soon."""
+    _through_cache(
+        PARENTS_CACHE, children, lambda missed: parents_by_time(cg, missed), keep=False
+    )
+
+
+def _parents(cg, nodes: np.ndarray, parent_ts) -> np.ndarray:
+    """The parent of each of `nodes` as of `parent_ts`, through `PARENTS_CACHE` when set."""
+    if PARENTS_CACHE is None or len(nodes) == 0:
+        return cg.get_parents(nodes, time_stamp=parent_ts)
+    _populate_parents_cache(cg, nodes)
+    found, missed = get_parents_at_timestamp(nodes, PARENTS_CACHE, parent_ts)
+    parents = np.zeros(len(nodes), dtype=basetypes.NODE_ID)
+    held = ~np.isin(nodes, missed)
+    parents[held] = found
+    if missed:
+        # the cache let go of these while it filled: one read for all of them
+        parents[~held] = cg.get_parents(nodes[~held], time_stamp=parent_ts)
+    return parents
+
+
+def _unheld(
+    cg, partners: np.ndarray, current: np.ndarray, holder_layer: int, parent_ts
 ) -> np.ndarray:
     """
-    For each of stale_edges [[`node`, `partner`]], get their L2 edge equivalent.
-    Then get supervoxels of those L2 IDs and get parent(s) at `node` level.
-    These parents would be the new identities for the stale `partner`.
+    Those of `partners` that cx edges holding `current` do not hold yet: neither among
+    them, nor under one of them that sits above the holding node's layer, where a lift
+    cannot reach.
     """
-    return LatestEdgesFinder(cg, stale_edges, edge_layers, parent_ts).run()
+    partners = partners[~np.isin(partners, current)]
+    above = current[cg.get_chunk_layers(current) > holder_layer]
+    if partners.size == 0 or above.size == 0:
+        return partners
+    return partners[_joined(cg, partners, above, parent_ts) == 0]
+
+
+def _settled_successors(
+    cg, node: int, layer: int, partners: np.ndarray, parent_ts, fresh: np.ndarray
+) -> dict[int, np.ndarray]:
+    """
+    The successors of each level 2 node of `partners` in `node`'s cross edges at `layer`,
+    where the rows at hand settle them: the one parent all its supervoxels have now, or,
+    when those parents are all among `fresh`, the ones with `node` as a cx partner, since
+    the open edit read their cross edges from the supervoxel edges.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`.
+    """
+    settled = {}
+    partners = partners[cg.get_chunk_layers(partners) == 2]
+    if partners.size == 0:
+        return settled
+    children_d = _children(cg, partners)
+    supervoxels = [children_d[name] for name in partners]
+    # one read holds the parent of every supervoxel of every cx partner
+    parents = _parents(cg, np.concatenate(supervoxels), parent_ts)
+    bounds = np.cumsum([len(of_partner) for of_partner in supervoxels])[:-1]
+    split = {}
+    for name, of_partner in zip(partners, np.split(parents, bounds)):
+        pieces = np.unique(of_partner)
+        if pieces.size == 1:
+            settled[name] = pieces
+        elif np.isin(pieces, fresh).all():
+            split[name] = pieces
+    if split:
+        pieces = np.unique(np.concatenate(list(split.values())))
+        mine = np.array([node], dtype=basetypes.NODE_ID)
+        asked = [(piece, layer, mine) for piece in pieces]
+        holding = pieces[_holding(cg, asked, parent_ts)]
+        for name, of_name in split.items():
+            settled[name] = of_name[np.isin(of_name, holding)]
+    return settled
+
+
+def _lie_over(
+    cg, nodes: np.ndarray, places: np.ndarray, first: np.ndarray, sought: np.ndarray
+) -> np.ndarray:
+    """
+    For each place, whether one of `nodes`, live or replaced, each for its place in
+    `places`, is or lies over one of the place's nodes in `sought`, rows of a place and a
+    node, all of one chunk, one of them in `first`. Down the children each lists, which no
+    later edit changes: one read a level, into the chunks over the nodes sought, and none
+    more for a place once one is met.
+    """
+    found = np.zeros(len(first), dtype=bool)
+    low, corners = cg.get_chunk_layers_and_coordinates(first)
+    while nodes.size:
+        found[places[in2d(np.column_stack((places, nodes)), sought)]] = True
+        above, coords = cg.get_chunk_layers_and_coordinates(nodes)
+        over = get_chunk_coords_over(cg.meta, corners[places], low[places], above)
+        down = (above > low[places]) & (coords == over).all(axis=1) & ~found[places]
+        places, nodes = places[down], nodes[down]
+        lists = _children(cg, np.unique(nodes)) if nodes.size else {}
+        lists = [lists[node] for node in nodes]
+        places = np.repeat(places, [len(one) for one in lists])
+        nodes = np.concatenate([types.empty_1d, *lists]).astype(basetypes.NODE_ID)
+    return found
+
+
+def _holding(
+    cg,
+    asked: list[tuple[int, int, np.ndarray]],
+    parent_ts,
+    *,
+    stored: bool = False,
+    level2: bool = False,
+) -> np.ndarray:
+    """
+    For each of `asked`, a node, a layer, and nodes of one chunk across from it: whether
+    the node's cx edges at the layer hold one of those, or a node over one of them, live
+    or replaced since: one read of every cell, then `_lie_over`'s. `stored=True` reads the
+    cells without what an open edit stated; with `level2` a cell counts for its cx
+    partners at level 2 alone, each one node's and no other's.
+    """
+    if not asked:
+        return np.zeros(0, dtype=bool)
+    nodes, layers, sought = zip(*asked)
+    cells = cg.get_cross_chunk_edges(
+        np.unique(nodes), time_stamp=parent_ts, stored=stored
+    )
+    held = [cells[n].get(at, types.empty_2d)[:, 1] for n, at in zip(nodes, layers)]
+    if level2:
+        held = [one[cg.get_chunk_layers(one) == 2] for one in held]
+    # Each held node, and beside it the place in `asked` it is held for.
+    every = np.arange(len(asked), dtype=basetypes.NODE_ID)
+    places = np.repeat(every, [len(one) for one in held])
+    held = np.concatenate([types.empty_1d, *held]).astype(basetypes.NODE_ID)
+    first = np.array([one[0] for one in sought], dtype=basetypes.NODE_ID)
+    sought = np.column_stack(
+        (np.repeat(every, [len(one) for one in sought]), np.concatenate(sought))
+    )
+    return _lie_over(cg, held, places, first, sought)
+
+
+def _lines(
+    cg, nodes: np.ndarray, layer, parent_ts, *, stored: bool = False
+) -> np.ndarray:
+    """Each of `nodes` over its ancestors at or below `layer`, one layer or one for each
+    node, a column a node; 0 past its last. `stored` as `get_new_nodes` takes it."""
+    lines = [np.array(nodes, dtype=basetypes.NODE_ID).ravel()]
+    for places, parents in _climb(cg, lines[0], layer, parent_ts, stored):
+        level = np.zeros(len(lines[0]), dtype=basetypes.NODE_ID)
+        level[places] = parents
+        lines.append(level)
+    return np.stack(lines)
+
+
+def _lost_names(
+    cg,
+    was_stale: dict[tuple[int, int], np.ndarray],
+    names_now: dict[tuple[int, int], np.ndarray],
+    parent_ts,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    By node and layer, the stale cx partners of `was_stale` that no cx partner the node
+    holds now, in `names_now`, took the place of: no supervoxel of such a one lies under
+    one of them.
+
+    A stale cx partner's first supervoxel settles most, in one climb for all of them; only
+    one it does not settle has its subtree read, by `_holds_none`.
+    """
+    stale = np.unique(np.concatenate([types.empty_1d, *was_stale.values()]))
+    every = np.concatenate([types.empty_1d, *names_now.values()])
+    if stale.size == 0:
+        return {}
+    top = cg.get_chunk_layers(every).max() if every.size else 2
+    lines = _lines(cg, cg.get_single_leaf_multiple(stale), top, parent_ts)
+    lost = {}
+    for key, partners in was_stale.items():
+        of_names = lines[:, np.searchsorted(stale, partners)]
+        unsettled = partners[~np.isin(of_names, names_now[key]).any(axis=0)]
+        gone = [n for n in unsettled if _holds_none(cg, n, names_now[key], parent_ts)]
+        if gone:
+            lost[key] = np.array(gone, dtype=basetypes.NODE_ID)
+    return lost
+
+
+def _holds_none(cg, name: int, partners: np.ndarray, parent_ts) -> bool:
+    """
+    Whether no supervoxel of the stale node `name` lies under one of `partners`.
+
+    The subtree of `name` is read a level at a time, each node by its first supervoxel.
+    A current node no higher than any of `partners` is read no further: all its supervoxels
+    climb the way its first one does from there.
+    """
+    if partners.size == 0:
+        return True
+    name_layers = cg.get_chunk_layers(partners)
+    frontier = np.array([name], dtype=basetypes.NODE_ID)
+    while frontier.size:
+        children = np.concatenate(list(_children(cg, frontier).values()))
+        layers = cg.get_chunk_layers(children)
+        firsts = children.copy()
+        firsts[layers > 1] = cg.get_single_leaf_multiple(children[layers > 1])
+        lines = _lines(cg, firsts, max(name_layers.max(), layers.max()), parent_ts)
+        if np.isin(lines, partners).any():
+            return False
+        current = (lines == children).any(axis=0)
+        frontier = children[~(current & (layers <= name_layers.min()))]
+        frontier = frontier[cg.get_chunk_layers(frontier) > 1]
+    return True
+
+
+def _joined(
+    cg, far: np.ndarray, nodes: np.ndarray, parent_ts=None, *, replaced: bool = False
+) -> np.ndarray:
+    """
+    For each of the supervoxels `far`, the one of `nodes` it lies under, 0 for none: a
+    supervoxel edge stands behind a cx partner only when its far end does. Live nodes are
+    read as of `parent_ts`, through the parents an open edit stated; `replaced` says they
+    are replaced ones, each read where its subtree is whole.
+    """
+    under = np.zeros(len(far), dtype=basetypes.NODE_ID)
+    if len(far) == 0 or len(nodes) == 0:
+        return under
+    layers = cg.get_chunk_layers(nodes)
+    if not replaced:
+        # One climb to the highest of `nodes`' layers: each supervoxel's lowest
+        # ancestor among them, as a climb to each layer in turn, lowest first, found.
+        start = np.isin(far, nodes)
+        under[start] = far[start]
+        for places, parents in _climb(cg, far, layers.max(), parent_ts, False):
+            free = under[places] == 0
+            held = free & np.isin(parents, nodes)
+            under[places[held]] = parents[held]
+        return under
+    held = _under_replaced(cg, far, nodes, layers)
+    # Level 2 nodes first, then those above in the order given, each on far ends still free.
+    for column in np.concatenate(
+        [np.flatnonzero(layers == 2), np.flatnonzero(layers > 2)]
+    ):
+        under[(under == 0) & held[:, column]] = nodes[column]
+    return under
+
+
+def _under_replaced(cg, far: np.ndarray, nodes: np.ndarray, layers) -> np.ndarray:
+    """
+    A mask, a row for each of the supervoxels `far` and a column for each of the replaced
+    `nodes`, true where the supervoxel lies under the node, each node read where its
+    subtree is whole: a level 2 node by its children, one above at its own time stamp.
+    """
+    held = np.zeros((len(far), len(nodes)), dtype=bool)
+    level2 = np.flatnonzero(layers == 2)
+    children = _children(cg, np.unique(nodes[level2])) if level2.size else {}
+    for column in level2:
+        held[:, column] = np.isin(far, children[nodes[column]])
+    upper = np.flatnonzero(layers > 2)
+    # A node's subtree is whole at its own time stamp, and never changes after.
+    created_at = (
+        cg.get_node_timestamps(nodes[upper], return_numpy=False) if upper.size else []
+    )
+    for column, created in zip(upper, created_at):
+        line = get_new_nodes(cg, far, layers[column], created, stored=True)
+        held[:, column] = line == nodes[column]
+    return held
+
+
+def on_chain(
+    cg, far: np.ndarray, nodes: np.ndarray, parent_ts=None, *, replaced: bool = False
+) -> np.ndarray:
+    """
+    The chain test: a mask, a row for each of `far` and a column for each of `nodes`,
+    true where the two lie on one chain, so a far end gets every held node of its chain,
+    not only the lowest one `_joined` gives. `far` may hold nodes as well as supervoxels.
+    X is on Y's chain when X lifted to Y's layer is Y, or Y lifted to X's layer is X.
+    Live ones climb together, in the one climb: each far end to the highest of `nodes`'
+    layers, meeting the held nodes over it, and each held node below a far end's layer
+    to the highest of those, meeting the far ends over it. `replaced` nodes are read by
+    `_under_replaced`, as `_joined` reads them, each far end a supervoxel credited every one.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`.
+    """
+    far = np.asarray(far, dtype=basetypes.NODE_ID).ravel()
+    nodes = np.asarray(nodes, dtype=basetypes.NODE_ID).ravel()
+    held = np.equal.outer(far, nodes)
+    if held.size == 0:
+        return held
+    layers = cg.get_chunk_layers(nodes)
+    if replaced:
+        return held | _under_replaced(cg, far, nodes, layers)
+    far_top = cg.get_chunk_layers(far).max()
+    rise = np.flatnonzero(layers < far_top)
+    climbing = np.concatenate([far, nodes[rise]])
+    tops = np.concatenate(
+        [np.full(far.size, layers.max()), np.full(rise.size, far_top)]
+    )
+    for places, parents in _climb(cg, climbing, tops, parent_ts, False):
+        own = places < far.size
+        held[places[own]] |= np.equal.outer(parents[own], nodes)
+        columns = rise[places[~own] - far.size]
+        held[:, columns] |= np.equal.outer(far, parents[~own])
+    return held
+
+
+class _Behind(NamedTuple):
+    """The active supervoxel pairs of a level 2 node that lay under its stale cx partners
+    at a layer, a place for each pair."""
+
+    near: np.ndarray
+    #: The parent of the pair's far end, a level 2 node.
+    far: np.ndarray
+    #: A column for each stale cx partner: whether the far end lay under it.
+    under: np.ndarray
+
+
+def _held_back(
+    cg, behind: dict[tuple[int, int], _Behind], parent_ts
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    By node and layer, those of the far nodes of `behind` a stale cx partner stood for:
+    the ones that hold the node back, by `_holding`. A cx edge is held from both its ends,
+    so an active pair that neither end's cx edges hold joins nothing yet. A stale cx
+    partner none of whose far nodes holds the node back stood for all of them, so one with
+    a single far node is not asked about.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`.
+    """
+    asked = []
+    for (node, layer), one in behind.items():
+        parted = [np.unique(one.far[lay]) for lay in one.under.T]
+        parted = [types.empty_1d, *(far for far in parted if far.size > 1)]
+        for far in np.unique(np.concatenate(parted)):
+            near = np.unique(one.near[one.far == far])
+            asked.append(((node, layer), (far, layer, near)))
+    holding = _holding(cg, [one for _, one in asked], parent_ts)
+    back = defaultdict(list)
+    for (key, (far, *_)), holds in zip(asked, holding):
+        if holds:
+            back[key].append(far)
+    given = {}
+    for key, one in behind.items():
+        held = np.isin(one.far, np.array(back[key], dtype=basetypes.NODE_ID))
+        unknown = ~one.under[held].any(axis=0)
+        given[key] = np.unique(one.far[held | one.under[:, unknown].any(axis=1)])
+    return given
+
+
+def _left_apart(
+    cg,
+    pairs: np.ndarray,
+    under: np.ndarray,
+    stale_partners: np.ndarray,
+    parent_ts,
+) -> np.ndarray:
+    """
+    The far ends of those of a level 2 node's supervoxel `pairs`, of one layer, that are
+    edges of one object still, though they read inactive; `under` has a column for each of
+    the node's `stale_partners`, true where a pair lay under it. Such a pair was an edge
+    while that partner was current: the node holds the partner, and the level 2 node over
+    the pair's far end at the partner's own time held the node back, one of the two by a
+    level 2 node. A cx partner above level 2 lies over other nodes too, so two of those
+    can meet over nodes that only touch. None has been cut since: an edit makes the node
+    at each end of a pair it cuts anew, from the active pairs alone.
+    """
+    roots = cg.get_roots(
+        pairs.ravel(), time_stamp=parent_ts, stored=True, fail_to_zero=True
+    ).reshape(-1, 2)
+    one = (roots[:, 0] == roots[:, 1]) & (roots[:, 0] != 0)
+    pairs, under = pairs[one], under[one]
+    if len(pairs) == 0:
+        return types.empty_1d
+    layer = int(cg.get_cross_chunk_edges_layer(pairs[:1])[0])
+    low = cg.get_chunk_layers(stale_partners) == 2
+    ends = [types.empty_1d]
+    for level2, columns in ((False, low), (True, ~low)):
+        asked, places = [], []
+        for column in np.flatnonzero(columns & under.any(axis=0)):
+            at = np.flatnonzero(under[:, column])
+            partner = stale_partners[[column]]
+            created = cg.get_node_timestamps(partner, return_numpy=False)[0]
+            was = get_new_nodes(cg, pairs[at, 1], 2, created, stored=True)
+            for node in np.unique(was):
+                here = at[was == node]
+                asked.append((node, layer, np.unique(pairs[here, 0])))
+                places.append(here)
+        held = _holding(cg, asked, parent_ts, stored=True, level2=level2)
+        ends += [pairs[here, 1] for here, holds in zip(places, held) if holds]
+    return np.unique(np.concatenate(ends))
+
+
+def _far_parents(
+    cg,
+    pairs: np.ndarray,
+    stale_partners: np.ndarray,
+    parent_ts,
+) -> tuple[_Behind, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    The supervoxel `pairs` that lay under one of `stale_partners` and whose edge is active,
+    each with its far end's parent as of `parent_ts`: both ends shared a node one layer
+    above the pair's cx edge layer in storage at `parent_ts`. With them, those of
+    `stale_partners` that no active edge lay under, among those the ones no pair lay under
+    at all, and the far ends' parents of the edges `_left_apart` finds.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`.
+    """
+    # For each pair, every stale cx partner its far end lay under.
+    under = on_chain(cg, pairs[:, 1], stale_partners, replaced=True)
+    paired = under.any(axis=1)
+    # A cx partner no pair lay under stands for no edge of the node, active or not.
+    unpaired = stale_partners[~under.any(axis=0)]
+    pairs, under = pairs[paired], under[paired]
+    apart = types.empty_1d
+    if len(pairs):
+        active = active_pairs(cg, pairs, parent_ts, stored=True)
+        if not active.all():
+            off, lay = pairs[~active], under[~active]
+            ends = _left_apart(cg, off, lay, stale_partners, parent_ts)
+            apart = np.unique(_parents(cg, ends, parent_ts))
+        pairs, under = pairs[active], under[active]
+    lost = stale_partners[~under.any(axis=0)]
+    ends, places = np.unique(pairs[:, 1], return_inverse=True)
+    far = _parents(cg, ends, parent_ts)[places]
+    return _Behind(pairs[:, 0], far, under), lost, unpaired, apart
+
+
+def _level2_replacements(
+    cg,
+    held: dict[int, dict[int, np.ndarray]],
+    wanted: dict[int, set[int]],
+    stale: np.ndarray,
+    parent_ts,
+    fresh: np.ndarray = types.empty_1d,
+    atomic_cross_edges_stored: bool = False,
+    *,
+    old_ids: np.ndarray = types.empty_1d,
+    unresolved: UnresolvedFn,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    The cx partners that take the place of each level 2 node's stale ones, from its own
+    supervoxel edges. A version 3 graph expires the pairs stored with a level 2 node, so
+    they are never read for one: the rows at hand settle a stale cx partner, or else the
+    chunk's edges do. `atomic_cross_edges_stored` says the graph is version 2, where every
+    level 2 node holds its pairs, and they are read first; `old_ids` are the nodes the
+    open edit replaces; `unresolved` takes the stale cx partners no active supervoxel edge
+    lay under, and the nodes of its object at the far ends of those not active.
+    """
+    nodes = np.array(list(wanted), dtype=basetypes.NODE_ID)
+    stored = cg.get_atomic_cross_edges(nodes) if atomic_cross_edges_stored else {}
+    found, unsettled = {}, {}
+    for node in nodes:
+        for layer in wanted[node]:
+            layer_partners = held[node][layer]
+            stale_partners = layer_partners[np.isin(layer_partners, stale)]
+            settled = {}
+            if stored.get(node, {}).get(layer) is None:
+                settled = _settled_successors(
+                    cg, node, layer, stale_partners, parent_ts, fresh
+                )
+            found[(node, layer)] = [types.empty_1d, *settled.values()]
+            unsettled[(node, layer)] = stale_partners[
+                ~np.isin(stale_partners, list(settled))
+            ]
+
+    pairs = _supervoxel_pairs(cg, unsettled, stored, parent_ts, old_ids)
+    behind = {}
+    for (node, layer), stale_partners in unsettled.items():
+        if stale_partners.size:
+            behind[(node, layer)], lost, unpaired, apart = _far_parents(
+                cg, pairs[(node, layer)], stale_partners, parent_ts
+            )
+            if lost.size:
+                unresolved(node, layer, Unresolved.NO_SUPERVOXEL_EDGE, lost, unpaired)
+            if apart.size:
+                unresolved(node, layer, Unresolved.APART, apart, types.empty_1d)
+    # The pairs stored with a node are those it was joined by: each far node is one's.
+    joined = {key for key in behind if stored.get(key[0], {}).get(key[1]) is not None}
+    for key in joined:
+        found[key].append(np.unique(behind.pop(key).far))
+    for key, far in _held_back(cg, behind, parent_ts).items():
+        found[key].append(far)
+    replaced = {}
+    for node, layer in unsettled:
+        layer_partners = held[node][layer]
+        replaced[(node, layer)] = _unheld(
+            cg,
+            np.unique(np.concatenate(found[(node, layer)])),
+            layer_partners[~np.isin(layer_partners, stale)],
+            2,
+            parent_ts,
+        )
+    return replaced
+
+
+def _supervoxel_pairs(
+    cg,
+    unsettled: dict[tuple[int, int], np.ndarray],
+    stored: dict[int, dict[int, np.ndarray]],
+    parent_ts,
+    old_ids: np.ndarray,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    The supervoxel cross edges of each level 2 node at its layer, for every node and layer
+    of `unsettled` a stale cx partner is left on: those `stored` holds for it, else the
+    chunk's as of `parent_ts`, read once for all such nodes; apart for those of `old_ids`,
+    the nodes the open edit replaces, since the nodes it made list their supervoxels too.
+    """
+    pairs = {
+        (node, layer): stored.get(node, {}).get(layer)
+        for (node, layer), partners in unsettled.items()
+        if partners.size
+    }
+    unread = [node for (node, _), held in pairs.items() if held is None]
+    unread = np.unique(np.array(unread, dtype=basetypes.NODE_ID))
+    old, from_file = np.isin(unread, old_ids), {}
+    for nodes in (unread[~old], unread[old]):
+        if nodes.size:
+            from_file.update(edge_file_pairs(cg, nodes, parent_ts))
+    for (node, layer), held in pairs.items():
+        if held is None:
+            of_node = from_file[node]
+            pairs[(node, layer)] = of_node[
+                cg.get_cross_chunk_edges_layer(of_node) == layer
+            ]
+    return pairs
+
+
+def _replacements(
+    cg,
+    held: dict[int, dict[int, np.ndarray]],
+    wanted: dict[int, set[int]],
+    stale: np.ndarray,
+    parent_ts,
+    judged: Staleness,
+    atomic_cross_edges_stored: bool = False,
+    *,
+    unresolved: UnresolvedFn,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    For each node and layer of `wanted`, the cx partners that take the place of the node's
+    stale ones at that layer: a level 2 node's from its supervoxel edges, any other node's
+    from its children's cx edges there.
+
+    `held` holds each wanted node's cx partners by layer, and `stale` the stale nodes
+    among them. A stale cx partner no cx edges below account for gets no replacement.
+    """
+    level2 = {n: ls for n, ls in wanted.items() if cg.get_chunk_layer(n) == 2}
+    upper = {n: ls for n, ls in wanted.items() if n not in level2}
+    replaced = {}
+    if level2:
+        replaced.update(
+            _level2_replacements(
+                cg,
+                held,
+                level2,
+                stale,
+                parent_ts,
+                judged.fresh,
+                atomic_cross_edges_stored,
+                old_ids=judged.replaced,
+                unresolved=unresolved,
+            )
+        )
+    if upper:
+        replaced.update(
+            _upper_replacements(
+                cg,
+                held,
+                upper,
+                stale,
+                parent_ts,
+                judged,
+                atomic_cross_edges_stored,
+                unresolved=unresolved,
+            )
+        )
+    return replaced
+
+
+class _Told(NamedTuple):
+    """The cx partners of one child of a node at one cx edge layer, and their lifts."""
+
+    node: int
+    layer: int
+    child: int
+    partners: np.ndarray
+    #: Each cx partner lifted to the node's layer; 0 for one already judged stale.
+    lifted: np.ndarray
+
+
+def _upper_replacements(
+    cg,
+    held: dict[int, dict[int, np.ndarray]],
+    wanted: dict[int, set[int]],
+    stale: np.ndarray,
+    parent_ts,
+    judged: Staleness,
+    atomic_cross_edges_stored: bool,
+    *,
+    unresolved: UnresolvedFn,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    `_replacements` for nodes above level 2: the cx partners of each node's children at
+    the layer, their own stale ones replaced the same way, each lifted to its layer, less
+    the node's own; `unresolved` takes a stale cx partner nothing takes the place of.
+    """
+    nodes = np.array(list(wanted), dtype=basetypes.NODE_ID)
+    node_layers = cg.get_chunk_layers(nodes)
+    children_d = _children(cg, nodes)
+    children = np.unique(np.concatenate([children_d[node] for node in nodes]))
+    child_named = _child_names(cg, children, set().union(*wanted.values()), parent_ts)
+    told = _lifted(
+        cg, wanted, nodes, node_layers, children_d, child_named, judged, parent_ts
+    )
+    current = {
+        (node, layer): held[node][layer][~np.isin(held[node][layer], stale)]
+        for node in nodes
+        for layer in wanted[node]
+    }
+    stale_lifts = _stale_lifts(told, current, judged)
+    found, below = _from_below(
+        cg,
+        told,
+        stale_lifts,
+        child_named,
+        parent_ts,
+        judged,
+        atomic_cross_edges_stored,
+        unresolved=unresolved,
+    )
+
+    recorded = {(one.node, one.layer) for one in told}
+    keys, lowers = [], []
+    for node, node_layer in zip(nodes, node_layers):
+        for layer in wanted[node]:
+            keys.append((node, node_layer, layer))
+            lowers.append(
+                np.concatenate(
+                    [types.empty_1d]
+                    + [below.get((c, layer), types.empty_1d) for c in children_d[node]]
+                )
+            )
+    # Every cell's replacements from below lifted to its node's layer in one climb.
+    lifted = _each_lifted(cg, lowers, [key[1] for key in keys], parent_ts)
+    replaced, was_stale, names_now = {}, {}, {}
+    for (node, node_layer, layer), lower in zip(keys, lifted):
+        layer_partners = held[node][layer]
+        stale_partners = layer_partners[np.isin(layer_partners, stale)]
+        if (node, layer) in recorded:
+            was_stale[(node, layer)] = stale_partners
+        else:
+            # Where no child records an edge at all, nothing replaces a cx partner.
+            if stale_partners.size:
+                why = Unresolved.NO_CHILD_EDGE
+                unresolved(node, layer, why, stale_partners, types.empty_1d)
+        partners = np.concatenate([*found[(node, layer)], lower])
+        replaced[(node, layer)] = _unheld(
+            cg, np.unique(partners), current[(node, layer)], node_layer, parent_ts
+        )
+        names_now[(node, layer)] = np.concatenate(
+            [current[(node, layer)], replaced[(node, layer)]]
+        )
+    # A stale cx partner stood for an edge. With no node over any of its supervoxels among
+    # the node's cx partners now, nothing below accounts for that edge: it is not found.
+    # One that has such a node is taken as replaced; the cx edges say which piece has it.
+    for (node, layer), lost in _lost_names(cg, was_stale, names_now, parent_ts).items():
+        if lost.size:
+            unresolved(node, layer, Unresolved.NO_REPLACEMENT, lost, types.empty_1d)
+    return replaced
+
+
+def _child_names(
+    cg, children: np.ndarray, layers: set[int], parent_ts
+) -> dict[int, dict[int, np.ndarray]]:
+    """The cx partners of each of `children` at each of `layers`, as of `parent_ts`."""
+    cells = cg.get_cross_chunk_edges(children, time_stamp=parent_ts)
+    return {
+        child: {at: e[:, 1] for at, e in of_child.items() if at in layers and len(e)}
+        for child, of_child in cells.items()
+    }
+
+
+def _lifted(
+    cg,
+    wanted: dict[int, set[int]],
+    nodes: np.ndarray,
+    node_layers: np.ndarray,
+    children_d: dict[int, np.ndarray],
+    child_named: dict[int, dict[int, np.ndarray]],
+    judged: Staleness,
+    parent_ts,
+) -> list[_Told]:
+    """
+    What every child tells of its node at each wanted layer, each cx partner lifted to the
+    node's layer: one climb for all the nodes, each partner to its own node's layer. One
+    already judged stale is not climbed and lifts to 0.
+    """
+    keys, given, lift_to = [], [], []
+    for node_layer in np.unique(node_layers):
+        for node in nodes[node_layers == node_layer]:
+            for layer in wanted[node]:
+                for child in children_d[node]:
+                    if layer in child_named[child]:
+                        keys.append((node, layer, child))
+                        given.append(child_named[child][layer])
+                        lift_to.append(node_layer)
+    if not keys:
+        return []
+    partners = np.concatenate([types.empty_1d, *given])
+    partners[judged.known_stale(partners, mask=True)] = 0
+    bounds = np.cumsum([len(part) for part in given])[:-1]
+    lifted = _each_lifted(cg, np.split(partners, bounds), lift_to, parent_ts)
+    return [_Told(*key, part, lift) for key, part, lift in zip(keys, given, lifted)]
+
+
+def _each_lifted(
+    cg, parts: list[np.ndarray], layers: list[int], parent_ts
+) -> list[np.ndarray]:
+    """
+    `get_new_nodes` of each of `parts` to its layer in `layers`, all of them in one
+    climb, a piece for each part in order.
+    """
+    sizes = [len(part) for part in parts]
+    every = np.concatenate([types.empty_1d, *parts])
+    lifted = get_new_nodes(cg, every, np.repeat(layers, sizes), parent_ts)
+    return np.split(lifted, np.cumsum(sizes)[:-1]) if parts else []
+
+
+def _stale_lifts(
+    told: list[_Told], current: dict[tuple[int, int], np.ndarray], judged: Staleness
+) -> np.ndarray:
+    """
+    The stale ones among the lifts not yet among a node's cx partners. A lift among them
+    is not judged: it stands for an edge the node has.
+    """
+    unheld = [
+        one.lifted[~np.isin(one.lifted, current[(one.node, one.layer)])] for one in told
+    ]
+    unheld = np.concatenate([types.empty_1d, *unheld])
+    return judged.among(unheld[unheld != 0])
+
+
+def _from_below(
+    cg,
+    told: list[_Told],
+    stale_lifts: np.ndarray,
+    child_named: dict[int, dict[int, np.ndarray]],
+    parent_ts,
+    judged: Staleness,
+    atomic_cross_edges_stored: bool,
+    *,
+    unresolved: UnresolvedFn,
+) -> tuple[dict[tuple[int, int], list[np.ndarray]], dict[tuple[int, int], np.ndarray]]:
+    """
+    The current lifts of each node and layer, and, by child and layer, the replacements
+    of every child's cx partner that is stale or lifts to a stale node: `_replacements` on
+    the children.
+    """
+    stale_below, deeper = [types.empty_1d], defaultdict(set)
+    found = defaultdict(lambda: [types.empty_1d])
+    for one in told:
+        is_stale = (one.lifted == 0) | np.isin(one.lifted, stale_lifts)
+        found[(one.node, one.layer)].append(one.lifted[~is_stale])
+        if is_stale.any():
+            stale_below.append(one.partners[is_stale])
+            deeper[one.child].add(one.layer)
+    below = _replacements(
+        cg,
+        child_named,
+        deeper,
+        np.unique(np.concatenate(stale_below)),
+        parent_ts,
+        judged,
+        atomic_cross_edges_stored,
+        unresolved=unresolved,
+    )
+    return found, below
+
+
+def _as_edges(replaced: dict[tuple[int, int], np.ndarray], layer: int = None):
+    """`replaced` as rows [[node, cx partner]], of one layer when `layer` is given."""
+    rows = [types.empty_2d]
+    for (node, at), partners in replaced.items():
+        if layer is None or at == layer:
+            rows.append(cx_rows(node, partners))
+    return np.concatenate(rows).astype(basetypes.NODE_ID)
+
+
+def resolve_names(
+    cg,
+    cells: dict[tuple[int, int], np.ndarray],
+    stale: np.ndarray,
+    parent_ts,
+    judged: Staleness,
+    *,
+    unresolved: UnresolvedFn,
+) -> dict[tuple[int, int], np.ndarray]:
+    """
+    By node and layer, the cx edges in `cells` holding one of `stale`, those cx partners
+    replaced as any stale one is: from the cx edges below, a level 2 node's from its
+    supervoxel edges; `unresolved` takes one nothing takes the place of.
+    """
+    held, wanted = defaultdict(dict), defaultdict(set)
+    for (node, layer), partners in cells.items():
+        if np.isin(partners, stale).any():
+            held[node][layer] = partners
+            wanted[node].add(layer)
+    if not wanted:
+        return {}
+    resolved = {}
+    replaced = _replacements(
+        cg, held, wanted, stale, parent_ts, judged, unresolved=unresolved
+    )
+    for (node, layer), partners in replaced.items():
+        judged.current(partners)
+        layer_partners = held[node][layer]
+        resolved[(node, layer)] = np.union1d(
+            layer_partners[~np.isin(layer_partners, stale)], partners
+        )
+    return resolved
 
 
 def get_latest_edges_wrapper(
-    cg, cx_edges_d: dict, parent_ts: datetime.datetime = None
-) -> tuple[dict, np.ndarray]:
+    cg,
+    cx_edges_d: dict[int, np.ndarray],
+    parent_ts: datetime.datetime = None,
+    *,
+    judged: Staleness = None,
+    atomic_cross_edges_stored: bool = False,
+    unresolved: UnresolvedFn,
+) -> tuple[dict[int, np.ndarray], np.ndarray]:
     """
-    Helper function to filter stale edges and replace with latest edges.
-    Filters out edges with nodes stale in source, edges[:,0], at given timestamp.
+    The edges of `cx_edges_d` with each stale cx partner of a current source replaced by
+    the latest, and the nodes they hold; `judged`, an edit's record of the cx partners it
+    has judged, spares judging one twice. `atomic_cross_edges_stored` is the upgrade's
+    alone to set: a version 2 graph stores each level 2 node's supervoxel cross edges with
+    it, and a version 3 graph expires them. `unresolved` takes each stale cx partner
+    nothing takes the place of: the caller decides what that means.
     """
-    nodes = [types.empty_1d]
-    new_cx_edges_d = {0: types.empty_2d}
-
     all_edges = np.concatenate(list(cx_edges_d.values()))
     all_edge_nodes = np.unique(all_edges)
-    all_stale_nodes = get_stale_nodes(cg, all_edge_nodes, parent_ts=parent_ts)
+    if judged is None:
+        judged = Staleness(cg, parent_ts)
+    all_stale_nodes = judged.among(all_edge_nodes)
     if all_stale_nodes.size == 0:
         return cx_edges_d, all_edge_nodes
 
+    kept, held, wanted = _naming_stale(cx_edges_d, all_stale_nodes)
+    judged.met = judged.met or bool(wanted)
+    replaced = _replacements(
+        cg,
+        held,
+        wanted,
+        all_stale_nodes,
+        parent_ts,
+        judged,
+        atomic_cross_edges_stored,
+        unresolved=unresolved,
+    )
+    for (node, layer), partners in replaced.items():
+        judged.current(partners)
+        logger.debug(
+            f"{node} at layer {layer}: stale partners -> {partners}; {parent_ts}"
+        )
+
+    nodes = [types.empty_1d]
+    new_cx_edges_d = {0: types.empty_2d}
+    for layer, parts in kept.items():
+        parts.append(_as_edges(replaced, layer))
+        new_cx_edges_d[layer] = np.concatenate(parts).astype(basetypes.NODE_ID)
+        nodes.append(np.unique(new_cx_edges_d[layer]))
+    return new_cx_edges_d, np.concatenate(nodes)
+
+
+def _naming_stale(
+    cx_edges_d: dict[int, np.ndarray], stale: np.ndarray
+) -> tuple[
+    dict[int, list[np.ndarray]], dict[int, dict[int, np.ndarray]], dict[int, set[int]]
+]:
+    """
+    The edges of `cx_edges_d` sorted three ways: by layer, those kept as they are, an
+    edge from a stale node or one with no stale cx partner; every cx partner, by layer, of
+    each current node with a stale one; and the layers each such node has one at.
+    """
+    kept = {}
+    held, wanted = defaultdict(dict), defaultdict(set)
     for layer, _cx_edges in cx_edges_d.items():
         if _cx_edges.size == 0:
             continue
+        stale_source_mask = np.isin(_cx_edges[:, 0], stale)
+        current = _cx_edges[~stale_source_mask]
+        stale_destination_mask = np.isin(current[:, 1], stale)
+        kept[layer] = [_cx_edges[stale_source_mask], current[~stale_destination_mask]]
+        for node in np.unique(current[stale_destination_mask][:, 0]):
+            held[node][layer] = current[current[:, 0] == node][:, 1]
+            wanted[node].add(layer)
+    return kept, held, wanted
 
-        _new_cx_edges = [types.empty_2d]
-        _edge_layers = np.array([layer] * len(_cx_edges), dtype=int)
 
-        stale_source_mask = np.isin(_cx_edges[:, 0], all_stale_nodes)
-        _new_cx_edges.append(_cx_edges[stale_source_mask])
+def left_out(cg, pairs: np.ndarray, parent_ts) -> dict[int, np.ndarray]:
+    """
+    Of supervoxel cross `pairs` that read inactive, near ends first, the edges the near
+    ends' level 2 nodes were made without: by layer, rows of the far end's level 2 node
+    and the near end's. The edit that made the near node read the pair inactive too and
+    wrote it on neither end, so the far node alone still holds it, by a node replaced
+    since; `_left_apart` says which of those were edges. It reads nothing an open edit
+    stated, so it can run beside one.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`.
+    """
+    found = {}
+    if len(pairs) == 0:
+        return found
+    layers = np.asarray(cg.get_cross_chunk_edges_layer(pairs))
+    nodes = cg.get_parents(pairs.ravel(), time_stamp=parent_ts, stored=True)
+    nodes = np.asarray(nodes, dtype=basetypes.NODE_ID).reshape(-1, 2)
+    at, held = _held_over(cg, pairs[:, 0], nodes, layers, parent_ts)
+    every, near = np.arange(len(at), dtype=basetypes.NODE_ID), pairs[at, 0]
+    over = _lie_over(cg, held, every, near, np.column_stack([every, near]))
+    at, held = at[over], held[over]
+    rows = np.column_stack([nodes[at, 1], layers[at].astype(basetypes.NODE_ID)])
+    for far, layer in np.unique(rows, axis=0):
+        mine = (nodes[at, 1] == far) & (layers[at] == layer)
+        ends, place = np.unique(at[mine], return_inverse=True)
+        partners, column = np.unique(held[mine], return_inverse=True)
+        under = np.zeros((len(ends), len(partners)), dtype=bool)
+        under[place, column] = True
+        near = _left_apart(cg, pairs[ends][:, ::-1], under, partners, parent_ts)
+        if near.size:
+            near = np.unique(nodes[ends[np.isin(pairs[ends, 0], near)], 0])
+            found.setdefault(int(layer), []).append(cx_rows(far, near))
+    return {layer: np.concatenate(rows) for layer, rows in found.items()}
 
-        _cx_edges = _cx_edges[~stale_source_mask]
-        _edge_layers = _edge_layers[~stale_source_mask]
-        stale_destination_mask = np.isin(_cx_edges[:, 1], all_stale_nodes)
-        _new_cx_edges.append(_cx_edges[~stale_destination_mask])
 
-        if np.any(stale_destination_mask):
-            stale_edges = _cx_edges[stale_destination_mask]
-            stale_edge_layers = _edge_layers[stale_destination_mask]
-            latest_edges = get_latest_edges(
-                cg,
-                stale_edges,
-                stale_edge_layers,
-                parent_ts=parent_ts,
-            )
-            logger.debug(f"{stale_edges} -> {latest_edges}; {parent_ts}")
-            _new_cx_edges.append(latest_edges)
-        new_cx_edges_d[layer] = np.concatenate(_new_cx_edges)
-        nodes.append(np.unique(new_cx_edges_d[layer]))
-    return new_cx_edges_d, np.concatenate(nodes)
+def _held_over(
+    cg, near: np.ndarray, nodes: np.ndarray, layers: np.ndarray, parent_ts
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    For supervoxel pairs, their `near` ends, level 2 `nodes`, near and far, and `layers`:
+    the place of each, repeated, with each cx partner of its far node at its layer whose
+    chunk lies over the near end and which is not a node over it now.
+    """
+    cells = cg.get_cross_chunk_edges(
+        np.unique(nodes[:, 1]), time_stamp=parent_ts, stored=True
+    )
+    keys = np.column_stack([nodes[:, 1], layers.astype(basetypes.NODE_ID)])
+    keys, key_of = np.unique(keys, axis=0, return_inverse=True)
+    held = [
+        np.unique(cells[far].get(int(layer), types.empty_2d)[:, 1])
+        for far, layer in keys
+    ]
+    key_of = key_of.ravel()
+    at = np.repeat(np.arange(len(near)), np.array([len(one) for one in held])[key_of])
+    partners = np.concatenate([types.empty_1d, *(held[key] for key in key_of)])
+    partners = partners.astype(basetypes.NODE_ID)
+    low, corners = cg.get_chunk_layers_and_coordinates(near)
+    above, coords = cg.get_chunk_layers_and_coordinates(partners)
+    over = get_chunk_coords_over(cg.meta, corners[at], low[at], above)
+    here = (coords == over).all(axis=1)
+    at, partners = at[here], partners[here]
+    if at.size:
+        starts, place = np.unique(nodes[at, 0], return_inverse=True)
+        top = cg.meta.layer_count - 1
+        lines = _lines(cg, starts, top, parent_ts, stored=True)
+        old = ~(lines[:, place] == partners).any(axis=0)
+        at, partners = at[old], partners[old]
+    return at, partners
