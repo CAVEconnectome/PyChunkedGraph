@@ -4,7 +4,6 @@ import math
 import multiprocessing as mp
 from collections import defaultdict
 from typing import Sequence
-from typing import Dict
 
 import numpy as np
 from ...graph import attributes, basetypes
@@ -116,7 +115,7 @@ def _read_atomic_chunk_cross_edges(
 
 def get_chunk_nodes_cross_edge_layer(
     cg: ChunkedGraph, layer: int, chunk_coord: Sequence[int], n_processes: int = 1
-) -> Dict:
+) -> dict[int, int]:
     """
     gets nodes in a chunk that are part of cross chunk edges
     return_type dict {node_id: layer}
@@ -127,38 +126,38 @@ def get_chunk_nodes_cross_edge_layer(
         return {}
 
     if n_processes <= 1:
-        return _get_chunk_nodes_cross_edge_layer(cg, atomic_chunks, layer)
+        return _find_min_layer([_task_layers(cg, atomic_chunks, layer)])
 
     cg_info = cg.get_serialized_info()
-    manager = mp.Manager()
-    node_ids_shared = manager.list()
-    node_layers_shared = manager.list()
     task_size = int(math.ceil(len(atomic_chunks) / n_processes / 10))
-    chunked_l2chunk_list = chunked(atomic_chunks, task_size)
-    multi_args = []
-    for atomic_chunks in chunked_l2chunk_list:
-        multi_args.append(
-            (node_ids_shared, node_layers_shared, cg_info, atomic_chunks, layer)
-        )
-
+    multi_args = [
+        (cg_info, chunks, layer) for chunks in chunked(atomic_chunks, task_size)
+    ]
     with mp.Pool(processes=min(len(multi_args), n_processes)) as pool:
-        pool.map(_get_chunk_nodes_cross_edge_layer_helper, multi_args)
-
-    node_layer_d_shared = manager.dict()
-    _find_min_layer(node_layer_d_shared, node_ids_shared, node_layers_shared)
-    return node_layer_d_shared
+        task_layers = pool.map(_get_chunk_nodes_cross_edge_layer_helper, multi_args)
+    return _find_min_layer(task_layers)
 
 
-def _get_chunk_nodes_cross_edge_layer_helper(args):
-    node_ids_shared, node_layers_shared, cg_info, atomic_chunks, layer = args
+def _task_layers(
+    cg: ChunkedGraph, atomic_chunks, layer: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    One task's node ids and their layers, as one pair.
+    Position pairs the two arrays, so they never travel apart.
+    """
+    node_layer_d = _get_chunk_nodes_cross_edge_layer(cg, atomic_chunks, layer)
+    return (
+        np.fromiter(node_layer_d.keys(), dtype=basetypes.NODE_ID),
+        np.fromiter(node_layer_d.values(), dtype=np.uint8),
+    )
+
+
+def _get_chunk_nodes_cross_edge_layer_helper(args) -> tuple[np.ndarray, np.ndarray]:
+    """A pool task: `_task_layers` on a graph opened in the task's own process."""
+    cg_info, atomic_chunks, layer = args
     # See _get_children_chunk_cross_edges_helper: keep the failure picklable.
     try:
-        cg = ChunkedGraph(**cg_info)
-        node_layer_d = _get_chunk_nodes_cross_edge_layer(cg, atomic_chunks, layer)
-        node_ids_shared.append(
-            np.fromiter(node_layer_d.keys(), dtype=basetypes.NODE_ID)
-        )
-        node_layers_shared.append(np.fromiter(node_layer_d.values(), dtype=np.uint8))
+        return _task_layers(ChunkedGraph(**cg_info), atomic_chunks, layer)
     except Exception as exc:
         raise RuntimeError(
             f"_get_chunk_nodes_cross_edge_layer failed at layer {layer}: {exc!r}"
@@ -204,29 +203,22 @@ def _read_atomic_chunk_cross_edge_nodes(cg: ChunkedGraph, chunk_coord, layer):
     return node_layer_d
 
 
-def _find_min_layer(node_layer_d_shared, node_ids_shared, node_layers_shared):
+def _find_min_layer(
+    task_layers: Sequence[tuple[np.ndarray, np.ndarray]],
+) -> dict[int, int]:
     """
-    `node_layer_d_shared`: DictProxy
-
-    `node_ids_shared`: ListProxy
-
-    `node_layers_shared`: ListProxy
-
-    Due to parallelization, there will be multiple values for min_layer of a node.
-    We need to find the global min_layer after all multiprocesses return.
-    For eg:
-        At some indices p and q, there will be a node_id x
-          i.e. `node_ids_shared[p] == node_ids_shared[q]`
-
-        and node_layers_shared[p] != node_layers_shared[q]
-        so we need:
-          `node_layer_d_shared[x] =  min(node_layers_shared[p], node_layers_shared[q])`
+    The lowest layer of each node over every task's `(node_ids, layers)` pair.
+    A node on several tasks' chunks has a layer from each, and its minimum is the answer.
+    Keys are plain ints, which a numpy id finds: the dict is pickled to every write task.
     """
-    node_ids = np.concatenate(node_ids_shared)
-    layers = np.concatenate(node_layers_shared)
-    for i, node_id in enumerate(node_ids):
-        layer = node_layer_d_shared.get(node_id, layers[i])
-        node_layer_d_shared[node_id] = min(layer, layers[i])
+    if len(task_layers) == 0:
+        return {}
+    node_ids = np.concatenate([ids for ids, _ in task_layers])
+    layers = np.concatenate([task for _, task in task_layers])
+    unique_ids, inverse = np.unique(node_ids, return_inverse=True)
+    min_layers = np.full(len(unique_ids), np.iinfo(layers.dtype).max, layers.dtype)
+    np.minimum.at(min_layers, inverse, layers)
+    return dict(zip(unique_ids.tolist(), min_layers.tolist()))
 
 
 def _read_atomic_chunk(cg: ChunkedGraph, chunk_coord, layers):
