@@ -1,8 +1,15 @@
+from datetime import timedelta
+
 import numpy as np
 import pytest
 
-from ....graph.edges import Edges
+from ...helpers import SV, build_graph
+from ....graph import operation
+from ....graph.edges import EDGE_TYPES, Edges
 from ....graph.edits.cutting import Cut, SvSplitRequired, run_multicut
+from ....graph.edits.dry_run import dry_run_scope
+from ....graph.edits.sv_split import profile
+from ..test_edges_utils import _chunk_files
 
 
 class TestGraphMultiCut:
@@ -81,3 +88,75 @@ class TestGraphMultiCut:
         )
         assert isinstance(sv_result, SvSplitRequired)
         assert sv_result.sv_remapping  # non-empty mapping
+
+
+@pytest.mark.timeout(60)
+def test_a_multicut_run_again_meets_no_edge_a_later_merge_stored(
+    gen_graph, monkeypatch
+):
+    """
+    a1 ━ a ━ b ━ b1 is parted between `a` and `b`, then `a1` from `a`, and `a1` joined to
+    `b1` by an edge of the merge's own. Met by the first cut run again, that one is a way
+    round from `a` to `b`, and one edge more would be cut.
+    """
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=4,
+        supervoxels={"a1": SV(seg=1), "a": SV(), "b": SV(x=1), "b1": SV(x=1, seg=1)},
+        edges=[("a1", "a", 0.9), ("a", "b", 0.9), ("b", "b1", 0.9)],
+    )
+    # A multicut reads the edges merges stored beside edge files alone, which these are.
+    cg.mock_edges = None
+    within, across = [(sv["a1"], sv["a"]), (sv["b"], sv["b1"])], [(sv["a"], sv["b"])]
+    files = {EDGE_TYPES.in_chunk: within, EDGE_TYPES.cross_chunk: across}
+    monkeypatch.setattr(cg, "read_chunk_edges", _chunk_files(cg, **files))
+    monkeypatch.setattr(cg, "read_chunk_edges_ahead", lambda chunk_ids: None)
+    cg.meta.custom_data["split_bounding_offset"] = (10**6, 10**6, 10**6)
+    size = np.array(cg.meta.graph_config.CHUNK_SIZE)
+    how = {"path_augment": False, "disallow_isolating_cut": False}
+    cut = cg.remove_edges(
+        "user",
+        source_ids=[sv["a"]],
+        sink_ids=[sv["b"]],
+        source_coords=[(size // 2).tolist()],
+        sink_coords=[(size // 2 + size * [1, 0, 0]).tolist()],
+        **how,
+    )
+    cg.remove_edges("user", source_ids=sv["a1"], sink_ids=sv["a"], mincut=False)
+    cg.add_edges("user", [sv["a1"], sv["b1"]], affinities=[0.3])
+    again = operation.GraphEditOperation.from_operation_id(
+        cg, cut.operation_id, multicut_as_split=False, privileged_mode=True
+    )
+    # The log keeps neither.
+    for name, value in how.items():
+        setattr(again, name, value)
+    _, own = cg.client.read_log_entry(cut.operation_id)
+    with dry_run_scope():
+        before = own - timedelta(milliseconds=1)
+        again.execute(operation_id=cut.operation_id, parent_ts=before, override_ts=own)
+    assert {frozenset(pair) for pair in again.removed_edges.tolist()} == {
+        frozenset((int(sv["a"]), int(sv["b"])))
+    }
+
+
+@pytest.mark.timeout(60)
+def test_the_profile_of_a_split_keeps_the_cut_it_made(gen_graph, monkeypatch, tmp_path):
+    """Its wrapper of the multicut notes the cut and hands on all the operation takes."""
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=3,
+        supervoxels={"a": SV(), "b": SV(x=1)},
+        edges=[("a", "b", 0.5)],
+    )
+    size = np.array(cg.meta.graph_config.CHUNK_SIZE)
+    points = [(size // 2).tolist()], [(size // 2 + size * [1, 0, 0]).tolist()]
+    ends = np.array([sv["a"]]), np.array([sv["b"]]), *points
+    monkeypatch.setattr(profile, "_get_sources_and_sinks", lambda cg, payload: ends)
+    monkeypatch.setattr(profile, "_CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(profile, "configure_logging", lambda level: None)
+    monkeypatch.setattr(profile.get_profiler(), "enabled", False)
+    _, record = profile.run_split_profile(cg, {"sources": "a", "sinks": "b"})
+    assert len(record.result.new_root_ids) == 2
+    assert {frozenset(pair) for pair in record.cut.atomic_edges.tolist()} == {
+        frozenset((int(sv["a"]), int(sv["b"])))
+    }

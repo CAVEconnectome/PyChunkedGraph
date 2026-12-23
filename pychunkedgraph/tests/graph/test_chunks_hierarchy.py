@@ -69,6 +69,30 @@ class TestGetParentChunkIdMultiple:
             assert chunk_utils.get_chunk_layer(graph.meta, pid) == 3
 
 
+class TestGetChunkCoordsOver:
+    def test_each_chunk_at_its_own_layer_against_its_parent_chunks(self, gen_graph):
+        """Chunks of every layer at once, a supervoxel's among them, each lifted to a layer
+        over it, to its own and to one below it."""
+        meta = gen_graph(n_layers=6).meta
+        layers = np.array([1, 2, 2, 3, 4, 5])
+        coords = np.array(
+            [[13, 6, 1], [13, 6, 1], [0, 15, 7], [5, 7, 2], [3, 0, 1], [1, 1, 0]]
+        )
+        for above in range(2, 7):
+            lifted = hierarchy.get_chunk_coords_over(meta, coords, layers, above)
+            for one, layer, at in zip(coords, layers, lifted):
+                x, y, z = one
+                own = max(layer, 2)
+                chunk = chunk_utils.get_chunk_id(meta, layer=own, x=x, y=y, z=z)
+                if above > own:
+                    chunk = hierarchy.get_parent_chunk_id(meta, chunk, above)
+                want = chunk_utils.get_chunk_coordinates(meta, chunk)
+                assert at.tolist() == want.tolist()
+        each = hierarchy.get_chunk_coords_over(meta, coords, layers, layers + 1)
+        assert each[0].tolist() == [13, 6, 1]
+        assert each[1:].tolist() == (coords[1:] // 2).tolist()
+
+
 class TestGetParentChunkIds:
     def test_returns_chain(self, gen_graph):
         graph = gen_graph(n_layers=5)

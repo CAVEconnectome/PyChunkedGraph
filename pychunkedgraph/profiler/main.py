@@ -5,9 +5,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import NamedTuple, Optional
 
+from kvdbclient import overlap
+
+from .. import switches
 from .hierarchical import BlockMetrics, HierarchicalProfiler
 
-PROFILER_ENABLED = os.environ.get("PCG_PROFILER_ENABLED", "0") == "1"
+# Whether edit requests are timed: on unless the switch turns them off.
+TIMELINES = switches.on("PCG_PROFILER_ENABLED")
 _profiler: HierarchicalProfiler = None
 
 
@@ -27,15 +31,34 @@ class Entered(NamedTuple):
     owned: bool
 
 
+class _OpenPath(NamedTuple):
+    """The names of the blocks one profiler, `of`, has open in a context."""
+
+    of: object
+    names: tuple[str, ...]
+
+
+# A function `overlap` runs beside another has a copy of its context: it starts from the
+# blocks open where it was begun, and those it opens are no part of the other's path.
+_open_path: ContextVar[Optional[_OpenPath]] = ContextVar(
+    "pcg_profiler_path", default=None
+)
+
+
 class ScopeProfiler(HierarchicalProfiler):
     """The profiler of one scope, such as a request's: timing, and RSS only where a
     block asks for it.
 
     The owner's thread builds the path tree. A block from any other thread goes to a
-    flat tally, since it must never touch the owner's open path.
+    flat tally, since it must never touch the owner's open path. A function `overlap`
+    runs beside another on that thread has its blocks under those open where it was
+    begun, and a block holds the seconds of its own function alone, the turns of others
+    left out; the outermost block, such as the request, holds all.
     """
 
     def __init__(self):
+        # Of this profiler in `_open_path`, which would keep the profiler itself alive.
+        self._mark = object()
         super().__init__(enabled=True, with_memory=False, with_rss=False)
         self._owner = threading.get_ident()
         self._pid = os.getpid()
@@ -43,6 +66,19 @@ class ScopeProfiler(HierarchicalProfiler):
         self._tallies: dict[str, Tally] = {}
         # The operation the scope's edit runs as, once its lock has given it an id.
         self.operation_id: Optional[int] = None
+
+    @property
+    def current_path(self) -> list[str]:
+        """The names of the blocks open where this is asked, the outermost first."""
+        held = _open_path.get()
+        return list(held.names) if held is not None and held.of is self._mark else []
+
+    @current_path.setter
+    def current_path(self, names: list[str]) -> None:
+        _open_path.set(_OpenPath(self._mark, tuple(names)))
+
+    def _lost(self) -> float:
+        return overlap.lost() if len(self.current_path) > 1 else 0.0
 
     @property
     def tallies(self) -> tuple[Tally, ...]:
@@ -62,26 +98,27 @@ class ScopeProfiler(HierarchicalProfiler):
         # Read before the path is touched: a failed read must leave it as it was.
         rss = self.sample_rss() if memory and owned else 0
         if owned:
-            self.current_path.append(name)
+            self.current_path = [*self.current_path, name]
         start = time.perf_counter()
         if owned and self._base_perf is None:
             self._base_perf = start
-        return Entered(start, rss, owned)
+        return Entered(start - self._lost(), rss, owned)
 
     def leave(self, name: str, entered: Entered) -> None:
         """Close a span, folding it into its path's block as `_record` folds one."""
         end = time.perf_counter()
+        elapsed = end - self._lost() - entered.start
         if not entered.owned:
-            self._tally(name, end - entered.start)
+            self._tally(name, elapsed)
             return
-        path = ".".join(self.current_path)
-        self.current_path.pop()
+        names = self.current_path
+        path, self.current_path = ".".join(names), names[:-1]
         block = self._agg.get(path)
         if block is None:
             block = BlockMetrics(path=path, elapsed_s=0.0, call_count=0, pid=self._pid)
             self._agg[path] = block
             self._order.append(path)
-        block.elapsed_s += end - entered.start
+        block.elapsed_s += elapsed
         block.call_count += 1
         block.wall_end_s = end - self._base_perf
         if entered.rss:
@@ -146,7 +183,9 @@ def get_profiler() -> HierarchicalProfiler:
     """Get or create the global profiler instance."""
     global _profiler
     if _profiler is None:
-        _profiler = ProcessProfiler(enabled=PROFILER_ENABLED)
+        # Off until code turns it on, as the stitch harness does: its blocks outside an
+        # edit trace memory, which no switch may start in every process.
+        _profiler = ProcessProfiler(enabled=False)
     return _profiler
 
 

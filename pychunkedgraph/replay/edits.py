@@ -28,17 +28,20 @@ def repair_operation(
     parent_ts = current_ts - timedelta(milliseconds=10)
     if operation_id > 1 and use_preceding_edit_ts:
         previous_ts = _get_previous_log_ts(cg, operation_id)
-        parent_ts = previous_ts + timedelta(milliseconds=100)
+        # Never after the edit's own time, which what its write landed carries.
+        parent_ts = min(
+            previous_ts + timedelta(milliseconds=100),
+            current_ts - timedelta(milliseconds=1),
+        )
 
     result = operation.execute(
         operation_id=operation_id,
         parent_ts=parent_ts,
         override_ts=current_ts + timedelta(milliseconds=1),
     )
-    old_roots = operation._update_root_ids()
 
     if unlock:
-        for root_ in old_roots:
+        for root_ in operation.roots_left_locked():
             cg.client.unlock_root(root_, result.operation_id)
             cg.client.unlock_indefinitely_locked_root(root_, result.operation_id)
     return result

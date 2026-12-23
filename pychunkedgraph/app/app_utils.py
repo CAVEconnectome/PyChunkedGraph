@@ -170,12 +170,10 @@ def get_cg(table_id, skip_cache: bool = False):
 
 
 def get_edit_cg(table_id) -> ChunkedGraph:
-    """A graph object for one edit: a copy of the cached graph, so the cache an edit sets
+    """A graph object for one edit: a copy of the cached graph, so the state an edit holds
     on it is no other request's, sharing the client and meta that graph was opened with.
     """
-    cg = copy.copy(get_cg(table_id))
-    cg.cache = None
-    return cg
+    return copy.copy(get_cg(table_id))
 
 
 def toboolean(value):

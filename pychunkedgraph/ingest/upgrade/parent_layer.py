@@ -17,9 +17,10 @@ from cachetools import LRUCache
 
 from pychunkedgraph.graph import ChunkedGraph
 from pychunkedgraph.graph.edges import stale, get_latest_edges_wrapper
+from pychunkedgraph.graph.edits.repair.proof import unresolved_damage
 from pychunkedgraph.graph import attributes, serializers, basetypes
 from pychunkedgraph.graph.types import empty_2d
-from pychunkedgraph.utils.general import chunked
+from pychunkedgraph.graph.utils import chunked
 
 from .utils import fix_corrupt_nodes, get_end_timestamps, get_parent_timestamps
 
@@ -132,7 +133,13 @@ def update_cross_edges(cg: ChunkedGraph, layer, node, node_ts) -> list:
     for ts, edges_d in CX_EDGES[node].items():
         if ts < node_ts:
             continue
-        edges_d, _nodes = get_latest_edges_wrapper(cg, edges_d, parent_ts=ts)
+        edges_d, _nodes = get_latest_edges_wrapper(
+            cg,
+            edges_d,
+            parent_ts=ts,
+            atomic_cross_edges_stored=True,
+            unresolved=unresolved_damage(cg, ts, warn=True),
+        )
         if _nodes.size == 0:
             continue
 

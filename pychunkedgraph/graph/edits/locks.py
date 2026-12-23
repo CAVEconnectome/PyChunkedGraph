@@ -8,16 +8,38 @@ import numpy as np
 
 from pychunkedgraph import get_logger
 
-from .. import attributes, exceptions, serializers
+from .. import attributes, exceptions, get_max_time, serializers
+from ..cache import forget
 from ..types import empty_1d
 from ..lineage import lineage_graph
 from .dry_run import is_dry_run
 
 logger = get_logger(__name__)
 
+#: How many times a root is asked for, its row or its lock, and the seconds between.
+_ROOT_TRIES, _ROOT_WAIT_S = 7, 0.5
+
+
+def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
+    """
+    By each of `root_ids`, the roots that replaced it, those that replaced them, and so on
+    to the newest. The roots they came from are not read: there is a generation of them
+    for every edit an object has had, each found only once the next is read.
+    """
+    import networkx as nx
+
+    # Every root is older than this, so the walk takes no step back from any.
+    graph = lineage_graph(cg, root_ids, timestamp_past=get_max_time())
+    found = defaultdict(lambda: empty_1d)
+    for root in root_ids:
+        later = np.array(list(nx.descendants(graph, root)), dtype=np.uint64)
+        found[root] = np.unique(later)
+    return found
+
 
 class RootLock:
     """Attempts to lock the requested root IDs using a unique operation ID.
+    A root it locks has its row, so its whole tree: an edit writes its new roots' rows last.
     :raises exceptions.LockingError: throws when one or more root ID locks could not be
         acquired.
     """
@@ -64,28 +86,74 @@ class RootLock:
         if self.privileged_mode:
             return self
 
-        import networkx as nx
-
-        nodes_ts = self.cg.get_node_timestamps(self.root_ids, return_numpy=0)
-        min_ts = min(nodes_ts)
-        lgraph = lineage_graph(self.cg, self.root_ids, timestamp_past=min_ts)
-        self.future_root_ids_d = defaultdict(lambda: empty_1d)
-        for id_ in self.root_ids:
-            node_descendants = nx.descendants(lgraph, id_)
-            node_descendants = np.unique(
-                np.array(list(node_descendants), dtype=np.uint64)
-            )
-            self.future_root_ids_d[id_] = node_descendants
+        self._await_rows()
+        try:
+            self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
+        except KeyError as err:
+            # It reads the children cell of each root that replaced one of these.
+            raise exceptions.LockingError(
+                "An edit has not finished writing the roots that replaced these."
+            ) from err
 
         self.lock_acquired, self.locked_root_ids = self.cg.client.lock_roots(
             root_ids=self.root_ids,
             operation_id=self.operation_id,
             future_root_ids_d=self.future_root_ids_d,
-            max_tries=7,
+            max_tries=_ROOT_TRIES,
+            waittime_s=_ROOT_WAIT_S,
         )
         if not self.lock_acquired:
             raise exceptions.LockingError("Could not acquire root lock")
+        # A root locked is live as locked, a successor locked in place of its replaced
+        # root too, so the write's indefinite lock takes each as it is.
+        for root in self.locked_root_ids:
+            self.future_root_ids_d.setdefault(root, empty_1d)
         return self
+
+    def _await_rows(self) -> None:
+        """
+        Wait for the roots' rows. A root with no row is waited for as one held is: the
+        edit that makes it still writes the tree under it, or its write died. What was
+        read before the row landed is dropped.
+        """
+        for left in range(_ROOT_TRIES - 1, -1, -1):
+            made = self.cg.client.read_nodes(
+                node_ids=self.root_ids, properties=attributes.Hierarchy.Child
+            )
+            missing = [int(root) for root in self.root_ids if not made.get(root)]
+            if not missing:
+                return
+            forget(self.cg)
+            if left:
+                time.sleep(_ROOT_WAIT_S)
+        raise exceptions.LockingError(f"An edit has not finished writing {missing}.")
+
+    def hold(self, root_ids: np.ndarray) -> None:
+        """
+        Hold `root_ids` too, roots found live under this lock, each as it is: all of them,
+        or an error. A replay in `privileged_mode` locks none: it holds the roots its
+        operation's write left locked for good when it died, and no other.
+        """
+        if self.privileged_mode:
+            column = attributes.Concurrency.IndefiniteLock
+            cells = self.cg.client.read_nodes(node_ids=root_ids, properties=column)
+            held = all(
+                cells.get(root) and cells[root][0].value == self.operation_id
+                for root in root_ids
+            )
+        else:
+            held, _ = self.cg.client.lock_roots(
+                root_ids=root_ids,
+                operation_id=self.operation_id,
+                future_root_ids_d=self.future_root_ids_d,
+                max_tries=3,
+            )
+        if not held:
+            raise exceptions.LockingError(
+                f"Could not lock the trees to repair, {np.asarray(root_ids).tolist()}."
+            )
+        held = np.asarray(self.locked_root_ids, dtype=np.uint64)
+        self.locked_root_ids = np.union1d(held, root_ids)
 
     def __exit__(self, exception_type, exception_value, traceback):
         if is_dry_run():
@@ -154,18 +222,7 @@ class IndefiniteRootLock:
             raise exceptions.LockingError("Could not renew locks before writing.")
 
         if self.future_root_ids_d is None:
-            import networkx as nx
-
-            nodes_ts = self.cg.get_node_timestamps(self.root_ids, return_numpy=0)
-            min_ts = min(nodes_ts)
-            lgraph = lineage_graph(self.cg, self.root_ids, timestamp_past=min_ts)
-            self.future_root_ids_d = defaultdict(lambda: empty_1d)
-            for id_ in self.root_ids:
-                node_descendants = nx.descendants(lgraph, id_)
-                node_descendants = np.unique(
-                    np.array(list(node_descendants), dtype=np.uint64)
-                )
-                self.future_root_ids_d[id_] = node_descendants
+            self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
 
         self.acquired, self.root_ids, failed = self.cg.client.lock_roots_indefinitely(
             root_ids=self.root_ids,

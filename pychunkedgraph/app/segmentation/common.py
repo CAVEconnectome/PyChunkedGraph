@@ -5,7 +5,6 @@ import os
 import pickle
 import time
 from datetime import datetime, timezone
-from functools import reduce
 from collections import deque, defaultdict
 
 import numpy as np
@@ -21,12 +20,11 @@ from pychunkedgraph.app import app_utils
 from pychunkedgraph.graph import attributes, segmenthistory, ChunkedGraph
 from pychunkedgraph.graph.edits import cutting
 from pychunkedgraph.graph import (
-    edges as cg_edges,
-)
-from pychunkedgraph.graph import (
     exceptions as cg_exceptions,
 )
+from pychunkedgraph.graph.edges.utils import concatenate_edges
 from pychunkedgraph.graph.analysis import pathing
+from pychunkedgraph.graph.cache import request_scope
 from pychunkedgraph.graph.misc import get_contact_sites
 from pychunkedgraph.graph.operation import GraphEditOperation
 from pychunkedgraph.graph import basetypes
@@ -379,37 +377,39 @@ def handle_merge(table_id, allow_same_segment_merge=False):
 
     # Call ChunkedGraph
     cg = app_utils.get_edit_cg(table_id)
-    node_ids = []
-    coords = []
-    for node in nodes:
-        node_ids.append(node[0])
-        coords.append(np.array(node[1:]) / cg.segmentation_resolution)
+    # One read cache from the lookup's root check through the edit, on this copy alone.
+    with request_scope(cg):
+        node_ids = []
+        coords = []
+        for node in nodes:
+            node_ids.append(node[0])
+            coords.append(np.array(node[1:]) / cg.segmentation_resolution)
 
-    atomic_edge = app_utils.handle_supervoxel_id_lookup(cg, coords, node_ids)
-    # Protection from long range mergers
-    chunk_coord_delta = cg.get_chunk_coordinates(
-        atomic_edge[0]
-    ) - cg.get_chunk_coordinates(atomic_edge[1])
+        atomic_edge = app_utils.handle_supervoxel_id_lookup(cg, coords, node_ids)
+        # Protection from long range mergers
+        chunk_coord_delta = cg.get_chunk_coordinates(
+            atomic_edge[0]
+        ) - cg.get_chunk_coordinates(atomic_edge[1])
 
-    if np.any(np.abs(chunk_coord_delta) > chebyshev_distance):
-        raise cg_exceptions.BadRequest(
-            "Chebyshev distance between merge points exceeded allowed maximum "
-            "(3 chunks)."
-        )
+        if np.any(np.abs(chunk_coord_delta) > chebyshev_distance):
+            raise cg_exceptions.BadRequest(
+                "Chebyshev distance between merge points exceeded allowed maximum "
+                "(3 chunks)."
+            )
 
-    try:
-        ret = cg.add_edges(
-            user_id=user_id,
-            atomic_edges=np.array(atomic_edge, dtype=np.uint64),
-            source_coords=coords[:1],
-            sink_coords=coords[1:],
-            allow_same_segment_merge=allow_same_segment_merge,
-        )
+        try:
+            ret = cg.add_edges(
+                user_id=user_id,
+                atomic_edges=np.array(atomic_edge, dtype=np.uint64),
+                source_coords=coords[:1],
+                sink_coords=coords[1:],
+                allow_same_segment_merge=allow_same_segment_merge,
+            )
 
-    except cg_exceptions.LockingError as e:
-        raise cg_exceptions.InternalServerError(e)
-    except cg_exceptions.PreconditionError as e:
-        raise cg_exceptions.BadRequest(str(e))
+        except cg_exceptions.LockingError as e:
+            raise cg_exceptions.InternalServerError(e)
+        except cg_exceptions.PreconditionError as e:
+            raise cg_exceptions.BadRequest(str(e))
 
     current_app.operation_id = ret.operation_id
     if ret.new_root_ids is None:
@@ -463,21 +463,23 @@ def handle_split(table_id):
 
     cg = app_utils.get_edit_cg(table_id)
     current_app.logger.debug(data)
-    sources, sinks, source_coords, sink_coords = _get_sources_and_sinks(cg, data)
-    logger.note(f"split inputs: sources={sources}, sinks={sinks}")
-    try:
-        ret = cg.remove_edges(
-            user_id=user_id,
-            source_ids=sources,
-            sink_ids=sinks,
-            source_coords=source_coords,
-            sink_coords=sink_coords,
-            mincut=mincut,
-        )
-    except cg_exceptions.LockingError as e:
-        raise cg_exceptions.InternalServerError(e)
-    except cg_exceptions.PreconditionError as e:
-        raise cg_exceptions.BadRequest(str(e))
+    # One read cache from the lookup's root check through the edit, on this copy alone.
+    with request_scope(cg):
+        sources, sinks, source_coords, sink_coords = _get_sources_and_sinks(cg, data)
+        logger.note(f"split inputs: sources={sources}, sinks={sinks}")
+        try:
+            ret = cg.remove_edges(
+                user_id=user_id,
+                source_ids=sources,
+                sink_ids=sinks,
+                source_coords=source_coords,
+                sink_coords=sink_coords,
+                mincut=mincut,
+            )
+        except cg_exceptions.LockingError as e:
+            raise cg_exceptions.InternalServerError(e)
+        except cg_exceptions.PreconditionError as e:
+            raise cg_exceptions.BadRequest(str(e))
 
     current_app.operation_id = ret.operation_id
     if ret.new_root_ids is None:
@@ -816,7 +818,7 @@ def handle_subgraph(table_id, root_id, only_internal_edges=True):
         bbox=bounding_box,
         bbox_is_coordinate=True,
     )
-    edges = reduce(lambda x, y: x + y, edges, cg_edges.Edges([], []))
+    edges = concatenate_edges(list(edges))
 
     if only_internal_edges:
         supervoxels = np.concatenate(

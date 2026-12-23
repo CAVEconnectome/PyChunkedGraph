@@ -1,5 +1,6 @@
 # pylint: disable=invalid-name, missing-docstring, import-outside-toplevel
 
+from datetime import datetime
 from typing import List
 from typing import Dict
 from typing import Tuple
@@ -155,8 +156,12 @@ def get_subgraph_edges_and_leaves(
     bbox_is_coordinate: bool = False,
     edges_only: bool = False,
     leaves_only: bool = False,
+    time_stamp: Optional[datetime] = None,
 ) -> Tuple[Dict, Tuple[Edges]]:
-    """Get the edges and/or leaves of the specified node_ids within the specified bounding box."""
+    """
+    Get the edges and/or leaves of the specified node_ids within the specified bounding
+    box, the edges merges stored as of `time_stamp`.
+    """
     from .types import empty_1d
 
     node_ids = node_id_or_ids
@@ -173,8 +178,10 @@ def get_subgraph_edges_and_leaves(
     if leaves_only:
         return cg.get_children(level2_ids, flatten=True)
     if edges_only:
-        return cg.get_l2_agglomerations(level2_ids, edges_only=True)
-    return cg.get_l2_agglomerations(level2_ids)
+        return cg.get_l2_agglomerations(
+            level2_ids, edges_only=True, time_stamp=time_stamp
+        )
+    return cg.get_l2_agglomerations(level2_ids, time_stamp=time_stamp)
 
 
 def _get_subgraph_multiple_nodes(
@@ -189,7 +196,8 @@ def _get_subgraph_multiple_nodes(
     import os
     from concurrent.futures import ThreadPoolExecutor
 
-    from .utils.generic import mask_nodes_by_bounding_box
+    from .types import empty_1d
+    from .utils import mask_nodes_by_bounding_box
 
     assert len(return_layers) > 0
 
@@ -202,21 +210,23 @@ def _get_subgraph_multiple_nodes(
         node_ids_batch: Iterable[np.uint64],
     ) -> List[np.uint64]:
         children = cg.get_children(node_ids_batch)
-        if bounding_box is not None:
-            filtered_children = {}
-            for node_id, nodes_children in children.items():
-                if cg.get_chunk_layer(node_id) == 2:
-                    # All children will be in same chunk so no need to check
-                    filtered_children[_get_dict_key(node_id)] = nodes_children
-                elif len(nodes_children) > 0:
-                    bound_check_mask = mask_nodes_by_bounding_box(
-                        cg.meta, nodes_children, bounding_box
-                    )
-                    filtered_children[_get_dict_key(node_id)] = nodes_children[
-                        bound_check_mask
-                    ]
-            return filtered_children
-        return children
+        if bounding_box is None:
+            return children
+        # The supervoxels of a level 2 node are all in its chunk, so none is checked.
+        layers = cg.get_chunk_layers(np.array(list(children), dtype=np.uint64))
+        upper = [node_id for node_id, layer in zip(children, layers) if layer > 2]
+        listed = np.concatenate([empty_1d, *(children[node_id] for node_id in upper)])
+        inside = mask_nodes_by_bounding_box(cg.meta, listed, bounding_box)
+        ends = np.cumsum([len(children[node_id]) for node_id in upper], dtype=int)
+        in_box = dict(zip(upper, np.split(inside, ends[:-1])))
+        filtered_children = {}
+        for node_id, nodes_children in children.items():
+            if node_id not in in_box:
+                filtered_children[_get_dict_key(node_id)] = nodes_children
+            elif len(nodes_children) > 0:
+                kept = nodes_children[in_box[node_id]]
+                filtered_children[_get_dict_key(node_id)] = kept
+        return filtered_children
 
     if bounding_box is not None:
         bounding_box = np.array(bounding_box)

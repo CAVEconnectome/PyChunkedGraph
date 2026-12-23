@@ -9,7 +9,22 @@ It provided the best tradeoff between deserialzation speed and storage size.
 To read and write edges in this format, the functions `get_chunk_edges` and `put_chunk_edges`
 in the module `pychunkedgraph.io.edges` may be used.
 
-[CloudVolume](https://github.com/seung-lab/cloud-volume) is used for uploading and downloading this data.
+Edge and component files are written and read through [TensorStore](https://google.github.io/tensorstore/)'s key-value store, one store per folder and process.
+A process forked after its parent read or wrote through that store cannot use TensorStore: an io call in it raises `RuntimeError`, so start such workers by `spawn` or `forkserver`.
+
+### Edge file cache
+
+An edit reads its edge files through `ChunkEdgesMemo`, which keeps each file it fetches on the pod's disk and reads it from there on later edits.
+`get_chunk_edges`, the read of ingest and repair, never reads or writes this cache.
+
+- It is on by default, in `pcg-edge-files` under the system's temporary directory, capped at 2 GB (10^9 bytes each).
+- `PCG_EDGE_CACHE_DIR` sets its folder and `PCG_EDGE_CACHE_GB` its cap; a deployment's values take precedence over the defaults, and `PCG_EDGE_CACHE_GB=0` turns it off.
+- Each file is kept as the folder holds it, zstd-compressed, written under a temporary name and renamed into place.
+- Files are kept one subfolder deep, so the cache's folder holds at most 256 subfolders.
+- No file is added while the filesystem has under 25% free.
+- A put trims the cache when the folder's `.trimmed` stamp of the last trim is over 60 s old, whichever processes made the puts since; one process trims at a time, to 90% of the cap, least recently used files first.
+- A trim also removes temporaries over an hour old, left by a process that died mid-put.
+- An error on its disk is logged once and turns the cache off for the process; the read still answers from the folder.
 
 ### Edges
 

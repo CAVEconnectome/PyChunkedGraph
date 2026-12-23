@@ -10,7 +10,8 @@ from typing import Sequence
 import numpy as np
 
 from .. import exceptions as cg_exceptions
-from .utils import lookup_svs_from_seg
+from ..utils import segmentation_blocks
+from .utils import lookup_svs_from_seg, search_reach
 
 
 def _resolve_3d_with_root(
@@ -23,11 +24,17 @@ def _resolve_3d_with_root(
 
     Used for 3D click coords whose literal seg SV's root != ``root_id``.
     One ``cg.get_atomic_ids_from_coords`` call per radius; breaks on
-    first success. Raises ``BadRequest`` if the largest radius fails.
+    first success. The first radius reads its own seg; past it, one read
+    at the largest radius serves every further radius. Raises
+    ``BadRequest`` if the largest radius fails.
     """
-    for max_dist_nm in max_dist_steps:
+    largest = None
+    for step, max_dist_nm in enumerate(max_dist_steps):
+        if step == 1:
+            reach = search_reach(cg.meta, max(max_dist_steps))
+            largest = segmentation_blocks(cg.meta, coords, reach)
         resolved = cg.get_atomic_ids_from_coords(
-            coords, parent_id=root_id, max_dist_nm=max_dist_nm
+            coords, parent_id=root_id, max_dist_nm=max_dist_nm, blocks=largest
         )
         if resolved is not None:
             return np.asarray(resolved, dtype=np.uint64)

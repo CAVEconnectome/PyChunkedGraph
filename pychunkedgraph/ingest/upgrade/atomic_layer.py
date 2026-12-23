@@ -13,7 +13,7 @@ import fastremap
 import numpy as np
 from pychunkedgraph.graph import ChunkedGraph, types
 from pychunkedgraph.graph import attributes, serializers
-from pychunkedgraph.graph.utils.generic import get_parents_at_timestamp
+from pychunkedgraph.graph.utils import get_parents_at_timestamp, parents_by_time
 
 from .utils import fix_corrupt_nodes, get_end_timestamps, get_parent_timestamps
 
@@ -78,11 +78,7 @@ def update_nodes(cg: ChunkedGraph, nodes, nodes_ts, children_map=None) -> list:
     all_partners = np.unique(np.concatenate(all_cx_edges)[:, 1])
     timestamps_d = get_parent_timestamps(cg, np.concatenate([nodes, all_partners]))
 
-    parents_ts_map = defaultdict(dict)
-    all_parents = cg.get_parents(all_partners, current=False)
-    for partner, parents in zip(all_partners, all_parents):
-        for parent, ts in parents:
-            parents_ts_map[partner][ts] = parent
+    parents_ts_map = defaultdict(dict, parents_by_time(cg, all_partners))
     logger.note(f"update_nodes init {len(nodes)}: {time.time() - start}")
 
     rows = []

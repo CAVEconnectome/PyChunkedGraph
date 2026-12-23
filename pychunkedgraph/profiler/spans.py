@@ -1,4 +1,4 @@
-"""The spans of an edit, each named beside the function that bounds it.
+"""The spans of an edit, each labelled beside the function that bounds it.
 
 `install` wraps every target so its calls are timed into the open profiler scope; a
 call made outside a scope goes straight through. The measured code holds no span:
@@ -57,7 +57,8 @@ _PARENTS = "pychunkedgraph.graph.edits.edits:CreateParentNodes"
 _STALE = "pychunkedgraph.graph.edges.stale"
 _CUT = "pychunkedgraph.graph.edits.cutting"
 _SV_SPLIT = "pychunkedgraph.graph.edits.sv_split.edits"
-_CACHE = "pychunkedgraph.graph.cache:CacheService"
+_CACHE = "pychunkedgraph.graph.cache"
+_REPAIR = "pychunkedgraph.graph.edits.repair"
 
 SPANS: tuple[Span, ...] = (
     # The Flask half of a request.
@@ -133,17 +134,30 @@ SPANS: tuple[Span, ...] = (
     # Stage 5: the hierarchy above them.
     Span("rebuild", f"{_PARENTS}.run", memory=True),
     Span("components", f"{_PARENTS}._get_connected_components"),
-    Span("cross_edge_dicts", f"{_PARENTS}._get_cross_edges_val_dicts"),
     Span("new_ids", f"{_PARENTS}._get_new_ids"),
     Span("layer_node_ids", f"{_PARENTS}._get_layer_node_ids"),
     Span("id_lineage", f"{_PARENTS}._update_id_lineage"),
-    Span("root_lineage", f"{_PARENTS}._update_root_id_lineage"),
-    Span("new_entries", f"{_PARENTS}.create_new_entries", memory=True),
+    Span("root_lineage", f"{_PARENTS}.root_lineage_rows"),
+    Span("check_new_nodes", f"{_PARENTS}.check_new_nodes"),
+    Span("pending_rows", f"{_CACHE}:pending_rows", memory=True),
     Span("stale_nodes", f"{_STALE}:get_stale_nodes"),
     Span("new_nodes", f"{_STALE}:get_new_nodes"),
     Span("descendants", f"{_EDITS}:_get_descendants_batch"),
-    Span("counterparts", f"{_EDITS}:_get_counterparts"),
+    Span("partners", f"{_EDITS}:_get_partners"),
     Span("sanity_check", "pychunkedgraph.debug.utils:sanity_check"),
+    # The gate on a run's result, and the repair of an edit whose first run met damage:
+    # a repair's own gate, and the trees its judging reads, are timed under its rows.
+    Span("gate", f"{_REPAIR}.gate:check_edit", memory=True),
+    Span("gate_tree", f"{_REPAIR}.check:read_tree"),
+    # Beside the rebuild, under the stage that began each: what the gate works out ahead,
+    # and the supervoxel edges the gate and the rebuild's own proof count.
+    Span("gate_ahead", f"{_REPAIR}.gate:_work_ahead"),
+    Span("evidence", f"{_REPAIR}.proof:Evidence._work_out"),
+    Span("gate_judge", f"{_REPAIR}.check:judge"),
+    Span("gate_writes", f"{_REPAIR}.writes:check_writes"),
+    Span("repair", f"{_OP}:GraphEditOperation._rerun", memory=True),
+    Span("repair_judge", f"{_REPAIR}.judging:judge_involved"),
+    Span("repair_rebuild", f"{_REPAIR}.rebuild:repair_edit"),
     # Stage 6: the write, and a failure's dump.
     Span("write", f"{_OP}:GraphEditOperation._write", memory=True),
     Span("err_dump", "pychunkedgraph.graph.edits.err_dump:dump_err_artifact"),
@@ -156,14 +170,13 @@ SPANS: tuple[Span, ...] = (
     Span("get_subgraph", f"{_CG}.get_subgraph", memory=True),
     Span("get_l2_agglomerations", f"{_CG}.get_l2_agglomerations"),
     Span("get_edges_from_edits", f"{_CG}.get_edges_from_edits"),
-    Span("filter_stale_svs", f"{_CG}._filter_stale_svs"),
+    Span("filter_stale_svs", f"{_CG}.without_replaced_svs"),
+    Span("edge_file_pairs", "pychunkedgraph.graph.edges.utils:edge_file_pairs"),
     Span("all_parents_dict", f"{_CG}.get_all_parents_dict_multiple"),
     Span("is_latest_roots", f"{_CG}.is_latest_roots"),
     Span("get_l2children", f"{_CG}.get_l2children"),
     Span("read_chunk_edges", f"{_CG}.read_chunk_edges"),
-    Span("cache_parents", f"{_CACHE}.parents_multiple"),
-    Span("cache_children", f"{_CACHE}.children_multiple"),
-    Span("cache_cross_edges", f"{_CACHE}.cross_chunk_edges_multiple"),
+    Span("newest_cells", f"{_CACHE}:newest_cells"),
     Span("get_chunk_edges", "pychunkedgraph.io.edges:get_chunk_edges"),
 )
 

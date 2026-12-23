@@ -3,6 +3,7 @@
 import time
 from abc import ABC, abstractmethod
 from collections import namedtuple
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 from typing import Dict
@@ -13,7 +14,6 @@ from typing import Union
 from typing import Any
 from typing import Optional
 from typing import Sequence
-from functools import reduce
 
 import numpy as np
 from pychunkedgraph import get_logger
@@ -26,21 +26,35 @@ from . import types
 from .ocdbt import write_seg_chunks
 from .edits.dry_run import is_dry_run
 from pychunkedgraph.graph import attributes
-from .edges import Edges
 from .edges.utils import get_edges_status
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph import serializers
-from .cache import CacheService
-from .edits.cutting import Cut, SvSplitRequired, run_multicut
+from .cache import edit_scope, forget, new_nodes, replaced_level2, request_scope
+from .cache import state_level2
+from .edits.ids import IdMaker
+from .edits.cutting import Cut, SvSplitRequired, local_graph, run_multicut
+from .exceptions import ListedTwice
+from .exceptions import LockingError
 from .exceptions import PreconditionError
 from .exceptions import PostconditionError
-from .utils.generic import get_bounding_box as get_bbox, assert_same_root
+from .edits.repair import gate
+from .edits.repair.check import listed_twice_damage
+from .edits.repair.exceptions import DamagedHierarchy
+from .edits.repair.records import Repair
+from .edits.repair.state import States, failure_text, mark, repair_text
+from .edits.repair.judging import Met, Scope, judge_involved, sort_findings
+from .edits.repair.rebuild import repair_edit
+from .utils import get_bounding_box as get_bbox, assert_same_root
 from pychunkedgraph.graph import get_valid_timestamp
 
 if TYPE_CHECKING:
     from .chunkedgraph import ChunkedGraph
 
 logger = get_logger(__name__)
+
+#: The most rounds a damaged edit's retry repairs in before its one write: the most
+#: any edit of the replay of the unrepaired edits used.
+_REPAIR_ROUNDS = 6
 
 
 def _log_edit_done(result, op_type, elapsed):
@@ -60,8 +74,16 @@ class GraphEditOperation(ABC):
         "sink_coords",
         "parent_ts",
         "privileged_mode",
-        "do_sanity_check",
+        "_repaired",
+        "_ids",
+        "_log_created",
+        "_gate_s",
+        "_repair_started",
+        "_repair_ended",
+        "_replay_held",
     ]
+    #: `new_lvl2_ids` is what the edit's message hands the mesh worker to climb from: its
+    #: new level 2 nodes, and one it kept under each node it made over kept children.
     Result = namedtuple(
         "Result",
         ["operation_id", "new_root_ids", "new_lvl2_ids", "old_root_ids", "seg_bbox"],
@@ -90,6 +112,22 @@ class GraphEditOperation(ABC):
         # This is intended to be used in extremely rare cases to fix errors
         # caused by failed writes.
         self.privileged_mode = False
+        # What the first run met and the retry left out, once the retry let this edit
+        # through: the text of its log row's exception column, empty for an edit that
+        # met no damage.
+        self._repaired = ""
+        # The operation's maker of new IDs: each run takes placeholders from it, its
+        # sequence running on across runs, and a writing `finish` makes the last run's real.
+        self._ids = IdMaker()
+        # The monotonic clock when this run wrote its log row, the start of its duration.
+        self._log_created = None
+        # The seconds the first run's gate took; None when it did not run.
+        self._gate_s = None
+        # The monotonic clock when a repair started, and when it let the edit through.
+        self._repair_started = None
+        self._repair_ended = None
+        # The roots a replay's repair held, which the write that died left locked for good.
+        self._replay_held = types.empty_1d
 
         if source_coords is not None:
             self.source_coords = np.atleast_2d(source_coords).astype(
@@ -380,12 +418,278 @@ class GraphEditOperation(ABC):
 
     @abstractmethod
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-        """Initiates the graph operation calculation.
+        """Initiates the graph operation calculation, strict in an edit's first run, and
+        with `repair` in the retry that damage the first run met starts.
         :return: New root IDs, new Lvl2 node IDs, and affected records
         :rtype: Tuple[np.ndarray, np.ndarray, List[Any]]
         """
+
+    def _repeatable(self) -> bool:
+        """
+        Whether `_apply` can run once more, as the retry of a damaged first run: not with
+        the gate off, which turns the repair off with it, not for a dry run, which holds
+        no lock, not in stitch mode, which no check of the whole tree follows, nor once
+        it wrote a supervoxel split, which no retry can repeat.
+        """
+        if not gate.GATED or is_dry_run() or getattr(self, "stitch_mode", False):
+            return False
+        return not getattr(self, "seg_bboxes", None)
+
+    def _apply_scoped(
+        self, lock: locks.RootLock, timestamp: datetime, *, repair: Repair | None = None
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        """
+        One run of `_apply` in an edit scope of its own, a round of the operation's maker
+        of new IDs, its failure dumped and raised as the edit's. A run lets the
+        `DamagedHierarchy` it met out undumped, its `created` holding the run's new IDs
+        and its `level2` the stored nodes it was replacing,
+        whichever check raised it: the strict first run's for `execute` to send down the
+        one path every damage failure takes, a round's for `_rerun` to judge.
+        `repair.retry` tells a round from the first run, whose gate's seconds the
+        operation keeps. A supervoxel two level 2 nodes list is such damage, wherever a
+        reader meets it, when an edit replaced one of the two.
+        """
+        retry = repair is not None and repair.retry
+        try:
+            with edit_scope(self.cg, ids=self._ids) as edit:
+                try:
+                    if repair is None:
+                        return self._apply(
+                            operation_id=lock.operation_id, timestamp=timestamp
+                        )
+                    return self._apply(
+                        operation_id=lock.operation_id,
+                        timestamp=timestamp,
+                        repair=repair,
+                    )
+                except (DamagedHierarchy, ListedTwice) as err:
+                    # The edit's record of what it created and replaces ends with its
+                    # scope.
+                    err.created = frozenset(new_nodes(self.cg).tolist())
+                    err.level2 = replaced_level2(self.cg)
+                    raise
+                finally:
+                    if not retry:
+                        self._gate_s = edit.gate_s
+        except PreconditionError as err:
+            raise PreconditionError(err) from err
+        except PostconditionError as err:
+            raise PostconditionError(err) from err
+        except (AssertionError, RuntimeError) as err:
+            if isinstance(err, DamagedHierarchy):
+                raise
+            self._dump(lock, err)
+            raise RuntimeError(err) from err
+        except Exception as err:
+            if isinstance(err, ListedTwice):
+                damaged = listed_twice_damage(self.cg, err, self.parent_ts)
+                if damaged is not None:
+                    raise damaged from err
+            if retry and isinstance(err, LockingError):
+                # A tree the repair would take from is another edit's, as `_judge_held` says.
+                raise
+            self._dump(lock, err)
+            if not retry:
+                # A retry's failure is written once, with what the repair did.
+                self._persist_failure(lock, timestamp, repr(err))
+            raise Exception(err) from err
+
+    def _dump(self, lock: locks.RootLock, err: Exception, final: bool = True) -> None:
+        """Dump `err`, this edit's failure being handled, and log it when `final`."""
+        dump_url = err_dump.dump_err_artifact(
+            self.cg,
+            lock.operation_id,
+            err_dump.build_err_payload(self, lock.operation_id, err),
+        )
+        if final:
+            logger.error(
+                f"<{lock.operation_id}> {type(self).__name__} failed: "
+                f"{type(err).__name__}: {err}"
+                f"{err_dump.payload_summary(self)} dump={dump_url}"
+            )
+
+    def _timing_row(self, operation_id, *, succeeded: bool) -> list[Any]:
+        """The log row's timing cells, in whole milliseconds: the first run's gate when
+        it ran, the repair, up to now while it runs, when one started, and, on a row that
+        `succeeded`, the edit since this run wrote the row. Empty when none is due."""
+        logs, now, took = attributes.OperationLogs, time.monotonic(), {}
+        if succeeded and self._log_created is not None:
+            took[logs.Duration] = now - self._log_created
+        if self._gate_s is not None:
+            took[logs.GateDuration] = self._gate_s
+        if self._repair_started is not None:
+            ended = now if self._repair_ended is None else self._repair_ended
+            took[logs.RepairDuration] = ended - self._repair_started
+        if not took:
+            return []
+        cells = {column: np.uint64(round(s * 1000)) for column, s in took.items()}
+        row_key = serializers.serialize_uint64(operation_id)
+        return [self.cg.client.mutate_row(row_key, cells)]
+
+    def _persist_failure(
+        self, lock: locks.RootLock, timestamp: datetime, text: str
+    ) -> None:
+        """Write the edit's log row as failed, `text` in its exception column, with the
+        time its gate and its repair took."""
+        failed = self._create_log_record(
+            operation_id=lock.operation_id,
+            new_root_ids=types.empty_1d,
+            timestamp=None,
+            operation_ts=timestamp,
+            status=attributes.OperationLogs.StatusCodes.EXCEPTION.value,
+            exception=text,
+        )
+        timing = self._timing_row(lock.operation_id, succeeded=False)
+        self._persist_rows([failed, *timing])
+
+    def _rerun(
+        self,
+        lock: locks.RootLock,
+        timestamp: datetime,
+        found: DamagedHierarchy,
+        repair: Repair | None,
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        """
+        The one path of an edit whose first run met damage, whichever check raised it:
+        its roots marked invalid and the damage `found` dumped. An edit its first run
+        left unable to run again, as a multicut that wrote its supervoxel split, ends with
+        no retry; otherwise the root locks are renewed and the retry repairs in at most
+        `_REPAIR_ROUNDS` rounds. Each round judges every tree involved along the edit's
+        path and what the runs met so far, `Met`, holding them all, `_judge_held`; then its
+        run replaces each damaged node with the edit applied, writing nothing. A run that
+        returns is the edit's; one raising damage with stored findings not met before, each
+        of a kind a sort can prove, starts the next round with them added, which ends as
+        the run did when its judging finds nothing new. What `_judge_held` refuses, any
+        other raise, a raise with no such findings, or the last round's fails the edit,
+        nothing of it written. What fails from here is the edit's last failure:
+        `_fail_damaged` records it, with the last round's `repair`.
+        """
+        again = self._repeatable()
+        if again:
+            # The repair's time counts from here: the marks and the dump are part of it.
+            self._repair_started = time.monotonic()
+        # A replay locked nothing.
+        roots = lock.root_ids if lock.privileged_mode else lock.locked_root_ids
+        self._persist_rows(mark(self.cg, roots, States.INVALID, timestamp))
+        self._dump(lock, found, final=not again)
+        try:
+            if not again:
+                raise RuntimeError(found) from found
+            if lock.privileged_mode:
+                lock.hold(roots)
+            elif not self.cg.client.renew_locks(roots, lock.operation_id):
+                raise LockingError("Could not renew locks before the retry.")
+            # What the first run read of a tree beside its own can be half of a write.
+            forget(self.cg)
+            met = Met(self.cg, found, self.parent_ts)
+            raised, beside = found, []
+            for number in range(1, _REPAIR_ROUNDS + 1):
+                scope, locked = self._judge_held(lock, roots, met, timestamp)
+                if not met.judged(scope):
+                    self._dump(lock, raised)
+                    raise RuntimeError(raised) from raised
+                beside = beside + locked
+                repair = Repair(retry=True, beside=beside, scope=scope)
+                try:
+                    applied = self._apply_scoped(lock, timestamp, repair=repair)
+                except DamagedHierarchy as damaged:
+                    raised = damaged
+                    if not met.raised(damaged) or number == _REPAIR_ROUNDS:
+                        # An operation has one dump object: the ending raise's.
+                        self._dump(lock, damaged)
+                        raise RuntimeError(damaged) from damaged
+                    continue
+                self._repaired = repair_text(found, repair)
+                self._repair_ended = time.monotonic()
+                if lock.privileged_mode:
+                    self._replay_held = lock.locked_root_ids
+                return applied
+        except Exception as err:
+            self._fail_damaged(lock, roots, timestamp, found, repair, err)
+            raise
+
+    def _rebuilt(
+        self,
+        operation_id,
+        timestamp: datetime,
+        repair: Repair,
+        *,
+        added: np.ndarray = types.empty_2d,
+        removed: np.ndarray = types.empty_2d,
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        """The retry's repair of the damaged nodes, the edit's pairs `added` or `removed`."""
+        return repair_edit(
+            self.cg,
+            scope=repair.scope,
+            added=added,
+            removed=removed,
+            operation_id=operation_id,
+            time_stamp=timestamp,
+            parent_ts=self.parent_ts,
+            repair=repair,
+            check=gate.check_edit,
+        )
+
+    def _judge_held(
+        self, lock: locks.RootLock, roots: np.ndarray, met: Met, timestamp: datetime
+    ) -> Tuple[Scope, List[int]]:
+        """
+        A round's judging of every tree involved, `lock` holding each of them, and the
+        roots newly locked for it. A judging that leads to a root not held locks it and is
+        made again from storage: what is read of a tree before its lock can be half of
+        another edit's write. A finding not proved sure fails the edit with no further
+        repair. So does a node of these trees made or changed at `timestamp`, the edit's
+        time, or later: its cells would hide those the edit writes there.
+        """
+        beside = []
+        while True:
+            scope = judge_involved(self.cg, roots, self.parent_ts, met)
+            sure, unsure = sort_findings(self.cg, scope, self.parent_ts)
+            if unsure or not sure:
+                unproved = DamagedHierarchy(
+                    "damage the judging could not prove sure; no repair runs",
+                    unsure or scope.findings,
+                )
+                raise RuntimeError(unproved) from unproved
+            left = np.setdiff1d(scope.roots, lock.locked_root_ids)
+            if left.size == 0:
+                break
+            lock.hold(left)
+            beside += left.tolist()
+            forget(self.cg)
+            met.ask_anew()
+        # A node with no children cell has no time: old damage, as no write still lands on
+        # a tree held.
+        children = self.cg.client.read_nodes(
+            node_ids=scope.path, properties=attributes.Hierarchy.Child
+        )
+        if any(
+            cells and cells[0].timestamp >= timestamp for cells in children.values()
+        ):
+            raise LockingError("A tree to repair changed after this edit began.")
+        return replace(scope, findings=sure), beside
+
+    def _fail_damaged(
+        self,
+        lock: locks.RootLock,
+        roots: np.ndarray,
+        timestamp: datetime,
+        found: DamagedHierarchy,
+        repair: Repair | None,
+        err: Exception,
+    ) -> None:
+        """
+        Record the last failure of an edit that met damage under its own `roots`: its log
+        row as failed, the text saying what the first run met, what the retry's `repair`
+        did and what failed; then `roots` as repair attempted when `repair`, the retry's,
+        is given at all.
+        """
+        text = failure_text(self.cg, roots, found, repair, err.__cause__ or err)
+        self._persist_failure(lock, timestamp, text)
+        if repair is not None:
+            self._persist_rows(mark(self.cg, roots, States.REPAIR_ATTEMPTED, timestamp))
 
     @abstractmethod
     def _create_log_record(
@@ -419,7 +723,9 @@ class GraphEditOperation(ABC):
         Executes current GraphEditOperation:
         * Calls the subclass's _update_root_ids method
         * Locks root IDs normally
-        * Calls the subclass's _apply method
+        * Calls the subclass's _apply method, strict; damage it meets, in an edit that
+          can run again, renews the root locks and runs _apply once more as a rebuild
+          of the locked trees with the edit applied, written once the gate passes it
         * Calls the subclass's _create_log_record method
         * Lock roots indefinitely to prevent corruption in case persisting changes fails
           Such cases are retired in a cron job.
@@ -432,41 +738,58 @@ class GraphEditOperation(ABC):
         But after an operation fails while persisting changes,
         parents/roots before the operation must be used to fix it.
         `override_ts` can be used to preserve proper timestamp in such cases.
+
+        The whole run reads through one `request_scope` on the graph object, a Flask
+        handler's when one is open, so the roots `_update_root_ids` reads are read once
+        for every run and round of the edit.
         """
         is_merge = isinstance(self, MergeOperation)
         op_type = "merge" if is_merge else "split"
         self.parent_ts = parent_ts
         t_edit_start = time.time()
-        root_ids = self._update_root_ids()
-        with locks.RootLock(
-            self.cg,
-            root_ids,
-            operation_id=operation_id,
-            privileged_mode=self.privileged_mode,
-        ) as lock:
-            self.cg.cache = CacheService(self.cg)
-            self.cg.meta.custom_data["operation_id"] = operation_id
-            timestamp = self.cg.client.get_consolidated_lock_timestamp(
-                lock.locked_root_ids,
-                np.array([lock.operation_id] * len(lock.locked_root_ids)),
-            )
-            if timestamp is None:
-                timestamp = get_valid_timestamp(timestamp)
-
-            log_record_before_edit = self._create_log_record(
-                operation_id=lock.operation_id,
-                new_root_ids=types.empty_1d,
-                timestamp=timestamp,
-                operation_ts=override_ts if override_ts else timestamp,
-                status=attributes.OperationLogs.StatusCodes.CREATED.value,
-            )
-            self._persist_rows([log_record_before_edit])
-
-            try:
-                new_root_ids, new_lvl2_ids, affected_records = self._apply(
-                    operation_id=lock.operation_id,
-                    timestamp=override_ts if override_ts else timestamp,
+        with request_scope(self.cg):
+            root_ids = self._update_root_ids()
+            # The lock judges its roots from storage, so a root another edit replaced
+            # since this request read it leads the lock to its successors.
+            forget(self.cg, root_ids)
+            with locks.RootLock(
+                self.cg,
+                root_ids,
+                operation_id=operation_id,
+                privileged_mode=self.privileged_mode,
+            ) as lock:
+                locked = {int(root) for root in lock.locked_root_ids}
+                moved = locked != {int(root) for root in root_ids}
+                # The rows kept from before the lock are the locked trees' own while their
+                # roots are, but where supervoxels can be split: a split writes the rows
+                # of its supervoxels and their parents under a root it leaves in place
+                # when it then fails.
+                if lock.lock_acquired and (moved or self.cg.meta.ocdbt_seg):
+                    forget(self.cg)
+                self.cg.meta.custom_data["operation_id"] = operation_id
+                timestamp = self.cg.client.get_consolidated_lock_timestamp(
+                    lock.locked_root_ids,
+                    np.array([lock.operation_id] * len(lock.locked_root_ids)),
                 )
+                if timestamp is None:
+                    timestamp = get_valid_timestamp(timestamp)
+
+                log_record_before_edit = self._create_log_record(
+                    operation_id=lock.operation_id,
+                    new_root_ids=types.empty_1d,
+                    timestamp=timestamp,
+                    operation_ts=override_ts if override_ts else timestamp,
+                    status=attributes.OperationLogs.StatusCodes.CREATED.value,
+                )
+                self._persist_rows([log_record_before_edit])
+                self._log_created = time.monotonic()
+
+                edit_ts = override_ts if override_ts else timestamp
+                try:
+                    applied = self._apply_scoped(lock, edit_ts)
+                except DamagedHierarchy as found:
+                    applied = self._rerun(lock, edit_ts, found, None)
+                new_root_ids, new_lvl2_ids, affected_records = applied
                 if is_dry_run():
                     # return without persisting changes
                     return GraphEditOperation.Result(
@@ -475,59 +798,17 @@ class GraphEditOperation(ABC):
                         new_lvl2_ids=new_lvl2_ids,
                         old_root_ids=root_ids,
                     )
-            except PreconditionError as err:
-                self.cg.cache = None
-                raise PreconditionError(err) from err
-            except PostconditionError as err:
-                self.cg.cache = None
-                raise PostconditionError(err) from err
-            except (AssertionError, RuntimeError) as err:
-                self.cg.cache = None
-                dump_url = err_dump.dump_err_artifact(
-                    self.cg,
-                    lock.operation_id,
-                    err_dump.build_err_payload(self, lock.operation_id, err),
-                )
-                logger.error(
-                    f"<{lock.operation_id}> {type(self).__name__} failed: "
-                    f"{type(err).__name__}: {err}"
-                    f"{err_dump.payload_summary(self)} dump={dump_url}"
-                )
-                raise RuntimeError(err) from err
-            except Exception as err:
-                # unknown exception, update log record with error
-                self.cg.cache = None
-                dump_url = err_dump.dump_err_artifact(
-                    self.cg,
-                    lock.operation_id,
-                    err_dump.build_err_payload(self, lock.operation_id, err),
-                )
-                logger.error(
-                    f"<{lock.operation_id}> {type(self).__name__} failed: "
-                    f"{type(err).__name__}: {err}"
-                    f"{err_dump.payload_summary(self)} dump={dump_url}"
-                )
-                log_record_error = self._create_log_record(
-                    operation_id=lock.operation_id,
-                    new_root_ids=types.empty_1d,
-                    timestamp=None,
-                    operation_ts=override_ts if override_ts else timestamp,
-                    status=attributes.OperationLogs.StatusCodes.EXCEPTION.value,
-                    exception=repr(err),
-                )
-                self._persist_rows([log_record_error])
-                raise Exception(err) from err
 
-            result = self._write(
-                lock,
-                override_ts if override_ts else timestamp,
-                new_root_ids,
-                new_lvl2_ids,
-                affected_records,
-                root_ids,
-            )
-            _log_edit_done(result, op_type, time.time() - t_edit_start)
-            return result
+                result = self._write(
+                    lock,
+                    override_ts if override_ts else timestamp,
+                    new_root_ids,
+                    new_lvl2_ids,
+                    affected_records,
+                    root_ids,
+                )
+                _log_edit_done(result, op_type, time.time() - t_edit_start)
+                return result
 
     def _write(
         self,
@@ -538,18 +819,30 @@ class GraphEditOperation(ABC):
         affected_records: list,
         old_root_ids: np.ndarray,
     ):
-        """Helper to persist changes after an edit."""
+        """
+        Helper to persist changes after an edit. The log row of an edit a repair run let
+        through keeps, in its exception column, what was found and what was left out.
+
+        The rows of its roots, new and old, land after every other, with the last log row:
+        a new root with a row is one whose whole tree is there, `RootLock` waits for one,
+        and a write that dies before gives it none.
+        """
         new_root_ids = np.array(new_root_ids, dtype=basetypes.NODE_ID)
         new_lvl2_ids = np.array(new_lvl2_ids, dtype=basetypes.NODE_ID)
+        statuses = attributes.OperationLogs.StatusCodes
+
+        def log_row(status):
+            return self._create_log_record(
+                operation_id=lock.operation_id,
+                new_root_ids=new_root_ids,
+                timestamp=None,
+                operation_ts=timestamp,
+                status=status.value,
+                exception=self._repaired,
+            )
 
         # this must be written first to indicate writing has started.
-        log_record_after_edit = self._create_log_record(
-            operation_id=lock.operation_id,
-            new_root_ids=new_root_ids,
-            timestamp=None,
-            operation_ts=timestamp,
-            status=attributes.OperationLogs.StatusCodes.WRITE_STARTED.value,
-        )
+        log_record_after_edit = log_row(statuses.WRITE_STARTED)
 
         with locks.IndefiniteRootLock(
             self.cg,
@@ -560,21 +853,24 @@ class GraphEditOperation(ABC):
         ):
             # indefinite lock for writing, if a node instance or pod dies during this
             # the roots must stay locked indefinitely to prevent further corruption.
+            roots = [*new_root_ids, *old_root_ids, *lock.locked_root_ids]
+            roots = {serializers.serialize_uint64(root) for root in roots}
+            last = [row for row in affected_records if row.row_key in roots]
+            rest = [row for row in affected_records if row.row_key not in roots]
             self.cg.client.write(
-                [log_record_after_edit] + affected_records,
-                lock.locked_root_ids,
+                [log_record_after_edit, *rest],
+                # A replay has no lock of its own to renew.
+                [] if lock.privileged_mode else lock.locked_root_ids,
                 operation_id=lock.operation_id,
                 slow_retry=False,
             )
-            log_record_success = self._create_log_record(
-                operation_id=lock.operation_id,
-                new_root_ids=new_root_ids,
-                timestamp=None,
-                operation_ts=timestamp,
-                status=attributes.OperationLogs.StatusCodes.SUCCESS.value,
-            )
-            self.cg.client.write([log_record_success])
-        self.cg.cache = None
+            timing = self._timing_row(lock.operation_id, succeeded=True)
+            try:
+                self.cg.client.write([*last, log_row(statuses.SUCCESS), *timing])
+            except Exception:
+                # Some of these can be in storage, the log row's among them.
+                self.cg.client.write([log_row(statuses.WRITE_STARTED)])
+                raise
         return GraphEditOperation.Result(
             operation_id=lock.operation_id,
             new_root_ids=new_root_ids,
@@ -585,6 +881,11 @@ class GraphEditOperation(ABC):
             # to None via the Result namedtuple's default).
             seg_bbox=getattr(self, "seg_bboxes", None) or None,
         )
+
+    def roots_left_locked(self) -> np.ndarray:
+        """The roots this operation's write left locked for good when it died, once a replay
+        has finished it: its own, and those its repair held beside them."""
+        return np.union1d(self._update_root_ids(), self._replay_held)
 
     def _persist_rows(self, rows):
         """Persist BT mutation rows; no-op under ``PCG_DRY_RUN=1``."""
@@ -620,7 +921,6 @@ class MergeOperation(GraphEditOperation):
         "affinities",
         "bbox_offset",
         "allow_same_segment_merge",
-        "do_sanity_check",
         "stitch_mode",
     ]
 
@@ -635,7 +935,6 @@ class MergeOperation(GraphEditOperation):
         bbox_offset: Tuple[int, int, int] = (240, 240, 24),
         affinities: Optional[Sequence[np.float32]] = None,
         allow_same_segment_merge: Optional[bool] = False,
-        do_sanity_check: Optional[bool] = True,
         stitch_mode: bool = False,
     ) -> None:
         super().__init__(
@@ -644,7 +943,6 @@ class MergeOperation(GraphEditOperation):
         self.added_edges = np.atleast_2d(added_edges).astype(basetypes.NODE_ID)
         self.bbox_offset = np.atleast_1d(bbox_offset).astype(basetypes.COORDINATES)
         self.allow_same_segment_merge = allow_same_segment_merge
-        self.do_sanity_check = do_sanity_check
         self.stitch_mode = stitch_mode
 
         self.affinities = None
@@ -668,7 +966,7 @@ class MergeOperation(GraphEditOperation):
         return root_ids
 
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
         sv_ids = self.added_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
@@ -688,6 +986,7 @@ class MergeOperation(GraphEditOperation):
                 bbox=bbox,
                 bbox_is_coordinate=True,
                 edges_only=True,
+                time_stamp=self.parent_ts,
             )
 
             if self.allow_same_segment_merge:
@@ -708,17 +1007,23 @@ class MergeOperation(GraphEditOperation):
                 parent_ts=self.parent_ts,
             )
 
-        new_roots, new_l2_ids, new_entries = edits.add_edges(
+        if repair is not None and repair.retry:
+            new_roots, new_l2_ids, rows = self._rebuilt(
+                operation_id, timestamp, repair, added=atomic_edges
+            )
+            return new_roots, new_l2_ids, fake_edge_rows + rows
+        new_roots, new_l2_ids, rows = edits.add_edges(
             self.cg,
             atomic_edges=atomic_edges,
             operation_id=operation_id,
             time_stamp=timestamp,
             parent_ts=self.parent_ts,
             allow_same_segment_merge=self.allow_same_segment_merge,
-            do_sanity_check=self.do_sanity_check,
             stitch_mode=self.stitch_mode,
+            check=gate.gate,
+            ahead=gate.ahead,
         )
-        return new_roots, new_l2_ids, fake_edge_rows + new_entries
+        return new_roots, new_l2_ids, fake_edge_rows + rows
 
     def _create_log_record(
         self,
@@ -775,7 +1080,7 @@ class SplitOperation(GraphEditOperation):
     :type sink_coords: Optional[Sequence[Sequence[int]]], optional
     """
 
-    __slots__ = ["removed_edges", "bbox_offset", "do_sanity_check"]
+    __slots__ = ["removed_edges", "bbox_offset"]
 
     def __init__(
         self,
@@ -786,14 +1091,12 @@ class SplitOperation(GraphEditOperation):
         source_coords: Optional[Sequence[Sequence[int]]] = None,
         sink_coords: Optional[Sequence[Sequence[int]]] = None,
         bbox_offset: Tuple[int] = (240, 240, 24),
-        do_sanity_check: Optional[bool] = True,
     ) -> None:
         super().__init__(
             cg, user_id=user_id, source_coords=source_coords, sink_coords=sink_coords
         )
         self.removed_edges = np.atleast_2d(removed_edges).astype(basetypes.NODE_ID)
         self.bbox_offset = np.atleast_1d(bbox_offset).astype(basetypes.COORDINATES)
-        self.do_sanity_check = do_sanity_check
         if np.any(np.equal(self.removed_edges[:, 0], self.removed_edges[:, 1])):
             raise PreconditionError("Requested split contains at least 1 self-loop.")
 
@@ -806,11 +1109,15 @@ class SplitOperation(GraphEditOperation):
         return assert_same_root(sv_ids, roots, source="SplitOperation._update_root_ids")
 
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
         sv_ids = self.removed_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
         assert_same_root(sv_ids, roots, source="SplitOperation._apply")
+        if repair is not None and repair.retry:
+            return self._rebuilt(
+                operation_id, timestamp, repair, removed=self.removed_edges
+            )
 
         return edits.remove_edges(
             self.cg,
@@ -818,7 +1125,8 @@ class SplitOperation(GraphEditOperation):
             atomic_edges=self.removed_edges,
             time_stamp=timestamp,
             parent_ts=self.parent_ts,
-            do_sanity_check=self.do_sanity_check,
+            check=gate.gate,
+            ahead=gate.ahead,
         )
 
     def _create_log_record(
@@ -887,7 +1195,6 @@ class MulticutOperation(GraphEditOperation):
         "bbox_offset",
         "path_augment",
         "disallow_isolating_cut",
-        "do_sanity_check",
         # Base-resolution bboxes of SV splits done as part of this op, one
         # per rep. Populated only when the multicut hit SvSplitRequired and
         # split_supervoxels actually ran. Surfaced on the Result so the
@@ -908,7 +1215,6 @@ class MulticutOperation(GraphEditOperation):
         removed_edges: Sequence[Sequence[np.uint64]] = types.empty_2d,
         path_augment: bool = True,
         disallow_isolating_cut: bool = True,
-        do_sanity_check: Optional[bool] = True,
     ) -> None:
         super().__init__(
             cg, user_id=user_id, source_coords=source_coords, sink_coords=sink_coords
@@ -919,7 +1225,6 @@ class MulticutOperation(GraphEditOperation):
         self.bbox_offset = np.atleast_1d(bbox_offset).astype(basetypes.COORDINATES)
         self.path_augment = path_augment
         self.disallow_isolating_cut = disallow_isolating_cut
-        self.do_sanity_check = do_sanity_check
         self.seg_bboxes = []
 
         ids = np.concatenate([self.source_ids, self.sink_ids]).astype(basetypes.NODE_ID)
@@ -940,10 +1245,13 @@ class MulticutOperation(GraphEditOperation):
         )
 
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-        result = self._run_multicut(operation_id)
+        result, twice = self._run_multicut(operation_id)
         if isinstance(result, SvSplitRequired):
+            if twice.size:
+                # No retry can repeat a supervoxel split, so none is written here.
+                raise ListedTwice(twice)
             # Running under GraphEditOperation.execute's RootLock — no same-root
             # edit can interleave between the SV split and the retry multicut.
             # `plan_sv_splits` returns the chunk scope for both locks below,
@@ -991,7 +1299,7 @@ class MulticutOperation(GraphEditOperation):
             self.seg_bboxes = sv_result.seg_bboxes
             self.source_ids = sv_result.source_ids_fresh
             self.sink_ids = sv_result.sink_ids_fresh
-            result = self._run_multicut(operation_id)
+            result, _ = self._run_multicut(operation_id)
             if isinstance(result, SvSplitRequired):
                 raise PreconditionError(
                     "Supervoxel split succeeded but source and sink remain "
@@ -1002,6 +1310,17 @@ class MulticutOperation(GraphEditOperation):
         self.removed_edges = result.atomic_edges
         if not self.removed_edges.size:
             raise PostconditionError("Mincut could not find any edges to remove.")
+        if repair is not None and repair.retry:
+            return self._rebuilt(
+                operation_id, timestamp, repair, removed=self.removed_edges
+            )
+        if twice.size:
+            # The repair judges the object along the cut too.
+            ends = self.cg.get_parents(
+                np.unique(self.removed_edges), time_stamp=self.parent_ts
+            )
+            state_level2(self.cg, np.unique(ends))
+            raise ListedTwice(twice)
 
         return edits.remove_edges(
             self.cg,
@@ -1009,11 +1328,13 @@ class MulticutOperation(GraphEditOperation):
             atomic_edges=self.removed_edges,
             time_stamp=timestamp,
             parent_ts=self.parent_ts,
-            do_sanity_check=self.do_sanity_check,
+            check=gate.gate,
+            ahead=gate.ahead,
         )
 
     def _run_multicut(self, operation_id):
-        """Build the local subgraph and run multicut; returns the tagged result.
+        """Build the local subgraph and run multicut; returns the tagged result, and the
+        level 2 nodes `local_graph` met that list one supervoxel twice.
 
         Factored so `_apply` can call it twice — once for initial detection
         and again after an SV split to get fresh atomic_edges against the
@@ -1040,20 +1361,11 @@ class MulticutOperation(GraphEditOperation):
             self.sink_coords,
             self.cg.meta.split_bounding_offset,
         )
-        l2id_agglomeration_d, edges_tuple = self.cg.get_subgraph(
-            root_ids.pop(), bbox=bbox, bbox_is_coordinate=True
-        )
-        edges = reduce(lambda x, y: x + y, edges_tuple, Edges([], []))
-        supervoxels = np.concatenate(
-            [agg.supervoxels for agg in l2id_agglomeration_d.values()]
-        ).astype(basetypes.NODE_ID)
-        mask0 = np.isin(edges.node_ids1, supervoxels)
-        mask1 = np.isin(edges.node_ids2, supervoxels)
-        edges = edges[mask0 & mask1]
+        edges, twice = local_graph(self.cg, root_ids.pop(), bbox, self.parent_ts)
         if len(edges) == 0:
             raise PreconditionError("No local edges found.")
 
-        return run_multicut(
+        result = run_multicut(
             edges,
             self.source_ids,
             self.sink_ids,
@@ -1061,6 +1373,7 @@ class MulticutOperation(GraphEditOperation):
             disallow_isolating_cut=self.disallow_isolating_cut,
             sv_split_supported=self.cg.meta.ocdbt_seg,
         )
+        return result, twice
 
     def _create_log_record(
         self,
@@ -1104,7 +1417,7 @@ class RedoOperation(GraphEditOperation):
     RedoOperation: Used to apply a previous graph edit operation. In contrast to a
         "coincidental" redo (e.g. merging an edge added by a previous merge operation), a
         RedoOperation is linked to an earlier operation ID to enable its correct repetition.
-        Acts as counterpart to UndoOperation.
+        Acts as the reverse of UndoOperation.
 
     NOTE: Avoid instantiating a RedoOperation directly, if possible. The class method
           GraphEditOperation.redo_operation() is in general preferred as it will correctly
@@ -1166,10 +1479,10 @@ class RedoOperation(GraphEditOperation):
         return self.superseded_operation._update_root_ids()
 
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
         return self.superseded_operation._apply(
-            operation_id=operation_id, timestamp=timestamp
+            operation_id=operation_id, timestamp=timestamp, repair=repair
         )
 
     def _create_log_record(
@@ -1299,9 +1612,16 @@ class UndoOperation(GraphEditOperation):
         return self.inverse_superseded_operation._update_root_ids()
 
     def _apply(
-        self, *, operation_id, timestamp
+        self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
         if isinstance(self.inverse_superseded_operation, MergeOperation):
+            if repair is not None and repair.retry:
+                return self._rebuilt(
+                    operation_id,
+                    timestamp,
+                    repair,
+                    added=self.inverse_superseded_operation.added_edges,
+                )
             return edits.add_edges(
                 self.inverse_superseded_operation.cg,
                 atomic_edges=self.inverse_superseded_operation.added_edges,
@@ -1309,9 +1629,11 @@ class UndoOperation(GraphEditOperation):
                 time_stamp=timestamp,
                 parent_ts=self.inverse_superseded_operation.parent_ts,
                 allow_same_segment_merge=True,
+                check=gate.gate,
+                ahead=gate.ahead,
             )
         return self.inverse_superseded_operation._apply(
-            operation_id=operation_id, timestamp=timestamp
+            operation_id=operation_id, timestamp=timestamp, repair=repair
         )
 
     def _create_log_record(

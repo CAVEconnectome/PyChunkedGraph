@@ -1,13 +1,23 @@
 # pylint: disable=invalid-name, missing-docstring
 
 import pickle
+from collections import namedtuple
+
+from rq import Queue
 
 from . import IngestConfig
 from ..graph.meta import ChunkedGraphMeta
 from ..graph.chunkedgraph import ChunkedGraph
-from ..graph.utils.redis import keys as r_keys
-from ..graph.utils.redis import get_rq_queue
-from ..graph.utils.redis import get_redis_connection
+from ..graph.utils.redis import CONNECTION, get_redis_connection
+
+# The redis keys ingest keeps its state under.
+keys = namedtuple("keys", ("INGESTION_MANAGER", "JOB_TYPE"))(
+    "pcg:imanager", "pcg:job_type"
+)
+
+
+def get_rq_queue(queue):
+    return Queue(queue, connection=CONNECTION)
 
 
 class IngestionManager:
@@ -50,7 +60,7 @@ class IngestionManager:
             return self._redis
         self._redis = get_redis_connection()
         if not self._from_pickle:
-            self._redis.set(r_keys.INGESTION_MANAGER, self.serialized(pickled=True))
+            self._redis.set(keys.INGESTION_MANAGER, self.serialized(pickled=True))
         return self._redis
 
     @property

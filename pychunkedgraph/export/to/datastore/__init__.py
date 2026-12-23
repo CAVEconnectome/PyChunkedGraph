@@ -1,5 +1,4 @@
 from typing import Dict
-from typing import Optional
 from typing import Iterable
 from datetime import datetime
 
@@ -8,7 +7,7 @@ from google.cloud import datastore
 from .config import OperationLogsConfig
 from ...models import OperationLog
 from ....graph import ChunkedGraph
-from ....utils.general import chunked
+from ....graph.utils import chunked
 
 
 def _create_col_for_each_root(parsed_logs: Iterable[OperationLog]) -> Iterable[Dict]:
@@ -58,23 +57,6 @@ def _nested_lists_to_string(parsed_logs: Iterable[Dict]) -> Iterable[Dict]:
                 log[k] = str(v).replace(" ", "")
         result.append(log)
     return result
-
-
-def delete_entities(namespace: str, kind: str) -> None:
-    """
-    Deletes all entities of the given kind in given namespace.
-    Use this only when you need to "clean up".
-    """
-    client = datastore.Client()
-
-    query = client.query(kind=kind, namespace=namespace)
-    keys = []
-    for result in query.fetch():
-        keys.append(result.key)
-
-    for chunk in chunked(keys, 500):
-        client.delete_multi(chunk)
-    print(f"deleted {len(keys)} entities")
 
 
 def _get_last_timestamp(

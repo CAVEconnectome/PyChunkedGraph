@@ -109,4 +109,5 @@ profile.compare_against_production(cg, chunk_id, "test_par")   # must be MESH-EQ
 - `n_processes` arg, else `PCG_N_PROCESSES` — the one pool-size contract every worker reads, set
   by the pipeline from the pod's cpu request. Never `cpu_count()`: a container reads the *node's*
   cores, so that fallback oversubscribes the pod and CFS-throttles it.
-- `PCG_PROFILER_ENABLED=1`, or the harness flipping `get_profiler().enabled`, enables the report.
+- The harness flipping `get_profiler().enabled` enables the report; `PCG_PROFILER_ENABLED`
+  times edit requests alone.

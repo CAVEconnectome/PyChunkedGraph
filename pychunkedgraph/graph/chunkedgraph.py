@@ -3,8 +3,6 @@
 import time
 import typing
 import datetime
-from itertools import chain
-from functools import reduce
 
 import numpy as np
 from pychunkedgraph import __version__
@@ -18,20 +16,27 @@ from pychunkedgraph.graph import BackendClientInfo
 from pychunkedgraph.graph import ClientType
 from pychunkedgraph.graph import get_client_class
 from pychunkedgraph.graph import get_default_client_info
-from .cache import CacheService
+from .cache import edge_files
+from .cache import newest_cells
 from .meta import ChunkedGraphMeta
 from pychunkedgraph.graph import basetypes
 from .sv_lookup import utils as sv_lookup_utils
 from .utils import id_helpers
 from pychunkedgraph.graph import serializers
 from pychunkedgraph.graph import get_valid_timestamp
-from .utils import generic as misc_utils
+from . import utils as misc_utils
+from .edges import EDGE_TYPES
 from .edges import Edges
 from .edges import utils as edge_utils
 from .chunks import utils as chunk_utils
 from .chunks import hierarchy as chunk_hierarchy
 from .subgraph import get_subgraph_nodes
 from .subgraph import get_subgraph_edges_and_leaves
+
+
+def _parent_history(cells: list[object]) -> list[tuple]:
+    """A node's parent `cells` as `(parent, time stamp)` pairs, newest first."""
+    return [(cell.value, cell.timestamp) for cell in cells]
 
 
 class ChunkedGraph:
@@ -43,7 +48,7 @@ class ChunkedGraph:
         client_info: BackendClientInfo = get_default_client_info(),
     ):
         """Open a chunked graph: `meta` for a new graph (then `.create()`), else `graph_id`
-        (+ `client_info` for other projects/clients). A graph_id naming a table copied from
+        (+ `client_info` for other projects/clients). A graph_id for a table copied from
         another graph gets its graph-id-bearing meta (id, mesh dirs) rewritten here."""
         ClientClass = get_client_class(client_info.TYPE)
 
@@ -63,7 +68,6 @@ class ChunkedGraph:
 
         self._client = _client
         self._id_client = _client
-        self._cache_service = None
         self.mock_edges = None  # hack for unit tests
 
         # A copied/restored table carries the source's graph-id-bearing meta;
@@ -88,21 +92,18 @@ class ChunkedGraph:
     def client(self) -> ClientType:
         return self._client
 
+    @client.setter
+    def client(self, client: ClientType) -> None:
+        """Set on this graph object alone; copies sharing a client set their own."""
+        self._client = client
+
     @property
     def id_client(self) -> base.ClientWithIDGen:
         return self._id_client
 
     @property
-    def cache(self):
-        return self._cache_service
-
-    @property
     def segmentation_resolution(self) -> np.ndarray:
         return self.meta.resolution
-
-    @cache.setter
-    def cache(self, cache_service: CacheService):
-        self._cache_service = cache_service
 
     def create(self):
         """Creates the graph in storage client and stores meta."""
@@ -123,14 +124,15 @@ class ChunkedGraph:
         """Read all nodes in a chunk."""
         layer = self.get_chunk_layer(chunk_id)
         root_chunk = layer == self.meta.layer_count
+        first_id, last_id = id_helpers.chunk_id_range(self.meta, chunk_id)
         max_id = self.id_client.get_max_node_id(
             chunk_id=chunk_id, root_chunk=root_chunk
         )
         if layer == 1:
-            max_id = chunk_id | self.get_segment_id_limit(chunk_id)
+            max_id = last_id
 
         return self.client.read_nodes(
-            start_id=self.get_node_id(np.uint64(0), chunk_id=chunk_id),
+            start_id=first_id,
             end_id=max_id,
             end_id_inclusive=True,
             properties=properties,
@@ -166,12 +168,15 @@ class ChunkedGraph:
         coordinates: typing.Sequence[typing.Sequence[int]],
         parent_id: np.uint64,
         max_dist_nm: int = 150,
+        blocks=None,
     ) -> typing.Sequence[np.uint64]:
         """Retrieves supervoxel ids for multiple coords.
 
         :param coordinates: n x 3 np.ndarray of locations in voxel space
         :param parent_id: parent id common to all coordinates at any layer
         :param max_dist_nm: max distance explored
+        :param blocks: segmentation read around the coords at a radius at least
+            `max_dist_nm`, by `segmentation_blocks`; None reads it
         :return: supervoxel ids; returns None if no solution was found
         """
         if self.get_chunk_layer(parent_id) == 1 and not self.meta.ocdbt_seg:
@@ -192,88 +197,94 @@ class ChunkedGraph:
             parent_ts,
             self.get_roots,
             max_dist_nm,
+            blocks=blocks,
         )
 
     def get_parents(
         self,
         node_ids: typing.Sequence[np.uint64],
         *,
-        raw_only=False,
+        stored: bool = False,
         current: bool = True,
         fail_to_zero: bool = False,
         time_stamp: typing.Optional[datetime.datetime] = None,
     ):
         """
         If current=True returns only the latest parents.
-        Else all parents along with timestamps.
+        Else all parents along with timestamps, as storage holds them.
+        `stored=True` leaves out what an open edit has stated and not written.
         """
-        if raw_only or not self.cache:
-            time_stamp = get_valid_timestamp(time_stamp)
-            parent_rows = self.client.read_nodes(
-                node_ids=node_ids,
-                properties=attributes.Hierarchy.Parent,
-                end_time=time_stamp,
-                end_time_inclusive=True,
-            )
-            if not parent_rows and not fail_to_zero:
-                return types.empty_1d
+        time_stamp = get_valid_timestamp(time_stamp)
+        if current:
+            return self._newest_parents(node_ids, stored, fail_to_zero, time_stamp)
+        parents_d = self._read_parent_cells(node_ids, time_stamp)
+        if not parents_d and not fail_to_zero:
+            return types.empty_1d
 
-            parents = []
-            if current:
-                for id_ in node_ids:
-                    try:
-                        parents.append(parent_rows[id_][0].value)
-                    except KeyError as exc:
-                        if fail_to_zero:
-                            parents.append(0)
-                        else:
-                            exc.add_note(f"timestamp: {time_stamp}")
-                            raise KeyError from exc
-                parents = np.array(parents, dtype=basetypes.NODE_ID)
-            else:
-                for id_ in node_ids:
-                    try:
-                        parents.append(
-                            [(p.value, p.timestamp) for p in parent_rows[id_]]
-                        )
-                    except KeyError as exc:
-                        if fail_to_zero:
-                            parents.append([(0, datetime.datetime.fromtimestamp(0))])
-                        else:
-                            raise KeyError from exc
-            return parents
-        return self.cache.parents_multiple(
-            node_ids, time_stamp=time_stamp, fail_to_zero=fail_to_zero
+        parents = []
+        for id_ in node_ids:
+            try:
+                parents.append(_parent_history(parents_d[id_]))
+            except KeyError as exc:
+                if fail_to_zero:
+                    parents.append([(0, datetime.datetime.fromtimestamp(0))])
+                else:
+                    raise KeyError from exc
+        return parents
+
+    def _newest_parents(
+        self, node_ids, stored: bool, fail_to_zero: bool, time_stamp
+    ) -> np.ndarray:
+        """`get_parents`' answer of the latest parents, of nodes in any sized collection."""
+        if not isinstance(node_ids, np.ndarray):
+            node_ids = list(node_ids)
+        node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
+        cells = newest_cells(
+            self,
+            node_ids,
+            (attributes.Hierarchy.Parent,),
+            time_stamp=time_stamp,
+            stored=stored,
         )
+        parents = np.zeros(node_ids.size, dtype=basetypes.NODE_ID)
+        parents[cells.row] = cells.values
+        if fail_to_zero or cells.row.size == node_ids.size:
+            return parents
+        if cells.row.size == 0:
+            return types.empty_1d
+        missing = KeyError(np.delete(node_ids, cells.row)[0])
+        missing.add_note(f"timestamp: {time_stamp}")
+        raise KeyError from missing
 
     def get_parent(
         self,
         node_id: np.uint64,
         *,
-        raw_only=False,
+        stored: bool = False,
         latest: bool = True,
         time_stamp: typing.Optional[datetime.datetime] = None,
     ) -> typing.Union[typing.List[typing.Tuple], np.uint64]:
-        if raw_only or not self.cache:
-            time_stamp = get_valid_timestamp(time_stamp)
-            parents = self.client.read_node(
-                node_id,
-                properties=attributes.Hierarchy.Parent,
-                end_time=time_stamp,
-                end_time_inclusive=True,
+        """
+        The latest parent, or with latest=False every parent with its timestamp,
+        as storage holds them. None for a node with no parent.
+        """
+        time_stamp = get_valid_timestamp(time_stamp)
+        if latest:
+            columns = (attributes.Hierarchy.Parent,)
+            cells = newest_cells(
+                self, [node_id], columns, time_stamp=time_stamp, stored=stored
             )
-            if not parents:
-                return None
-            if latest:
-                return parents[0].value
-            return [(p.value, p.timestamp) for p in parents]
-        return self.cache.parent(node_id, time_stamp=time_stamp)
+            return cells.values[0] if cells.values.size else None
+        parents = self._read_parent_cells(node_id, time_stamp).get(node_id)
+        if not parents:
+            return None
+        return _parent_history(parents)
 
     def get_children(
         self,
         node_id_or_ids: typing.Union[typing.Iterable[np.uint64], np.uint64],
         *,
-        raw_only=False,
+        stored: bool = False,
         flatten: bool = False,
     ) -> typing.Union[typing.Dict, np.ndarray]:
         """
@@ -281,15 +292,9 @@ class ChunkedGraph:
         If flatten == True, an array is returned, else a dict {node_id: children}.
         """
         if np.isscalar(node_id_or_ids):
-            if raw_only or not self.cache:
-                children = self.client.read_node(
-                    node_id=node_id_or_ids, properties=attributes.Hierarchy.Child
-                )
-                if not children:
-                    return types.empty_1d.copy()
-                return children[0].value
-            return self.cache.children(node_id_or_ids)
-        node_children_d = self._get_children_multiple(node_id_or_ids, raw_only=raw_only)
+            children = self._get_children_multiple([node_id_or_ids], stored=stored)
+            return children[node_id_or_ids]
+        node_children_d = self._get_children_multiple(node_id_or_ids, stored=stored)
         if flatten:
             if not node_children_d:
                 return types.empty_1d.copy()
@@ -297,21 +302,29 @@ class ChunkedGraph:
         return node_children_d
 
     def _get_children_multiple(
-        self, node_ids: typing.Iterable[np.uint64], *, raw_only=False
+        self, node_ids: typing.Iterable[np.uint64], *, stored: bool = False
     ) -> typing.Dict:
-        if raw_only or not self.cache:
-            node_children_d = self.client.read_nodes(
-                node_ids=node_ids, properties=attributes.Hierarchy.Child
-            )
-            return {
-                x: (
-                    node_children_d[x][0].value
-                    if x in node_children_d
-                    else types.empty_1d.copy()
-                )
-                for x in node_ids
-            }
-        return self.cache.children_multiple(node_ids)
+        # A child cell holds at every time, so the newest is read whatever the edit's.
+        node_ids = list(node_ids)
+        columns = (attributes.Hierarchy.Child,)
+        cells = newest_cells(self, node_ids, columns, stored=stored)
+        children = {x: types.empty_1d.copy() for x in node_ids}
+        for at, listed in zip(cells.row.tolist(), cells.each()):
+            children[node_ids[at]] = listed
+        return children
+
+    def _read_parent_cells(self, node_ids, time_stamp) -> dict[int, list[object]]:
+        """Storage's parent cells up to `time_stamp`, newest first, of each node with any;
+        one bare node's by the single-row request."""
+        options = {
+            "properties": attributes.Hierarchy.Parent,
+            "end_time": time_stamp,
+            "end_time_inclusive": True,
+        }
+        if np.isscalar(node_ids):
+            cells = self.client.read_node(node_ids, **options)
+            return {node_ids: cells} if cells else {}
+        return self.client.read_nodes(node_ids=node_ids, **options)
 
     def get_atomic_cross_edges(self, l2_ids: typing.Iterable) -> typing.Dict:
         """
@@ -322,7 +335,7 @@ class ChunkedGraph:
             node_ids=l2_ids,
             properties=[
                 attributes.Connectivity.AtomicCrossChunkEdge[l]
-                for l in range(2, max(3, self.meta.layer_count))
+                for l in self.meta.cross_edge_layers
             ],
         )
         result = {}
@@ -340,43 +353,39 @@ class ChunkedGraph:
         self,
         node_ids: typing.Iterable,
         *,
-        raw_only=False,
+        stored: bool = False,
         all_layers=True,
         time_stamp: typing.Optional[datetime.datetime] = None,
     ) -> typing.Dict:
         """
         Returns cross edges for `node_ids`.
         A dict of the form `{node_id: {layer: cross_edges}}`.
+        `stored=True` leaves out what an open edit has stated and not written.
+
+        A cell at layer L may hold, for each true cx partner, any node of that partner's
+        chain below L. Ingest holds each partner lifted to the holder's own layer; an
+        edit's partner update holds the new node itself, which can sit above that layer
+        where the chain skips layers. Two held nodes of one chain are one partner, so a
+        reader lifts held nodes before it compares them, never by raw ID alone.
         """
         time_stamp = get_valid_timestamp(time_stamp)
-        if raw_only or not self.cache:
-            result = {}
-            node_ids = np.array(node_ids, dtype=basetypes.NODE_ID)
-            if node_ids.size == 0:
-                return result
-            layers = range(2, max(3, self.meta.layer_count))
-            attrs = [attributes.Connectivity.CrossChunkEdge[l] for l in layers]
-            node_edges_d_d = self.client.read_nodes(
-                node_ids=node_ids,
-                properties=attrs,
-                end_time=time_stamp,
-                end_time_inclusive=True,
-            )
-            layers = self.get_chunk_layers(node_ids)
-            valid_layer = lambda x, y: x >= y
-            if not all_layers:
-                valid_layer = lambda x, y: x == y
-            for layer, id_ in zip(layers, node_ids):
-                try:
-                    result[id_] = {
-                        prop.index: val[0].value.copy()
-                        for prop, val in node_edges_d_d[id_].items()
-                        if valid_layer(prop.index, layer)
-                    }
-                except KeyError:
-                    result[id_] = {}
+        node_ids = np.array(node_ids, dtype=basetypes.NODE_ID)
+        result = {id_: {} for id_ in node_ids}
+        if node_ids.size == 0:
             return result
-        return self.cache.cross_chunk_edges_multiple(node_ids, time_stamp=time_stamp)
+        cells = newest_cells(
+            self,
+            node_ids,
+            (attributes.Connectivity.CrossChunkEdge,),
+            time_stamp=time_stamp,
+            stored=stored,
+        )
+        layers = self.get_chunk_layers(node_ids)
+        for at, layer, edges in zip(cells.row, cells.column.tolist(), cells.each()):
+            # A node's own cx edges are at its layer and above.
+            if layer == layers[at] or (all_layers and layer > layers[at]):
+                result[node_ids[at]][layer] = edges.reshape(-1, 2).copy()
+        return result
 
     def get_roots(
         self,
@@ -387,45 +396,49 @@ class ChunkedGraph:
         stop_layer: int = None,
         ceil: bool = True,
         fail_to_zero: bool = False,
-        raw_only=False,
+        stored: bool = False,
         n_tries: int = 1,
     ) -> typing.Union[np.ndarray, typing.Dict[int, np.ndarray]]:
         """
         Returns node IDs at the root_layer/ <= stop_layer.
+        `stop_layer` is one layer for all of `node_ids`, or one for each, in their
+        order: each node climbs to its own, all of them together, a level a read.
         Use `assert_roots=True` to ensure returned IDs are at root level.
         When `assert_roots=False`, returns highest available IDs and
         cases where there are no root IDs are silently ignored.
         """
         time_stamp = get_valid_timestamp(time_stamp)
-        stop_layer = self.meta.layer_count if not stop_layer else stop_layer
-        assert stop_layer <= self.meta.layer_count
+        if np.ndim(stop_layer) == 0:
+            stop_layer = self.meta.layer_count if not stop_layer else stop_layer
+        stop_layers = np.broadcast_to(np.asarray(stop_layer), (len(node_ids),))
+        assert np.all(stop_layers <= self.meta.layer_count)
         layer_mask = np.ones(len(node_ids), dtype=bool)
 
         for _ in range(n_tries):
             chunk_layers = self.get_chunk_layers(node_ids)
-            layer_mask[chunk_layers >= stop_layer] = False
+            layer_mask[chunk_layers >= stop_layers] = False
             layer_mask[node_ids == 0] = False
 
             parent_ids = np.array(node_ids, dtype=basetypes.NODE_ID)
-            for _ in range(int(stop_layer + 1)):
+            for _ in range(int(np.max(stop_layer, initial=0) + 1)):
                 filtered_ids = parent_ids[layer_mask]
+                filtered_stops = stop_layers[layer_mask]
                 unique_ids, inverse = np.unique(filtered_ids, return_inverse=True)
                 temp_ids = self.get_parents(
                     unique_ids,
                     time_stamp=time_stamp,
                     fail_to_zero=fail_to_zero,
-                    raw_only=raw_only,
+                    stored=stored,
                 )
                 if not temp_ids.size:
                     break
                 else:
                     temp_ids_i = temp_ids[inverse]
+                    temp_layers = self.get_chunk_layers(temp_ids_i)
                     new_layer_mask = layer_mask.copy()
-                    new_layer_mask[new_layer_mask] = (
-                        self.get_chunk_layers(temp_ids_i) < stop_layer
-                    )
+                    new_layer_mask[new_layer_mask] = temp_layers < filtered_stops
                     if not ceil:
-                        rev_m = self.get_chunk_layers(temp_ids_i) > stop_layer
+                        rev_m = temp_layers > filtered_stops
                         temp_ids_i[rev_m] = filtered_ids[rev_m]
 
                     parent_ids[layer_mask] = temp_ids_i
@@ -440,7 +453,8 @@ class ChunkedGraph:
                         return parent_ids
 
             if not ceil and np.all(
-                self.get_chunk_layers(parent_ids[parent_ids != 0]) >= stop_layer
+                self.get_chunk_layers(parent_ids[parent_ids != 0])
+                >= stop_layers[parent_ids != 0]
             ):
                 if assert_roots:
                     assert not np.any(
@@ -469,7 +483,7 @@ class ChunkedGraph:
         get_all_parents: bool = False,
         stop_layer: int = None,
         ceil: bool = True,
-        raw_only: bool = False,
+        stored: bool = False,
         n_tries: int = 1,
     ) -> typing.Union[typing.List[np.uint64], np.uint64]:
         """Takes a node id and returns the associated agglomeration ids."""
@@ -488,7 +502,7 @@ class ChunkedGraph:
             parent_id = node_id
             for _ in range(self.get_chunk_layer(node_id), int(stop_layer + 1)):
                 temp_parent_id = self.get_parent(
-                    parent_id, time_stamp=time_stamp, raw_only=raw_only
+                    parent_id, time_stamp=time_stamp, stored=stored
                 )
                 if temp_parent_id is None:
                     break
@@ -595,9 +609,11 @@ class ChunkedGraph:
         edges_only: bool = False,
         leaves_only: bool = False,
         return_flattened: bool = False,
+        time_stamp: typing.Optional[datetime.datetime] = None,
     ) -> typing.Tuple[typing.Dict, typing.Tuple[Edges]]:
         """
-        Generic subgraph method.
+        Generic subgraph method. The edges merges stored are those up to `time_stamp`,
+        every one when None; a node's subtree is the same at every time.
         """
 
         if return_layers is None:
@@ -613,7 +629,13 @@ class ChunkedGraph:
                 return_flattened=return_flattened,
             )
         return get_subgraph_edges_and_leaves(
-            self, node_id_or_ids, bbox, bbox_is_coordinate, edges_only, leaves_only
+            self,
+            node_id_or_ids,
+            bbox,
+            bbox_is_coordinate,
+            edges_only,
+            leaves_only,
+            time_stamp,
         )
 
     def get_subgraph_nodes(
@@ -673,19 +695,19 @@ class ChunkedGraph:
     ) -> typing.Dict:
         """
         Edges stored within a pcg that were created as a result of edits.
-        Either 'fake' edges that were adding for a merge edit;
-        Or 'split' edges resulting from a supervoxel split.
+        Either 'fake' edges that were adding for a merge edit, those of the merges up to
+        `time_stamp`, of every one when None;
+        Or 'split' edges resulting from a supervoxel split, the current ones whatever
+        `time_stamp` is: a split puts the supervoxels it makes in place of the one it
+        replaces in the rows of every time before it, so the tree lists them at any time.
 
         SplitEdges accumulate across operations (append-only, preserves history).
         CompactedSplitEdges is a single cell per chunk with only currently-valid
         edges — updated by add_new_edges on each SV split (reads existing, filters
         out edges referencing replaced SVs, merges with new edges, overwrites).
-
-        For current-time queries (time_stamp=None), reads CompactedSplitEdges
-        for O(1) cells per chunk. For historical queries, reads all SplitEdges
-        up to that timestamp.
         """
-        use_compacted = time_stamp is None and self.meta.ocdbt_seg
+        use_compacted = self.meta.ocdbt_seg
+        upto = None if time_stamp is None else get_valid_timestamp(time_stamp)
         if use_compacted:
             properties = [
                 attributes.Connectivity.FakeEdges,
@@ -704,13 +726,13 @@ class ChunkedGraph:
         _edges_d = self.client.read_nodes(
             node_ids=chunk_ids,
             properties=properties,
-            end_time=time_stamp,
             end_time_inclusive=True,
             fake_edges=True,
         )
         for id_, val in _edges_d.items():
             edges = val.get(attributes.Connectivity.FakeEdges, [])
-            edges = np.concatenate([types.empty_2d, *[e.value for e in edges]])
+            edges = [e.value for e in edges if upto is None or e.timestamp <= upto]
+            edges = np.concatenate([types.empty_2d, *edges])
             fake_edges_ = Edges(edges[:, 0], edges[:, 1])
 
             if use_compacted:
@@ -754,49 +776,38 @@ class ChunkedGraph:
     ) -> typing.Tuple[typing.Dict[int, types.Agglomeration], typing.Tuple[Edges]]:
         """
         Children of Level 2 Node IDs and edges.
-        Edges are read from cloud storage.
+        Edges are read from cloud storage, and those edits stored from the table, by
+        `get_edges_from_edits` at `time_stamp`; with `active`, those active then. Raises
+        `ListedTwice` when two of `level2_ids` list one supervoxel, but for `edges_only`.
         """
         from .misc import get_agglomerations
 
         chunk_ids = np.unique(self.get_chunk_ids_from_node_ids(level2_ids))
-        # google does not provide a storage emulator at the moment
-        # this is an ugly hack to avoid permission issues in tests
-        # find a better way to test
-        edges_d = {}
-        if self.mock_edges is None:
-            edges_d = self.read_chunk_edges(chunk_ids)
-
-        edited_edges = self.get_edges_from_edits(chunk_ids)
-        all_chunk_edges = reduce(
-            lambda x, y: x + y,
-            chain(edges_d.values(), edited_edges.values()),
-            Edges([], []),
+        self.read_chunk_edges_ahead(chunk_ids)
+        l2id_children_d = self.get_children(level2_ids)
+        listed = np.concatenate([types.empty_1d, *l2id_children_d.values()])
+        supervoxels = np.unique(listed).astype(basetypes.NODE_ID)
+        # An edge that starts at none of them is in no agglomeration and joins no two.
+        all_chunk_edges = self.chunk_edge_parts(
+            chunk_ids, of=supervoxels, time_stamp=time_stamp
         )
-        if self.mock_edges is not None:
-            all_chunk_edges += self.mock_edges
+        all_chunk_edges = edge_utils.concatenate_edges(all_chunk_edges)
 
         if edges_only:
-            if self.mock_edges is not None:
-                all_chunk_edges = self.mock_edges.get_pairs()
-            else:
-                all_chunk_edges = all_chunk_edges.get_pairs()
-            supervoxels = self.get_children(level2_ids, flatten=True)
-            mask0 = np.isin(all_chunk_edges[:, 0], supervoxels)
-            mask1 = np.isin(all_chunk_edges[:, 1], supervoxels)
-            return all_chunk_edges[mask0 & mask1]
+            pairs = all_chunk_edges.get_pairs()
+            return pairs[np.isin(pairs[:, 1], supervoxels)]
 
-        l2id_children_d = self.get_children(level2_ids)
+        twice = edge_utils.sharing(edge_utils.listing_index(l2id_children_d))
+        if twice.size:
+            raise exceptions.ListedTwice(twice)
         sv_parent_d = {}
-        for l2id in l2id_children_d:
-            svs = l2id_children_d[l2id]
-            for sv in svs:
-                if sv in sv_parent_d:
-                    raise ValueError("Found conflicting parents.")
+        for l2id, svs in l2id_children_d.items():
             sv_parent_d.update(dict(zip(svs.tolist(), [l2id] * len(svs))))
 
-        all_chunk_edges = self._filter_stale_svs(all_chunk_edges, sv_parent_d)
+        all_chunk_edges = self.without_replaced_svs(all_chunk_edges, listed)
+        inactive = types.empty_2d
         if active:
-            all_chunk_edges = edge_utils.filter_inactive_cross_edges(
+            all_chunk_edges, inactive = edge_utils.filter_inactive_cross_edges(
                 self, all_chunk_edges, time_stamp=time_stamp
             )
 
@@ -805,7 +816,7 @@ class ChunkedGraph:
         )
 
         agglomeration_d = get_agglomerations(
-            l2id_children_d, in_edges, out_edges, cross_edges, sv_parent_d
+            l2id_children_d, in_edges, out_edges, cross_edges, sv_parent_d, inactive
         )
         return (
             agglomeration_d,
@@ -816,20 +827,18 @@ class ChunkedGraph:
             ),
         )
 
-    def _filter_stale_svs(self, edges: Edges, sv_parent_d: dict) -> Edges:
+    def without_replaced_svs(self, edges: Edges, listed: np.ndarray) -> Edges:
         """Filter edges referencing SVs replaced by prior SV splits.
 
         Stale SVs have NewIdentity set (replaced by split fragments) but are
-        not in sv_parent_d. Cross-root SVs also aren't in sv_parent_d but
-        don't have NewIdentity — those edges are legitimate and kept.
+        not in `listed`, the SVs of live nodes. Cross-root SVs also aren't in
+        it but don't have NewIdentity — those edges are legitimate and kept.
         Only applies to ocdbt_seg graphs (SV splitting is not possible otherwise).
         """
         if not self.meta.ocdbt_seg or len(edges) == 0:
             return edges
         all_svs = np.unique(np.concatenate([edges.node_ids1, edges.node_ids2]))
-        unknown_svs = np.array(
-            [sv for sv in all_svs if sv not in sv_parent_d], dtype=np.uint64
-        )
+        unknown_svs = all_svs[~np.isin(all_svs, listed)]
         if len(unknown_svs) == 0:
             return edges
         new_id_cells = self.client.read_nodes(
@@ -861,7 +870,7 @@ class ChunkedGraph:
                 return np.array([], dtype=np.datetime64)
             return []
         result = []
-        earliest_ts = self.get_earliest_timestamp()
+        earliest_ts = self.get_earliest_timestamp() if normalize else None
         for n in node_ids:
             try:
                 ts = children[n][0].timestamp
@@ -884,7 +893,6 @@ class ChunkedGraph:
         source_coords: typing.Sequence[int] = None,
         sink_coords: typing.Sequence[int] = None,
         allow_same_segment_merge: typing.Optional[bool] = False,
-        do_sanity_check: typing.Optional[bool] = True,
         stitch_mode: typing.Optional[bool] = False,
     ) -> operation.GraphEditOperation.Result:
         """
@@ -902,7 +910,6 @@ class ChunkedGraph:
             source_coords=source_coords,
             sink_coords=sink_coords,
             allow_same_segment_merge=allow_same_segment_merge,
-            do_sanity_check=do_sanity_check,
             stitch_mode=stitch_mode,
         ).execute()
 
@@ -919,7 +926,6 @@ class ChunkedGraph:
         path_augment: bool = True,
         disallow_isolating_cut: bool = True,
         bb_offset: typing.Tuple[int, int, int] = (240, 240, 24),
-        do_sanity_check: typing.Optional[bool] = True,
     ) -> operation.GraphEditOperation.Result:
         """
         Removes edges - either directly or after applying a mincut
@@ -944,7 +950,6 @@ class ChunkedGraph:
                 bbox_offset=bb_offset,
                 path_augment=path_augment,
                 disallow_isolating_cut=disallow_isolating_cut,
-                do_sanity_check=do_sanity_check,
             ).execute()
 
         if not atomic_edges:
@@ -1093,13 +1098,56 @@ class ChunkedGraph:
     def get_cross_chunk_edges_layer(self, cross_edges: typing.Iterable):
         return edge_utils.get_cross_chunk_edges_layer(self.meta, cross_edges)
 
-    def read_chunk_edges(self, chunk_ids: typing.Iterable) -> typing.Dict:
-        from ..io.edges import get_chunk_edges
+    def read_chunk_edges(
+        self,
+        chunk_ids: typing.Iterable,
+        edge_types: typing.Iterable[str] = EDGE_TYPES,
+        of: typing.Optional[np.ndarray] = None,
+    ) -> typing.Dict[str, Edges]:
+        """The chunks' edges of `edge_types`, by type, from their files, with `of`,
+        supervoxels sorted, those alone whose first end is one of them; a request
+        fetches a file once."""
+        from ..io.edges import ChunkEdgesMemo, get_chunk_edges
 
-        return get_chunk_edges(
-            self.meta.data_source.EDGES,
-            self.get_chunk_coordinates_multiple(chunk_ids),
-        )
+        edges_dir = self.meta.data_source.EDGES
+        coordinates = self.get_chunk_coordinates_multiple(chunk_ids)
+        kept = edge_files(self, lambda: ChunkEdgesMemo(edges_dir))
+        if kept is None:
+            return get_chunk_edges(edges_dir, coordinates, edge_types, of)
+        return kept.get(coordinates, edge_types, of)
+
+    def read_chunk_edges_ahead(self, chunk_ids: typing.Iterable) -> None:
+        """Start reading the chunks' edge files, which a later `read_chunk_edges` of the
+        request waits for; nothing with no request open."""
+        from ..io.edges import ChunkEdgesMemo
+
+        if self.mock_edges is not None:
+            return
+        edges_dir = self.meta.data_source.EDGES
+        kept = edge_files(self, lambda: ChunkEdgesMemo(edges_dir))
+        if kept is not None:
+            kept.ahead(self.get_chunk_coordinates_multiple(chunk_ids))
+
+    def chunk_edge_parts(
+        self,
+        chunk_ids: typing.Iterable,
+        edge_types: typing.Iterable[str] = EDGE_TYPES,
+        *,
+        of: np.ndarray,
+        time_stamp: typing.Optional[datetime.datetime],
+    ) -> list[Edges]:
+        """The chunks' edges whose first end is one of `of`, supervoxels sorted, in parts:
+        their files' of `edge_types`, a part a type, then those edits stored, by
+        `get_edges_from_edits` at `time_stamp`, a part a chunk. An edge is in the file of
+        each of its ends' chunks, that end first."""
+        edited = self.get_edges_from_edits(chunk_ids, time_stamp).values()
+        edited = [edge_utils.starting_in(edges, of) for edges in edited]
+        # google does not provide a storage emulator at the moment
+        # this is an ugly hack to avoid permission issues in tests
+        # find a better way to test
+        if self.mock_edges is not None:
+            return [*edited, edge_utils.starting_in(self.mock_edges, of)]
+        return [*self.read_chunk_edges(chunk_ids, edge_types, of).values(), *edited]
 
     def get_proofread_root_ids(
         self,
@@ -1165,7 +1213,7 @@ class ChunkedGraph:
         node_or_chunk_ids = np.array(node_or_chunk_ids, dtype=basetypes.NODE_ID)
         layers = self.get_chunk_layers(node_or_chunk_ids)
         chunk_coords = np.zeros(shape=(len(node_or_chunk_ids), 3), dtype=int)
-        for _layer in np.unique(layers):
+        for _layer in misc_utils.unique(layers):
             mask = layers == _layer
             _nodes = node_or_chunk_ids[mask]
             chunk_coords[mask] = chunk_utils.get_chunk_coordinates_multiple(
@@ -1173,14 +1221,18 @@ class ChunkedGraph:
             )
         return layers, chunk_coords
 
-    def get_l2children(self, node_ids) -> np.ndarray:
+    def get_l2children(self, node_ids, *, include_level2: bool = False) -> np.ndarray:
         """
-        Get L2 children of all node_ids, returns a flat array.
+        Get L2 children of all node_ids, returns a flat array; with `include_level2`,
+        those of `node_ids` at level 2 as well, in place of their children.
         """
         node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
         layers = self.get_chunk_layers(node_ids)
         assert np.all(layers >= 2), "nodes must be at layers >= 2"
         l2children = [types.empty_1d]
+        if include_level2:
+            l2children.append(node_ids[layers == 2])
+            node_ids = node_ids[layers > 2]
         while node_ids.size:
             children = self.get_children(node_ids, flatten=True)
             layers = self.get_chunk_layers(children)

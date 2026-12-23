@@ -256,3 +256,22 @@ class TestGetActivatedEdges:
 
         activated = get_activated_edges(cg, result.operation_id)
         assert isinstance(activated, np.ndarray)
+
+    @pytest.mark.timeout(30)
+    def test_an_edge_a_later_merge_stored_is_none_of_the_merge_s(self, gen_graph):
+        """The undo of the merge would cut the later merge's edge with it."""
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=4,
+            supervoxels={
+                "a": SV(),
+                "a1": SV(seg=1),
+                "b": SV(x=1),
+                "b1": SV(x=1, seg=1),
+            },
+            edges=[("a", "a1", 0.5), ("b", "b1", 0.5)],
+        )
+        merge = cg.add_edges("user", [sv["a"], sv["b"]], affinities=[0.3])
+        cg.remove_edges("user", source_ids=sv["a"], sink_ids=sv["b"], mincut=False)
+        cg.add_edges("user", [sv["a1"], sv["b1"]], affinities=[0.3])
+        assert get_activated_edges(cg, merge.operation_id).tolist() == []

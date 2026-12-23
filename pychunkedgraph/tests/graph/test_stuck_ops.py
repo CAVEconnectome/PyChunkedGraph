@@ -10,6 +10,7 @@ chunks to pre-op values while leaving neighbor chunks alone.
 """
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -20,7 +21,9 @@ from pychunkedgraph.graph import attributes, ocdbt as ocdbt_mod
 from pychunkedgraph.graph.chunks.utils import get_chunk_coordinates
 from pychunkedgraph.graph.edits.locks import _l2_chunk_lock_row_key
 from pychunkedgraph.graph.meta import ChunkedGraphMeta, DataSource, GraphConfig
-from pychunkedgraph.replay import stuck_ops
+from pychunkedgraph.replay import edits as replay_edits, stuck_ops
+
+from ..helpers import Cell
 
 # Pick up the shared `local_ocdbt` fixture from test_ocdbt.
 from .test_ocdbt import local_ocdbt  # noqa: F401
@@ -130,10 +133,6 @@ class TestVerifyIndefiniteCells:
     """`_verify_indefinite_cells` reads each chunk's indefinite-lock cell
     and reports any that don't match the expected op_id."""
 
-    class _Cell:
-        def __init__(self, value):
-            self.value = value
-
     def _cg(self, cells_by_row_key):
         cg = MagicMock()
 
@@ -147,8 +146,8 @@ class TestVerifyIndefiniteCells:
         op_id = 42
         scope = [np.uint64(1), np.uint64(2)]
         cells = {
-            stuck_ops._l2_chunk_lock_row_key(1): [self._Cell(np.uint64(op_id))],
-            stuck_ops._l2_chunk_lock_row_key(2): [self._Cell(np.uint64(op_id))],
+            stuck_ops._l2_chunk_lock_row_key(1): [Cell(np.uint64(op_id))],
+            stuck_ops._l2_chunk_lock_row_key(2): [Cell(np.uint64(op_id))],
         }
         cg = self._cg(cells)
         assert stuck_ops._verify_indefinite_cells(cg, op_id, scope) == []
@@ -157,7 +156,7 @@ class TestVerifyIndefiniteCells:
         op_id = 42
         scope = [np.uint64(1), np.uint64(2)]
         cells = {
-            stuck_ops._l2_chunk_lock_row_key(1): [self._Cell(np.uint64(op_id))],
+            stuck_ops._l2_chunk_lock_row_key(1): [Cell(np.uint64(op_id))],
             # chunk 2 has no cell
         }
         cg = self._cg(cells)
@@ -169,8 +168,8 @@ class TestVerifyIndefiniteCells:
         other_op = np.uint64(99)
         scope = [np.uint64(1), np.uint64(2)]
         cells = {
-            stuck_ops._l2_chunk_lock_row_key(1): [self._Cell(other_op)],
-            stuck_ops._l2_chunk_lock_row_key(2): [self._Cell(np.uint64(op_id))],
+            stuck_ops._l2_chunk_lock_row_key(1): [Cell(other_op)],
+            stuck_ops._l2_chunk_lock_row_key(2): [Cell(np.uint64(op_id))],
         }
         cg = self._cg(cells)
         discrepancies = stuck_ops._verify_indefinite_cells(cg, op_id, scope)
@@ -383,3 +382,24 @@ def _chunk_id_from_coord(meta, layer, coord):
     return get_chunk_id(
         meta, layer=layer, x=int(coord[0]), y=int(coord[1]), z=int(coord[2])
     )
+
+
+@pytest.mark.parametrize("before", [timedelta(seconds=5), timedelta(milliseconds=20)])
+def test_a_replay_never_reads_what_its_own_write_landed(monkeypatch, before):
+    """The operation before it can have begun a moment earlier: read a little after that
+    one, the graph would hold the rows of the write that died."""
+    own, asked = datetime.now(timezone.utc), {}
+
+    class _Replayed:
+        def execute(self, **times):
+            asked.update(times)
+
+    cg = MagicMock()
+    cg.client.read_log_entry.side_effect = lambda op: (
+        ({}, own) if op == 7 else ({1: 1}, own - before)
+    )
+    kind = SimpleNamespace(from_operation_id=lambda *args, **named: _Replayed())
+    monkeypatch.setattr(replay_edits, "GraphEditOperation", kind)
+    replay_edits.repair_operation(cg, 7)
+    assert asked["parent_ts"] < own < asked["override_ts"]
+    assert asked["parent_ts"] > own - before

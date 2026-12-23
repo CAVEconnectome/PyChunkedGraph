@@ -16,40 +16,75 @@ import pytest
 from pychunkedgraph.graph import exceptions as cg_exceptions
 from pychunkedgraph.graph.sv_lookup import resolve_supervoxels_at_coords
 from pychunkedgraph.graph.sv_lookup import main as sv_lookup_main
+from pychunkedgraph.graph.sv_lookup import utils as sv_lookup_utils
 
 from ..helpers import SV, build_graph
+from ..helpers import SegmentationVolume, parent_of, segmentation_meta
+
+
+class _Graph:
+    """A graph whose search is the real one over `volume`, its parent at layer 2."""
+
+    def __init__(self, volume, get_roots) -> None:
+        self.meta = segmentation_meta(volume)
+        self._get_roots = get_roots
+
+    def get_atomic_ids_from_coords(
+        self, coordinates, parent_id, max_dist_nm, blocks=None
+    ):
+        return sv_lookup_utils.get_atomic_ids_from_coords(
+            self.meta,
+            coordinates,
+            parent_id,
+            2,
+            None,
+            self._get_roots,
+            max_dist_nm,
+            blocks=blocks,
+        )
+
+
+class TestReadOnceAtTheLargestRadius:
+    @pytest.mark.parametrize("far, reads", [(1, 1), (10, 2)])
+    def test_a_search_reads_once_past_its_first_radius_and_finds_the_same(
+        self, far, reads
+    ):
+        """i.3, i.4: a search finding other than its per-radius reads find, or reading
+        again at each radius past the first."""
+        seg = np.zeros((32, 32, 32), dtype=np.uint64)
+        seg[16, 16, 16 + far] = 5
+        volume = SegmentationVolume(seg, chunk=(32, 32, 32))
+        parent, point = np.uint64(100), np.array([[16, 16, 16]])
+        get_roots = parent_of(parent, {5})
+        radii = [2.0, 4.0, 8.0, 16.0]
+        got = sv_lookup_main._resolve_3d_with_root(
+            _Graph(volume, get_roots), point, parent, radii
+        )
+        assert got.tolist() == [5]
+        assert len(volume.boxes) == reads
+        own = [
+            sv_lookup_utils.get_atomic_ids_from_coords(
+                segmentation_meta(SegmentationVolume(seg, (32, 32, 32))),
+                point,
+                parent,
+                2,
+                None,
+                get_roots,
+                r,
+            )
+            for r in radii
+        ]
+        assert next(r for r, found in zip(radii, own) if found) == next(
+            r for r in radii if r >= far
+        )
+
 
 UTC = timezone.utc
 
 
-class _Read:
-    def __init__(self, arr):
-        self._arr = arr
-
-    def read(self):
-        return self
-
-    def result(self):
-        return self._arr
-
-
-class _SliceableWS:
-    """ws_ts handle stand-in: ws_ts_scale(mip)[bbox].read().result() -> (X,Y,Z,1).
-
-    The backing seg is an in-memory uint64 array; `__getitem__` accepts a
-    3-tuple of slices (the get_local_segmentation convention) and returns the
-    slab with an added singleton channel axis, wrapped in a read result.
-    """
-
-    def __init__(self, shape):
-        self.seg = np.zeros(shape, dtype=np.uint64)
-
-    def __getitem__(self, key):
-        slab = self.seg[key[0], key[1], key[2]][..., np.newaxis]
-        return _Read(slab)
-
-    def set_voxel(self, x, y, z, sv_id):
-        self.seg[x, y, z] = np.uint64(sv_id)
+def _volume(shape=(8, 8, 8)) -> SegmentationVolume:
+    """An empty watershed of one chunk, its voxels set by `set_voxel`."""
+    return SegmentationVolume(np.zeros(shape, dtype=np.uint64), chunk=shape)
 
 
 def _build_two_sv_graph(gen_graph):
@@ -72,7 +107,7 @@ def _build_two_sv_graph(gen_graph):
     assert cg.get_root(sv1) == root
     assert cg.get_root(sv2) == root
 
-    cv = _SliceableWS(shape=(8, 8, 8))
+    cv = _volume()
     cv.set_voxel(0, 0, 0, sv0)
     cv.set_voxel(1, 0, 0, sv1)
     cv.set_voxel(2, 0, 0, sv2)
@@ -104,7 +139,7 @@ def _build_two_root_graph(gen_graph):
     assert root_a != root_b
     assert cg.get_root(sv2) == root_a
 
-    cv = _SliceableWS(shape=(8, 8, 8))
+    cv = _volume()
     cv.set_voxel(0, 0, 0, sv0)
     cv.set_voxel(1, 0, 0, sv1)
     cv.set_voxel(2, 0, 0, sv2)
@@ -167,7 +202,7 @@ class TestResolveSupervoxelsAtCoords:
         # Make the search deterministic and verify it ran with root_b.
         search_calls = []
 
-        def fake_search(coords_arg, parent_id, max_dist_nm):
+        def fake_search(coords_arg, parent_id, max_dist_nm, blocks=None):
             search_calls.append((np.asarray(coords_arg).tolist(), int(parent_id)))
             return np.array([sv1], dtype=np.uint64)
 
@@ -188,7 +223,7 @@ class TestResolveSupervoxelsAtCoords:
 
         captured = []
 
-        def fake_search(coords_arg, parent_id, max_dist_nm):
+        def fake_search(coords_arg, parent_id, max_dist_nm, blocks=None):
             captured.append((np.asarray(coords_arg).tolist(), int(parent_id)))
             return np.array([sv0], dtype=np.uint64)
 
@@ -224,7 +259,7 @@ class TestResolveSupervoxelsAtCoords:
 
         calls = [0]
 
-        def fake_search(coords_arg, parent_id, max_dist_nm):
+        def fake_search(coords_arg, parent_id, max_dist_nm, blocks=None):
             calls[0] += 1
             if calls[0] == 1:
                 return None
@@ -270,7 +305,7 @@ class TestResolveSupervoxelsAtCoords:
         }
         calls_by_root = {}
 
-        def fake_search(coords_arg, parent_id, max_dist_nm):
+        def fake_search(coords_arg, parent_id, max_dist_nm, blocks=None):
             key = int(parent_id)
             calls_by_root.setdefault(key, []).append(np.asarray(coords_arg).tolist())
             return replacements[key]

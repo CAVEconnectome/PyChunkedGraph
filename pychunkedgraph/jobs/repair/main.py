@@ -2,6 +2,7 @@
 Re run failed edit operations.
 These jobs get data (failed operations) from Google Datastore.
 """
+
 from ...graph import ChunkedGraph
 from ...export.models import OperationLog
 
@@ -20,7 +21,7 @@ def _repair_operation(cg: ChunkedGraph, log: OperationLog):
         override_ts=ts + timedelta(microseconds=(ts.microsecond % 1000) + 10),
     )
 
-    old_roots = operation._update_root_ids()
+    old_roots = operation.roots_left_locked()
     print("roots", old_roots, result.new_root_ids)
 
     for root_ in old_roots:

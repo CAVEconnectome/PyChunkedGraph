@@ -1,21 +1,24 @@
 """Tests for pychunkedgraph.profiler.spans: the span table and its installer."""
 
 import threading
+import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from kvdbclient import overlap
 
-from pychunkedgraph.graph.edits import cutting
 from pychunkedgraph.graph import operation
+from pychunkedgraph.graph.edits import cutting, err_dump
 from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
 from pychunkedgraph.graph.edits.sv_split import edits as sv_edits
 from pychunkedgraph.graph.edits.sv_split import splitter
 from pychunkedgraph.graph.edits.sv_split.state import SplitResult
 from pychunkedgraph.profiler import main, spans
 
+from ..graph.test_repair import _named, _split, _two_objects
 from ..helpers import SV, build_graph
 
 
@@ -119,6 +122,57 @@ def test_a_pool_threads_call_is_tallied_and_leaves_the_owners_path_alone(scope):
     assert [block.path for block in scope.blocks] == ["stage"]
 
 
+def test_a_function_beside_another_has_its_blocks_where_it_was_begun(scope):
+    """One thread runs both: a block of the one opens inside the other's and closes
+    after it, so on one path each would close the wrong block."""
+
+    def walk():
+        with scope.profile("walk"):
+            overlap.sent()
+            spans.timed(_span("read"), overlap.sent)()
+
+    with scope.profile("build"):
+        with scope.profile("edges"):
+            beside = overlap.beside(walk)
+        with scope.profile("parents"):
+            overlap.sent()
+            assert scope.current_path == ["build", "parents"]
+        assert not beside.done
+    beside.result()
+    assert {block.path: block.call_count for block in scope.blocks} == {
+        **{f"build{part}": 1 for part in ("", ".edges", ".parents")},
+        **{f"build.edges.walk{part}": 1 for part in ("", ".read")},
+    }
+    assert scope.tallies == () and scope.current_path == []
+
+
+def test_a_block_holds_its_own_function_s_seconds_and_the_outermost_every_one_s(
+    scope, monkeypatch
+):
+    """A gate's walk told as the build's time, its reads as long as the build's work, or
+    a request told shorter than it was."""
+    clock = [0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+
+    def walk():
+        with scope.profile("walk"):
+            clock[0] += 1
+            spans.timed(_span("read"), overlap.sent)()
+            clock[0] += 2
+
+    with scope.profile("request"):
+        with scope.profile("build"):
+            with overlap.beside(walk) as beside:
+                clock[0] += 10
+                beside.result()
+    assert {block.path: block.elapsed_s for block in scope.blocks} == {
+        "request": 13,
+        "request.build": 10,
+        "request.build.walk": 3,
+        "request.build.walk.read": 0,
+    }
+
+
 def test_a_span_that_cannot_open_drops_itself_and_never_its_call(scope, monkeypatch):
     def unreadable():
         raise OSError("no statm")
@@ -217,9 +271,31 @@ def test_a_merge_in_a_scope_times_its_stages_and_its_storage_calls(
     for stage in ("lock", "apply", "write"):
         assert f"add_edges.execute.{stage}" in paths, paths
     assert any(path.endswith("rebuild") for path in paths), paths
+    for part in ("gate_tree", "gate_judge", "gate_writes"):
+        assert f"add_edges.execute.apply.l2_add.gate.{part}" in paths, paths
     timed = paths + [tally.name for tally in scope.tallies]
     assert any(name.endswith("bt_read_nodes") for name in timed), timed
     assert any(name.endswith("bt_write") for name in timed), timed
+
+
+@pytest.mark.timeout(180)
+def test_a_repaired_split_times_its_repair_apart_from_its_first_run_s_gate(
+    gen_graph, installed, scope, monkeypatch
+):
+    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda *args: None)
+    cg, sv = _two_objects(gen_graph)
+    _named(cg, int(cg.get_parent(sv["r"])), 3, int(cg.get_parent(sv["w"])))
+    _split(cg, sv["m"], sv["m1"])
+    paths = [block.path for block in scope.blocks]
+    for part in (
+        "apply.l2_remove.rebuild.evidence",
+        "apply.l2_remove.rebuild.gate_ahead",
+        "apply.l2_remove.rebuild.gate_ahead.evidence",
+        "apply.l2_remove.gate",
+        "repair.repair_judge",
+        "repair.apply.repair_rebuild.gate",
+    ):
+        assert f"remove_edges.execute.{part}" in paths, paths
 
 
 @pytest.mark.timeout(60)

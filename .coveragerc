@@ -9,7 +9,7 @@ omit =
     pychunkedgraph/export/*
     pychunkedgraph/jobs/*
     pychunkedgraph/logging/*
-    pychunkedgraph/repair/*
+    pychunkedgraph/replay/*
     pychunkedgraph/meshing/*
     pychunkedgraph/app/*
 
@@ -30,6 +30,8 @@ exclude_lines =
     # Don't complain if non-runnable code isn't run:
     if 0:
     if __name__ == .__main__.:
+    if TYPE_CHECKING:
+    if typing.TYPE_CHECKING:
 
 ignore_errors = True
 

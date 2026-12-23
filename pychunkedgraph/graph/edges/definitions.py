@@ -27,6 +27,14 @@ ADJACENCY_DTYPE = np.dtype(
 ZSTD_EDGE_COMPRESSION = 17
 
 
+def _weights(values: Optional[np.ndarray], size: int, default) -> np.ndarray:
+    """A column of `size` weights: `values`, or `default` throughout for no value."""
+    if values is None or len(values) == 0:
+        return np.full(size, default)
+    assert len(values) == size
+    return values
+
+
 class Edges:
     def __init__(
         self,
@@ -36,23 +44,39 @@ class Edges:
         affinities: Optional[np.ndarray] = None,
         areas: Optional[np.ndarray] = None,
     ):
-        self.node_ids1 = np.array(node_ids1, dtype=basetypes.NODE_ID)
-        self.node_ids2 = np.array(node_ids2, dtype=basetypes.NODE_ID)
-        assert self.node_ids1.size == self.node_ids2.size
+        if affinities is not None:
+            affinities = np.array(affinities, dtype=basetypes.EDGE_AFFINITY)
+        if areas is not None:
+            areas = np.array(areas, dtype=basetypes.EDGE_AREA)
+        self._hold(
+            np.array(node_ids1, dtype=basetypes.NODE_ID),
+            np.array(node_ids2, dtype=basetypes.NODE_ID),
+            affinities,
+            areas,
+        )
 
+    @classmethod
+    def over(
+        cls,
+        node_ids1: np.ndarray,
+        node_ids2: np.ndarray,
+        affinities: np.ndarray,
+        areas: np.ndarray,
+    ) -> "Edges":
+        """
+        The edges of these columns, each of its own type already, held as they are and
+        not copied as the constructor copies them.
+        """
+        edges = cls.__new__(cls)
+        edges._hold(node_ids1, node_ids2, affinities, areas)
+        return edges
+
+    def _hold(self, node_ids1, node_ids2, affinities, areas) -> None:
+        assert node_ids1.size == node_ids2.size
+        self.node_ids1, self.node_ids2 = node_ids1, node_ids2
         self._as_pairs = None
-
-        if affinities is not None and len(affinities) > 0:
-            self._affinities = np.array(affinities, dtype=basetypes.EDGE_AFFINITY)
-            assert self.node_ids1.size == self._affinities.size
-        else:
-            self._affinities = np.full(len(self.node_ids1), DEFAULT_AFFINITY)
-
-        if areas is not None and len(areas) > 0:
-            self._areas = np.array(areas, dtype=basetypes.EDGE_AREA)
-            assert self.node_ids1.size == self._areas.size
-        else:
-            self._areas = np.full(len(self.node_ids1), DEFAULT_AREA)
+        self._affinities = _weights(affinities, node_ids1.size, DEFAULT_AFFINITY)
+        self._areas = _weights(areas, node_ids1.size, DEFAULT_AREA)
 
     @property
     def affinities(self) -> np.ndarray:
@@ -70,19 +94,40 @@ class Edges:
     def areas(self, areas):
         self._areas = areas
 
+    @classmethod
+    def concatenate(cls, parts: list["Edges"]) -> "Edges":
+        """
+        The edges of `parts` laid end to end in their order, by one concatenation of each
+        column; no parts give no edges.
+        """
+        if not parts:
+            return cls([], [])
+        columns = {
+            "node_ids1": basetypes.NODE_ID,
+            "node_ids2": basetypes.NODE_ID,
+            "affinities": basetypes.EDGE_AFFINITY,
+            "areas": basetypes.EDGE_AREA,
+        }
+        # Each is new memory, whatever its parts lie over.
+        return cls.over(
+            *(
+                np.concatenate(
+                    [getattr(part, name) for part in parts],
+                    dtype=dtype,
+                    casting="unsafe",
+                )
+                for name, dtype in columns.items()
+            )
+        )
+
     def __add__(self, other):
         """add two Edges instances"""
-        node_ids1 = np.concatenate([self.node_ids1, other.node_ids1])
-        node_ids2 = np.concatenate([self.node_ids2, other.node_ids2])
-        affinities = np.concatenate([self.affinities, other.affinities])
-        areas = np.concatenate([self.areas, other.areas])
-        return Edges(node_ids1, node_ids2, affinities=affinities, areas=areas)
+        return Edges.concatenate([self, other])
 
     def __iadd__(self, other):
-        self.node_ids1 = np.concatenate([self.node_ids1, other.node_ids1])
-        self.node_ids2 = np.concatenate([self.node_ids2, other.node_ids2])
-        self.affinities = np.concatenate([self.affinities, other.affinities])
-        self.areas = np.concatenate([self.areas, other.areas])
+        joined = Edges.concatenate([self, other])
+        self.node_ids1, self.node_ids2 = joined.node_ids1, joined.node_ids2
+        self.affinities, self.areas = joined.affinities, joined.areas
         return self
 
     def __len__(self):

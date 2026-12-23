@@ -1,15 +1,18 @@
+import inspect
 import threading
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, UTC
-from functools import reduce
+from functools import reduce, wraps
+from types import SimpleNamespace
+from typing import Callable, NamedTuple
 from unittest.mock import MagicMock
 
 import numpy as np
 
 from ..graph.edges import Edges
 from ..graph.edges import EDGE_TYPES
-from ..graph import basetypes
+from ..graph import basetypes, get_valid_timestamp, serializers
 from ..ingest.create.atomic_layer import add_atomic_chunk
 from ..ingest.create.parent_layer import add_parent_chunk
 
@@ -174,13 +177,25 @@ def label(cg, sv, layer=1):
     return to_label(cg, layer, sv.x, sv.y, sv.z, sv.seg)
 
 
-def build_graph(gen_graph, n_layers, supervoxels, edges=(), *, timestamp=None, atomic_chunk_bounds=None):
+def build_graph(
+    gen_graph,
+    n_layers,
+    supervoxels,
+    edges=(),
+    *,
+    timestamp=None,
+    atomic_chunk_bounds=None
+):
     """Build a test graph from named supervoxels and edges; parents derived, at one ts.
 
     supervoxels maps a name to its (x, y, z, seg) atomic coordinate; edges are
     (name, name, affinity). Returns BuiltGraph(cg, sv); sv maps each name to its node id.
+    The volume ends at the last chunk with a supervoxel, unless atomic_chunk_bounds says
+    otherwise: the build reads every chunk along a parent's faces, empty ones too.
     """
-    bounds = np.array([]) if atomic_chunk_bounds is None else atomic_chunk_bounds
+    bounds = atomic_chunk_bounds
+    if bounds is None:
+        bounds = np.max([coord[:3] for coord in supervoxels.values()], axis=0) + 1
     cg = gen_graph(n_layers=n_layers, atomic_chunk_bounds=bounds)
     ts = fake_timestamp() if timestamp is None else timestamp
     sv = {name: to_label(cg, 1, *coord) for name, coord in supervoxels.items()}
@@ -283,3 +298,184 @@ def make_cg_with_row_key_lock_registry(registry: RowKeyLockRegistry):
     )
     cg.client.renew_lock_by_row_key = registry.renew_lock_by_row_key
     return cg
+
+
+class Cell(NamedTuple):
+    """A storage cell's stand-in: its value and its time stamp."""
+
+    value: object
+    timestamp: object = None
+
+
+def store_graph(watershed, mesh_dir):
+    """A stand-in graph whose diagnostics store sits beside `mesh_dir`, or under
+    `watershed` when `mesh_dir` is None."""
+    custom = {} if mesh_dir is None else {"mesh": {"dir": mesh_dir}}
+    return SimpleNamespace(
+        graph_id="g1",
+        meta=SimpleNamespace(
+            custom_data=custom, data_source=SimpleNamespace(WATERSHED=watershed)
+        ),
+    )
+
+
+class NoMetaGraph:
+    """A graph whose meta cannot be read, so its diagnostics store cannot be found."""
+
+    graph_id = "g1"
+
+    @property
+    def meta(self):
+        raise RuntimeError("no meta")
+
+
+def edges(*rows) -> np.ndarray:
+    """An N x 2 array of node pairs, one pair a row."""
+    return np.array(rows, dtype=basetypes.NODE_ID).reshape(-1, 2)
+
+
+def above(cg, supervoxel: int) -> int:
+    """The parent of a supervoxel's level 2 node."""
+    return cg.get_parent(cg.get_parent(supervoxel))
+
+
+def partners(cg, node: int, layer: int) -> list[int]:
+    """`node`'s cx partners at `layer`, empty when its cross edges hold no such layer."""
+    cells = cg.get_cross_chunk_edges([node])[node]
+    return cells.get(layer, edges())[:, 1].tolist()
+
+
+def write_cell(cg, node: int, column, value, time_stamp=None) -> None:
+    """Store `value` in `node`'s `column` at `time_stamp`, the current time when None, as
+    a table holds damage: no edit wrote it."""
+    row = cg.client.mutate_row(
+        serializers.serialize_uint64(node),
+        {column: value},
+        time_stamp=get_valid_timestamp(time_stamp),
+    )
+    cg.client.write([row])
+
+
+def spy(monkeypatch, owner, name, record) -> None:
+    """Replace `owner.name` so each call is handed to `record` first, with the same
+    arguments, then runs as before."""
+    original = getattr(owner, name)
+
+    def spied(*args, **kwargs):
+        record(*args, **kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, spied)
+
+
+def while_written(monkeypatch, client, act, landed=()) -> None:
+    """
+    Run `act` once, while the next edit writes: between its two writes or, given nodes
+    `landed`, in the second, once the rows of these alone are in storage.
+    """
+    kind, done = type(client), []
+    keys = {serializers.serialize_uint64(np.uint64(node)) for node in landed}
+    write = kind.write
+
+    def landing(self, rows, root_ids=None, operation_id=None, **named):
+        # Only the first of the two is fenced by the roots' locks.
+        fenced = root_ids is not None
+        due = "acted" not in done
+        due &= "fenced" in done and not fenced if keys else fenced
+        if fenced:
+            done.append("fenced")
+        if not due:
+            write(self, rows, root_ids, operation_id, **named)
+            return
+        done.append("acted")
+        now = [row for row in rows if not keys or row.row_key in keys]
+        write(self, now, root_ids, operation_id, **named)
+        act()
+        left = [row for row in rows if keys and row.row_key not in keys]
+        if left:
+            write(self, left, root_ids, operation_id, **named)
+
+    monkeypatch.setattr(kind, "write", landing)
+
+
+class StorageReads:
+    """The node ids storage is asked for, under the phase the test sets, seen at the
+    client class's `read_nodes` and `read_node`: past any read cache over the client."""
+
+    def __init__(self, monkeypatch, client) -> None:
+        #: The phase the reads asked from now on belong to.
+        self.phase = None
+        self.asked: dict[object, set[int]] = defaultdict(set)
+        owner = type(client)
+        for name, rows in (("read_nodes", "node_ids"), ("read_node", "node_id")):
+            monkeypatch.setattr(owner, name, self._counted(getattr(owner, name), rows))
+
+    def _counted(self, read: Callable, rows: str) -> Callable:
+        """`read` noting the ids each call asks for; its signature stays, as a read cache
+        binds a call's arguments by it."""
+        signature = inspect.signature(read)
+
+        @wraps(read)
+        def counted(*args, **kwargs):
+            asked = signature.bind(*args, **kwargs).arguments.get(rows)
+            if asked is not None:
+                ids = np.atleast_1d(np.asarray(asked, dtype=basetypes.NODE_ID))
+                self.asked[self.phase].update(ids.tolist())
+            return read(*args, **kwargs)
+
+        return counted
+
+
+class _Ready:
+    """A read already done: its result is the array it holds."""
+
+    def __init__(self, array: np.ndarray) -> None:
+        self._array = array
+
+    def read(self) -> "_Ready":
+        return self
+
+    def result(self) -> np.ndarray:
+        return self._array
+
+
+class SegmentationVolume:
+    """A segmentation store over an in-memory volume, in chunks of `chunk`, as the
+    readers see a tensorstore: sliced by box, channel last, each box read recorded."""
+
+    def __init__(self, seg: np.ndarray, chunk) -> None:
+        self.seg = seg
+        self.chunk_layout = SimpleNamespace(
+            read_chunk=SimpleNamespace(shape=(*chunk, 1))
+        )
+        self.domain = SimpleNamespace(
+            inclusive_min=(0, 0, 0, 0), exclusive_max=(*seg.shape, 1)
+        )
+        self.boxes: list[tuple[tuple[int, int], ...]] = []
+
+    def __getitem__(self, key) -> _Ready:
+        self.boxes.append(tuple((part.start, part.stop) for part in key))
+        return _Ready(self.seg[key][..., np.newaxis])
+
+    def set_voxel(self, x: int, y: int, z: int, sv_id) -> None:
+        self.seg[x, y, z] = np.uint64(sv_id)
+
+
+def segmentation_meta(volume: SegmentationVolume, resolution=(1, 1, 1)):
+    """A graph's meta reading `volume` as its watershed."""
+    return SimpleNamespace(
+        ocdbt_seg=False,
+        ws_ts_scale=lambda mip=0: volume,
+        resolution=np.array(resolution),
+    )
+
+
+def parent_of(parent: np.uint64, members) -> Callable:
+    """A `get_roots` giving `parent` for each of `members` and 0 for any other id."""
+
+    def get_roots(node_ids, time_stamp=None, stop_layer=None, fail_to_zero=False):
+        return np.array(
+            [parent if int(n) in members else 0 for n in node_ids], dtype=np.uint64
+        )
+
+    return get_roots

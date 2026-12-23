@@ -494,7 +494,7 @@ operation includes the artifact URL.
 
 `PreconditionError` / `PostconditionError` (user-facing) are not
 dumped. Read an artifact back with
-`pychunkedgraph.graph.err_dump.read_err_artifact(cg, op_id)`.
+`pychunkedgraph.graph.edits.err_dump.read_err_artifact(cg, op_id)`.
 
 ### Bridge classes (residual)
 

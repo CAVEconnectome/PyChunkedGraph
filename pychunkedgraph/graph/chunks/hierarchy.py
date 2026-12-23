@@ -75,6 +75,19 @@ def get_parent_chunk_id_multiple(
     return utils.get_chunk_ids_from_coords(meta, layer=parent_layer, coords=coords)
 
 
+def get_chunk_coords_over(
+    meta: ChunkedGraphMeta, coords: np.ndarray, layers: np.ndarray, above
+) -> np.ndarray:
+    """
+    The coordinates of the chunk of layer `above` holding each chunk of `coords`, a row
+    each, at its layer in `layers`: `FANOUT` chunks along an axis make one of the next
+    layer, and a supervoxel's chunk is its level 2 chunk. `above` is one layer, or one
+    for each chunk; a chunk at that layer or over it keeps its own coordinates.
+    """
+    between = np.maximum(np.asarray(above) - np.maximum(layers, 2), 0)
+    return coords // (int(meta.graph_config.FANOUT) ** between)[:, None]
+
+
 def get_parent_chunk_ids(
     meta: ChunkedGraphMeta, node_or_chunk_id: np.uint64
 ) -> np.ndarray:

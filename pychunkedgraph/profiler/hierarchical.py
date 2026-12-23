@@ -159,6 +159,11 @@ class HierarchicalProfiler:
             self._proc = psutil.Process()
         return self._proc.memory_info().rss
 
+    def _lost(self) -> float:
+        """The seconds so far that are no part of the innermost open block, read as it
+        opens and as it closes."""
+        return 0.0
+
     @contextmanager
     def profile(
         self,
@@ -198,8 +203,8 @@ class HierarchicalProfiler:
         if counters is None:
             counters = self.default_counters
 
-        full_path = ".".join(self.current_path + [name])
-        self.current_path.append(name)
+        self.current_path = [*self.current_path, name]
+        full_path = ".".join(self.current_path)
 
         started_tracemalloc = False
         if with_memory:
@@ -219,14 +224,15 @@ class HierarchicalProfiler:
         start_time = time.perf_counter()
         if self._base_perf is None:
             self._base_perf = start_time
+        start_time -= self._lost()
         try:
             yield
         finally:
             end_time = time.perf_counter()
-            elapsed = end_time - start_time
+            elapsed = end_time - self._lost() - start_time
             self.timings[full_path].append(elapsed)
             self.call_counts[full_path] += 1
-            self.current_path.pop()
+            self.current_path = self.current_path[:-1]
 
             py_peak = 0
             if with_memory:
@@ -505,7 +511,7 @@ class HierarchicalProfiler:
         """Reset all timing data."""
         self.timings.clear()
         self.call_counts.clear()
-        self.current_path.clear()
+        self.current_path = []
         self._agg.clear()
         self._order.clear()
         self._base_perf = None

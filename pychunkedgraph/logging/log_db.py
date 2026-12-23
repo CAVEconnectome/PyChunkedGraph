@@ -4,11 +4,9 @@ import os
 import threading
 import time
 import queue
-from datetime import datetime, timezone
 
 from google.api_core.exceptions import GoogleAPIError
 from datastoreflex import DatastoreFlex
-
 
 ENABLE_LOGS = os.environ.get("PCG_SERVER_ENABLE_LOGS", "") != ""
 LOG_DB_CACHE = {}
@@ -99,38 +97,3 @@ def get_log_db(graph_id: str) -> LogDB:
     # use threads to exclude time reguired to log
     threading.Thread(target=log_db.log_entity, daemon=True).start()
     return log_db
-
-
-class TimeIt:
-    names = []
-    operation_id = -1
-
-    def __init__(self, name: str, graph_id: str, operation_id=-1, **kwargs):
-        self.names.append(name)
-        self._start = None
-        self._graph_id = graph_id
-        self._ts = datetime.now(timezone.utc)
-        self._kwargs = kwargs
-        if operation_id != -1:
-            self.operation_id = operation_id
-
-    def __enter__(self):
-        self._start = time.time()
-
-    def __exit__(self, *args):
-        if ENABLE_LOGS is False:
-            return
-
-        time_ms = (time.time() - self._start) * 1000
-        try:
-            log_db = get_log_db(self._graph_id)
-            log_db.log_code_block(
-                name=".".join(self.names),
-                operation_id=self.operation_id,
-                timestamp=self._ts,
-                time_ms=time_ms,
-                **self._kwargs,
-            )
-        except GoogleAPIError:
-            ...
-        self.names.pop()

@@ -12,7 +12,7 @@ from datetime import datetime
 
 import numpy as np
 
-from pychunkedgraph.profiler import store as diagnostics
+from ...profiler import store
 
 # The diagnostics store's kind for a failed operation's dump.
 ERRORS = "errors"
@@ -47,7 +47,7 @@ def _json_safe(obj):
     return obj
 
 
-@diagnostics.best_effort(str)
+@store.best_effort(str)
 def payload_summary(op) -> str:
     """One-line operation source/sink summary for diagnostic log lines; never raises."""
     src = getattr(op, "source_ids", None)
@@ -60,7 +60,7 @@ def payload_summary(op) -> str:
     )
 
 
-@diagnostics.best_effort(dict)
+@store.best_effort(dict)
 def build_err_payload(op, op_id, err) -> dict[str, object]:
     """Structured operation snapshot capturing inputs + traceback for replay. Never
     raises: it runs inside the handler of the error it describes."""
@@ -80,12 +80,12 @@ def build_err_payload(op, op_id, err) -> dict[str, object]:
     return payload
 
 
-@diagnostics.best_effort(lambda: None)
+@store.best_effort(lambda: None)
 def dump_err_artifact(cg, op_id, payload):
     """Write the operation's `errors` artifact. Returns URL or None; never raises."""
-    return diagnostics.put_json(cg, ERRORS, f"{op_id}.json", _json_safe(payload))
+    return store.put_json(cg, ERRORS, f"{op_id}.json", _json_safe(payload))
 
 
 def read_err_artifact(cg, op_id):
     """Return the artifact dict for this `op_id`, or None if missing."""
-    return diagnostics.get_json(cg, ERRORS, f"{op_id}.json")
+    return store.get_json(cg, ERRORS, f"{op_id}.json")

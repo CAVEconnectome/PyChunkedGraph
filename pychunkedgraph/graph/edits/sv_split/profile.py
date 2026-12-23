@@ -22,19 +22,17 @@ from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from pychunkedgraph import NOTICE, VERBOSE, configure_logging
-from pychunkedgraph.app.segmentation.common import _get_sources_and_sinks
-from pychunkedgraph.profiler import HierarchicalProfiler, get_profiler
+from .... import NOTICE, VERBOSE, configure_logging
+from ....app.segmentation.common import _get_sources_and_sinks
+from ....profiler import HierarchicalProfiler, get_profiler
 from . import edits
-from pychunkedgraph.graph import utils as _utils_pkg
-from pychunkedgraph.graph.edits.dry_run import dry_run_scope
-from pychunkedgraph.graph.operation import Cut, MulticutOperation, SvSplitRequired
-from pychunkedgraph.graph.utils import generic as _utils_generic
-from pychunkedgraph.graph.sv_lookup import utils as _sv_lookup_utils
+from ..dry_run import dry_run_scope
+from ...operation import Cut, MulticutOperation, SvSplitRequired
+from ...utils import generic as _generic
 
 _CACHE_ROOT = Path(tempfile.gettempdir()) / "pcg_split_profile"
 
@@ -83,9 +81,9 @@ def count_io(cg):
     """Count BT row reads + OCDBT bytes read for the wrapped block.
 
     Wraps ``cg.client.read_nodes`` and ``cg.client.read_log_entries``
-    (BT reads), plus ``get_local_segmentation`` at every top-level
-    binding site reached from the SV-split flow (OCDBT reads). All
-    originals are restored on exit.
+    (BT reads), plus the segmentation store every segmentation read
+    goes through (OCDBT reads), whichever module reads. All originals
+    are restored on exit.
     """
     counters: Dict[str, int] = {
         "bt_row_reads": 0,
@@ -111,47 +109,53 @@ def count_io(cg):
     cg.client.read_nodes = wrap_read_nodes
     cg.client.read_log_entries = wrap_read_log
 
-    # Patch every binding of get_local_segmentation reached from the
-    # SV-split flow. The source module is _utils_generic; the others
-    # imported it by name at module load time, so they hold separate
-    # references that need their own swap.
-    seg_modules = [_utils_generic, _utils_pkg, edits, _sv_lookup_utils]
-    orig_seg_fns = {m: m.get_local_segmentation for m in seg_modules}
+    # Every segmentation read takes its store from `_segmentation_store`, so counting
+    # the reads of the store it returns counts each once, whichever module reads.
+    orig_store = _generic._segmentation_store
 
-    def wrap_get_local_seg(meta, bbox_start, bbox_end, mip=0):
-        # Always call the source function so we don't double-count if
-        # one wrapped binding calls another.
-        arr = orig_seg_fns[_utils_generic](meta, bbox_start, bbox_end, mip)
-        counters["ocdbt_bytes"] += int(arr.nbytes)
-        counters["ocdbt_reads"] += 1
-        return arr
+    def counted_store(meta, mip=0):
+        return _CountedStore(orig_store(meta, mip), counters)
 
-    for m in seg_modules:
-        m.get_local_segmentation = wrap_get_local_seg
+    _generic._segmentation_store = counted_store
 
     try:
         yield counters
     finally:
         cg.client.read_nodes = orig_read_nodes
         cg.client.read_log_entries = orig_read_log
-        for m, fn in orig_seg_fns.items():
-            m.get_local_segmentation = fn
+        _generic._segmentation_store = orig_store
 
 
-def profile_call(cg, name, fn, *args, **kwargs):
-    """Profile a single callable under dry-run with IO counters.
+class _CountedStore:
+    """A segmentation store whose box reads add their count and bytes to `counters`."""
 
-    Standalone replay helper for per-stage profiling (e.g. after
-    editing a single function's source). Opens ``dry_run_scope`` +
-    ``count_io``, runs ``profiler.profile(name, with_memory=True,
-    with_rss=True, counters=counters)`` around ``fn(*args, **kwargs)``,
-    returns ``(profiler, result)``. The profiler has exactly one block.
-    """
-    profiler = HierarchicalProfiler(enabled=True)
-    with dry_run_scope(), count_io(cg) as counters:
-        with profiler.profile(name, counters=counters):
-            result = fn(*args, **kwargs)
-    return profiler, result
+    def __init__(self, store, counters: Dict[str, int]) -> None:
+        self._store = store
+        self._counters = counters
+
+    def __getattr__(self, name: str):
+        return getattr(self._store, name)
+
+    def __getitem__(self, key) -> "_CountedBox":
+        return _CountedBox(self._store[key], self._counters)
+
+
+class _CountedBox:
+    """One box of a counted store, counted when its read's result is taken."""
+
+    def __init__(self, box, counters: Dict[str, int]) -> None:
+        self._box = box
+        self._counters = counters
+
+    def read(self) -> "_CountedBox":
+        self._pending = self._box.read()
+        return self
+
+    def result(self) -> np.ndarray:
+        array = self._pending.result()
+        self._counters["ocdbt_reads"] += 1
+        self._counters["ocdbt_bytes"] += int(np.asarray(array).nbytes)
+        return array
 
 
 def build_op(
@@ -179,15 +183,6 @@ def build_op(
         bbox_offset=bbox_offset,
     )
     return op
-
-
-def annotate_chunks(cg, chunk_ids) -> List[str]:
-    """Annotate each chunk id with its NGL-navigable center voxel."""
-    out: List[str] = []
-    for cid in chunk_ids:
-        coord = cg.get_chunk_center_voxel(int(cid)).tolist()
-        out.append(f"{int(cid):#x} -> voxel {coord}")
-    return out
 
 
 def _save_run(
@@ -319,13 +314,13 @@ def run_split_profile(
         mincut_call_count = [0]
 
         def wrap_run_multicut(self_op, operation_id):
-            result = orig_run_multicut(self_op, operation_id)
+            result, twice = orig_run_multicut(self_op, operation_id)
             mincut_call_count[0] += 1
             if mincut_call_count[0] == 1 and isinstance(result, SvSplitRequired):
                 record.sv_remapping = result.sv_remapping
             elif isinstance(result, Cut):
                 record.cut = result
-            return result
+            return result, twice
 
         def wrap_plan_sv_splits(*a, **k):
             result = orig_plan_sv_splits(*a, **k)

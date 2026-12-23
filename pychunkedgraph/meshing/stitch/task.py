@@ -18,7 +18,7 @@ from cloudvolume.datasource.precomputed.sharding import ShardingSpecification
 from pychunkedgraph import get_logger
 from pychunkedgraph.graph import attributes
 from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
-from pychunkedgraph.graph.utils.generic import filter_failed_node_ids
+from pychunkedgraph.graph.utils import filter_failed_node_ids
 from pychunkedgraph.meshing import meshgen_utils
 from pychunkedgraph.meshing.stitch import utils as su
 from pychunkedgraph.meshing.stitch.worker import stitch_parents_batch

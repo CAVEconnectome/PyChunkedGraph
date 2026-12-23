@@ -17,7 +17,7 @@ from ..meshgen_utils import get_json_info
 from ...graph import ChunkedGraph
 from ...graph.types import empty_1d
 from ...graph.basetypes import NODE_ID
-from ...graph.utils import generic as misc_utils
+from ...graph import utils as misc_utils
 
 
 def _del_none_keys(d: dict):

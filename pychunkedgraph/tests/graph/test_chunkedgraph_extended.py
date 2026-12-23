@@ -31,7 +31,7 @@ class TestChunkedGraphExtended:
         cg, sv = self._build_graph(gen_graph)
         assert not cg.is_root(sv["a0"])
 
-    def test_get_parents_raw_only(self, gen_graph):
+    def test_get_parents_stored(self, gen_graph):
         cg, sv = self._build_graph(gen_graph)
         svs = np.array(
             [
@@ -40,7 +40,7 @@ class TestChunkedGraphExtended:
             ],
             dtype=np.uint64,
         )
-        parents = cg.get_parents(svs, raw_only=True)
+        parents = cg.get_parents(svs, stored=True)
         assert len(parents) == 2
         # Parents should be L2 IDs
         for p in parents:
@@ -52,6 +52,14 @@ class TestChunkedGraphExtended:
         bad_id = np.uint64(99999999)
         result = cg.get_parents(np.array([bad_id], dtype=np.uint64), fail_to_zero=True)
         assert result[0] == 0
+
+    def test_get_parents_of_a_set_come_in_its_order(self, gen_graph):
+        """A remesh after an edit asks the parents of a set of nodes."""
+        cg, sv = self._build_graph(gen_graph)
+        nodes = {cg.get_parent(one) for one in sv.values()} | set(sv.values())
+        found = dict(zip(nodes, cg.get_parents(nodes).tolist()))
+        assert found == {node: cg.get_parent(node) for node in nodes}
+        assert cg.get_parents(set()).size == 0
 
     def test_get_children_flatten(self, gen_graph):
         cg, sv = self._build_graph(gen_graph)
@@ -129,7 +137,7 @@ class TestChunkedGraphExtended:
         cg, sv = self._build_graph(gen_graph)
 
         # Get the L2 parent of sv_a0
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         assert cg.get_chunk_layer(parent) == 2
 
         result = cg.get_atomic_cross_edges([parent])
@@ -139,14 +147,14 @@ class TestChunkedGraphExtended:
 
     @pytest.mark.timeout(30)
     def test_get_cross_chunk_edges_raw(self, gen_graph):
-        """get_cross_chunk_edges with raw_only=True should return cross edges."""
+        """get_cross_chunk_edges with stored=True should return cross edges."""
         cg, sv = self._build_graph(gen_graph)
 
         # Get the L2 parent
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         assert cg.get_chunk_layer(parent) == 2
 
-        result = cg.get_cross_chunk_edges([parent], raw_only=True)
+        result = cg.get_cross_chunk_edges([parent], stored=True)
         assert parent in result
         assert isinstance(result[parent], dict)
 
@@ -167,7 +175,7 @@ class TestChunkedGraphExtended:
 
         # current=False returns list of lists of (value, timestamp) pairs
         parents = cg.get_parents(
-            np.array([sv["a0"]], dtype=np.uint64), raw_only=True, current=False
+            np.array([sv["a0"]], dtype=np.uint64), stored=True, current=False
         )
         assert len(parents) == 1
         # Each element is a list of (parent_value, timestamp) tuples
@@ -176,6 +184,42 @@ class TestChunkedGraphExtended:
         parent_val, parent_ts = parents[0][0]
         assert parent_val != 0
         assert isinstance(parent_ts, datetime)
+
+
+class TestReadsOfNodesNotThere:
+    """What the readers of parents and of a chunk answer for a node with no such row."""
+
+    @pytest.fixture
+    def graph(self, gen_graph):
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={"a": SV(), "b": SV(seg=1), "c": SV(x=1)},
+            edges=[("a", "b", 0.5)],
+        )
+        return cg, sv, np.uint64(sv["b"] + 40)
+
+    @pytest.mark.timeout(30)
+    def test_a_missing_node_s_parents_are_0_or_a_key_error(self, graph):
+        cg, sv, missing = graph
+        asked, parent = np.array([sv["a"], missing]), cg.get_parent(sv["a"])
+        assert cg.get_parents(asked, fail_to_zero=True).tolist() == [parent, 0]
+        with pytest.raises(KeyError) as refused:
+            cg.get_parents(asked)
+        assert refused.value.__cause__.args == (missing,)
+        held, none = cg.get_parents(asked, current=False, fail_to_zero=True)
+        assert [one for one, _ in held] == [parent] and none[0][0] == 0
+        with pytest.raises(KeyError):
+            cg.get_parents(asked, current=False)
+        assert cg.get_parent(missing) is None
+        assert cg.get_parent(missing, latest=False) is None
+
+    @pytest.mark.timeout(30)
+    def test_a_layer_1_chunk_s_rows_are_its_supervoxels(self, graph):
+        """No counter says how many supervoxels a chunk has."""
+        cg, sv, _ = graph
+        chunk = cg.get_chunk_id(sv["a"])
+        assert set(cg.range_read_chunk(chunk)) == {sv["a"], sv["b"]}
 
 
 class TestFromLogRecord:
@@ -293,6 +337,48 @@ class TestGetRootsExtended:
         assert len(result) == 1
         assert cg.get_chunk_layer(result[0]) <= 3
 
+    @pytest.mark.timeout(60)
+    def test_get_roots_with_a_stop_layer_for_each_node(self, gen_graph):
+        """
+        A stop layer for each node gives, in one call, what one call a stop layer
+        gave, with `ceil` and without, over nodes of every layer, the empty id, and a
+        level 2 node whose parent skips layer 3:
+
+            x=1      x=2    x=3      x=4
+            c━d ┅┅┅┅ a1 ━━━ a ┅┅┅┅┅┅ b
+        """
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=5,
+            supervoxels={
+                "c": SV(x=1),
+                "d": SV(x=1, seg=1),
+                "a1": SV(x=2),
+                "a": SV(x=3),
+                "b": SV(x=4),
+            },
+            edges=[
+                ("c", "d", 0.5),
+                ("d", "a1", 0.5),
+                ("a1", "a", 0.5),
+                ("a", "b", 0.5),
+            ],
+        )
+        svs = np.array(list(sv.values()), dtype=np.uint64)
+        level2 = cg.get_parents(svs)
+        last = np.array([0, svs[0]], dtype=np.uint64)
+        nodes = np.concatenate([svs, svs, level2, svs, level2, last])
+        stops = np.repeat([2, 3, 3, 4, 5, 3, 5], [5, 5, 5, 5, 5, 1, 1])
+        assert 4 in cg.get_chunk_layers(cg.get_parents(level2))
+        for ceil in (True, False):
+            one_call = cg.get_roots(nodes, stop_layer=stops, ceil=ceil)
+            per_stop = np.zeros_like(one_call)
+            for stop in np.unique(stops):
+                at = stops == stop
+                per_stop[at] = cg.get_roots(nodes[at], stop_layer=stop, ceil=ceil)
+            assert one_call.tolist() == per_stop.tolist()
+        assert cg.get_roots(nodes[:0], stop_layer=stops[:0]).size == 0
+
     @pytest.mark.timeout(30)
     def test_get_roots_multiple_svs(self, gen_graph):
         """get_roots with multiple SVs should return root for each."""
@@ -351,12 +437,8 @@ class TestGetChildrenExtended:
         """get_children with multiple node IDs and flatten=True returns flat array."""
         cg, sv = self._build_graph(gen_graph)
 
-        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
-        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), stored=True)[0]
 
         children = cg.get_children([parent_a, parent_b], flatten=True)
         assert isinstance(children, np.ndarray)
@@ -375,7 +457,7 @@ class TestGetChildrenExtended:
     def test_get_children_dict(self, gen_graph):
         """get_children without flatten returns a dict."""
         cg, sv = self._build_graph(gen_graph)
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         children_d = cg.get_children([parent])
         assert isinstance(children_d, dict)
         assert parent in children_d
@@ -384,8 +466,8 @@ class TestGetChildrenExtended:
     def test_get_children_scalar(self, gen_graph):
         """get_children with a scalar node_id returns an array."""
         cg, sv = self._build_graph(gen_graph)
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
-        children = cg.get_children(parent, raw_only=True)
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        children = cg.get_children(parent, stored=True)
         assert isinstance(children, np.ndarray)
         assert len(children) >= 1
 
@@ -501,7 +583,7 @@ class TestGetSingleLeafMultipleExtended:
     def test_get_single_leaf_from_l2(self, gen_graph):
         """get_single_leaf_multiple from L2 node should return one of its SV children."""
         cg, sv = self._build_graph(gen_graph)
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         assert cg.get_chunk_layer(parent) == 2
         leaves = cg.get_single_leaf_multiple(np.array([parent], dtype=np.uint64))
         assert len(leaves) == 1
@@ -511,12 +593,8 @@ class TestGetSingleLeafMultipleExtended:
     def test_get_single_leaf_multiple_nodes(self, gen_graph):
         """get_single_leaf_multiple with multiple node IDs should return one leaf each."""
         cg, sv = self._build_graph(gen_graph)
-        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
-        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), stored=True)[0]
         leaves = cg.get_single_leaf_multiple(
             np.array([parent_a, parent_b], dtype=np.uint64)
         )
@@ -564,12 +642,26 @@ class TestGetL2ChildrenExtended:
         """get_l2children from an L2 node drills down to its children,
         which are L1 - so no L2 children are found; result is empty."""
         cg, sv = self._build_graph(gen_graph)
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         assert cg.get_chunk_layer(parent) == 2
         l2_children = cg.get_l2children(np.array([parent], dtype=np.uint64))
         # L2 nodes only have L1 (SV) children, so no L2 descendants found
         assert isinstance(l2_children, np.ndarray)
         assert len(l2_children) == 0
+
+    @pytest.mark.timeout(30)
+    def test_get_l2children_include_level2_on_level_2_and_upper_nodes(self, gen_graph):
+        """With `include_level2`, a level 2 node given is returned beside the level 2
+        nodes under the upper ones given; without it, it gives none of its own."""
+        cg, sv = self._build_graph(gen_graph)
+        level2 = cg.get_parent(sv["b"])
+        upper = cg.get_root(sv["a0"], stop_layer=3)
+        assert cg.get_chunk_layer(level2) == 2 and cg.get_chunk_layer(upper) == 3
+        nodes = np.array([level2, upper], dtype=np.uint64)
+        under = cg.get_l2children(np.array([upper], dtype=np.uint64)).tolist()
+        mixed = cg.get_l2children(nodes, include_level2=True)
+        assert sorted(mixed.tolist()) == sorted([int(level2), *under])
+        assert sorted(cg.get_l2children(nodes).tolist()) == sorted(under)
 
 
 class TestGetChunkLayersExtended:
@@ -587,9 +679,9 @@ class TestGetChunkLayersExtended:
     def test_get_chunk_layers_multiple(self, gen_graph):
         """get_chunk_layers for nodes at different layers."""
         cg, sv = self._build_graph(gen_graph)
-        parent_l2 = cg.get_parents(
-            np.array([sv["a0"]], dtype=np.uint64), raw_only=True
-        )[0]
+        parent_l2 = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[
+            0
+        ]
         root = cg.get_root(sv["a0"])
         layers = cg.get_chunk_layers(
             np.array([sv["a0"], parent_l2, root], dtype=np.uint64)
@@ -641,12 +733,8 @@ class TestGetAtomicCrossEdgesExtended:
     def test_get_atomic_cross_edges_multiple_l2(self, gen_graph):
         """get_atomic_cross_edges with multiple L2 IDs."""
         cg, sv = self._build_graph(gen_graph)
-        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
-        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), stored=True)[0]
         result = cg.get_atomic_cross_edges([parent_a, parent_b])
         assert parent_a in result
         assert parent_b in result
@@ -662,7 +750,7 @@ class TestGetAtomicCrossEdgesExtended:
             n_layers=4,
             supervoxels={"a0": SV()},
         )
-        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[0]
+        parent = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
         result = cg.get_atomic_cross_edges([parent])
         assert parent in result
         assert isinstance(result[parent], dict)
@@ -769,7 +857,7 @@ class TestMiscMethods:
     def test_get_cross_chunk_edges_empty(self, gen_graph):
         """get_cross_chunk_edges with empty node_ids should return empty dict."""
         cg, sv = self._build_graph(gen_graph)
-        result = cg.get_cross_chunk_edges([], raw_only=True)
+        result = cg.get_cross_chunk_edges([], stored=True)
         assert isinstance(result, dict)
         assert len(result) == 0
 
@@ -906,12 +994,8 @@ class TestGetChunkCoordinatesMultiple:
         """get_chunk_coordinates_multiple with L2 node IDs should return correct coordinates."""
         cg, sv = self._build_graph(gen_graph)
         # Get L2 parents
-        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
-        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), stored=True)[0]
         assert cg.get_chunk_layer(parent_a) == 2
         assert cg.get_chunk_layer(parent_b) == 2
 
@@ -927,9 +1011,9 @@ class TestGetChunkCoordinatesMultiple:
     def test_different_layers_raises(self, gen_graph):
         """get_chunk_coordinates_multiple with nodes at different layers should raise."""
         cg, sv = self._build_graph(gen_graph)
-        parent_l2 = cg.get_parents(
-            np.array([sv["a0"]], dtype=np.uint64), raw_only=True
-        )[0]
+        parent_l2 = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[
+            0
+        ]
         root = cg.get_root(sv["a0"])
 
         assert cg.get_chunk_layer(parent_l2) == 2
@@ -969,12 +1053,8 @@ class TestParentChunkIdMethods:
         """get_parent_chunk_id_multiple should return parent chunk IDs for all nodes."""
         cg, sv = self._build_graph(gen_graph)
         # Get L2 parents
-        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
-        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), raw_only=True)[
-            0
-        ]
+        parent_a = cg.get_parents(np.array([sv["a0"]], dtype=np.uint64), stored=True)[0]
+        parent_b = cg.get_parents(np.array([sv["b"]], dtype=np.uint64), stored=True)[0]
 
         parent_chunks = cg.get_parent_chunk_id_multiple(
             np.array([parent_a, parent_b], dtype=np.uint64)
@@ -1142,3 +1222,27 @@ class TestEarliestTimestamp:
         ts = datetime(2026, 6, 1, 12, 0, 30, tzinfo=UTC)
         graph.meta.custom_data["earliest_ts"] = ts.isoformat()
         assert graph.get_earliest_timestamp() == ts
+
+
+class TestNodeTimestampsEarliestRead:
+    def test_earliest_timestamp_is_read_only_to_normalize(self, gen_graph):
+        """get_node_timestamps asks for the earliest timestamp only when it normalizes."""
+        from unittest.mock import patch
+
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=4,
+            supervoxels={"a0": SV(), "b": SV(x=1)},
+            edges=[("a0", "b", inf)],
+        )
+        root = cg.get_root(sv["a0"])
+        with patch.object(
+            cg, "get_earliest_timestamp", wraps=cg.get_earliest_timestamp
+        ) as earliest:
+            plain = cg.get_node_timestamps([root], return_numpy=False)
+            assert earliest.call_count == 0
+            normalized = cg.get_node_timestamps(
+                [root], return_numpy=False, normalize=True
+            )
+            assert earliest.call_count == 1
+        assert normalized[0] >= plain[0]

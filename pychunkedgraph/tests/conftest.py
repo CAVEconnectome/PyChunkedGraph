@@ -5,6 +5,7 @@ from functools import partial
 
 import numpy as np
 import pytest
+from kvdbclient import overlap
 
 from kvdbclient_testing import BackendHarness
 from kvdbclient_testing import backends as _backend_harnesses
@@ -66,6 +67,26 @@ _HARNESSES = selected_harnesses(
 def pytest_report_header() -> str:
     """Name the backends under test at the top of every run's output."""
     return f"backends under test: {', '.join(_HARNESSES)} ({BACKENDS_ENV})"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _edge_file_cache(tmp_path_factory):
+    """Point the edge file cache, on by default, at a folder of the run's own, so no
+    test reads or fills the machine's."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PCG_EDGE_CACHE_DIR", str(tmp_path_factory.mktemp("edge-files")))
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _nothing_left_begun():
+    """No test leaves a function begun beside an edit waiting: the next read of its thread
+    would go on with it."""
+    yield
+    left = list(overlap.begun())
+    for one in left:
+        one.close()
+    assert left == []
 
 
 @pytest.fixture(scope="session", autouse=True)

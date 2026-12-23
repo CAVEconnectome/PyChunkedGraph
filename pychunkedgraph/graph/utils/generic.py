@@ -1,24 +1,61 @@
 """
 generic helper functions
 TODO categorize properly
+
+A public helper here is named in `__all__`, and callers import it from `graph.utils`,
+never from `.generic`.
 """
 
 from __future__ import annotations
 
 import bisect
-import datetime
 from typing import Dict
 from typing import Iterable
+from typing import NamedTuple
 from typing import Optional
 from typing import Union
 from typing import Sequence
 from typing import Tuple
 from collections import defaultdict
+from itertools import islice
 
+import fastremap
 import numpy as np
 
 from ..chunks import utils as chunk_utils
 from ..exceptions import PreconditionError
+
+try:
+    from itertools import batched
+except ImportError:  # pragma: no cover, Python < 3.12
+
+    def batched(iterable, n):
+        it = iter(iterable)
+        while batch := tuple(islice(it, n)):
+            yield batch
+
+
+__all__ = [
+    "assert_same_root",
+    "chunked",
+    "compute_bitmasks",
+    "compute_indices_pandas",
+    "filter_failed_node_ids",
+    "find_sorted",
+    "get_bounding_box",
+    "get_local_segmentation",
+    "segmentation_blocks",
+    "SegmentationBlock",
+    "get_parents_at_timestamp",
+    "log_n",
+    "mask_nodes_by_bounding_box",
+    "newest",
+    "parents_by_time",
+    "unique",
+]
+
+#: The size from which `unique` hands its ids to fastremap: below it numpy's is faster.
+UNIQUE_FASTREMAP_FROM = 512
 
 
 def assert_same_root(
@@ -142,9 +179,7 @@ def mask_nodes_by_bounding_box(
     if bounding_box is None:
         return np.ones(len(nodes), bool)
     else:
-        chunk_coordinates = np.array(
-            [chunk_utils.get_chunk_coordinates(meta, c) for c in nodes]
-        )
+        chunk_coordinates = chunk_utils.get_chunk_coordinates_each(meta, nodes)
         layers = chunk_utils.get_chunk_layers(meta, nodes)
         adapt_layers = layers - 2
         adapt_layers[adapt_layers < 0] = 0
@@ -158,6 +193,58 @@ def mask_nodes_by_bounding_box(
         ).T
 
         return np.all(bound_check, axis=1)
+
+
+def find_sorted(sorted_ids: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """The index of each of `ids` in `sorted_ids`, sorted with no id twice; -1 for none."""
+    if sorted_ids.size == 0:
+        return np.full(len(ids), -1, dtype=np.int64)
+    at = np.searchsorted(sorted_ids, ids)
+    at[at == sorted_ids.size] = 0
+    return np.where(sorted_ids[at] == ids, at, -1)
+
+
+def unique(
+    ids,
+    return_index: bool = False,
+    return_inverse: bool = False,
+    return_counts: bool = False,
+):
+    """
+    `numpy.unique` of `ids` over the flattened array, its answers and their dtypes: by
+    fastremap's from `UNIQUE_FASTREMAP_FROM` integer ids up, where it is the faster, by
+    numpy's below. A call with `axis` keeps `numpy.unique`.
+    """
+    ids = np.asarray(ids)
+    flags = {
+        "return_index": return_index,
+        "return_inverse": return_inverse,
+        "return_counts": return_counts,
+    }
+    if ids.size < UNIQUE_FASTREMAP_FROM or ids.dtype.kind not in "iu":
+        return np.unique(ids, **flags)
+    answer = fastremap.unique(ids, **flags)
+    if not isinstance(answer, tuple):
+        return answer
+    # fastremap gives its indices and counts unsigned; numpy gives them as `intp`.
+    return (answer[0], *(part.astype(np.intp, copy=False) for part in answer[1:]))
+
+
+def newest(cells: list[object] | None, default):
+    """The value of the first of `cells`, the newest; `default` for no cell."""
+    return cells[0].value if cells else default
+
+
+def parents_by_time(cg, nodes) -> dict[int, dict]:
+    """
+    Each parent each of `nodes` has had, as storage holds them: a `{time stamp: parent}`
+    map a node, newest first, the map `get_parents_at_timestamp` takes.
+    """
+    parents = cg.get_parents(nodes, current=False)
+    return {
+        node: {ts: parent for parent, ts in history}
+        for node, history in zip(nodes, parents)
+    }
 
 
 def get_parents_at_timestamp(nodes, parents_ts_map, time_stamp, unique: bool = False):
@@ -181,6 +268,15 @@ def get_parents_at_timestamp(nodes, parents_ts_map, time_stamp, unique: bool = F
     return list(parents), skipped_nodes
 
 
+def _segmentation_store(meta, mip: int = 0):
+    """The segmentation store at `mip`: OCDBT when the graph has it, else the watershed."""
+    if meta.ocdbt_seg:
+        # mip > 0 reads from a coarser scale; saves bandwidth and is what
+        # meshing wants when it operates at a non-base MIP.
+        return meta.ws_ocdbt if mip == 0 else meta.ws_ocdbt_scales[mip]
+    return meta.ws_ts_scale(mip)
+
+
 def get_local_segmentation(meta, bbox_start, bbox_end, mip: int = 0) -> np.ndarray:
     """Read a segmentation region from OCDBT (or the watershed via tensorstore).
 
@@ -191,9 +287,70 @@ def get_local_segmentation(meta, bbox_start, bbox_end, mip: int = 0) -> np.ndarr
     """
     xL, yL, zL = bbox_start
     xH, yH, zH = bbox_end
-    if meta.ocdbt_seg:
-        # mip > 0 reads from a coarser scale; saves bandwidth and is what
-        # meshing wants when it operates at a non-base MIP.
-        store = meta.ws_ocdbt if mip == 0 else meta.ws_ocdbt_scales[mip]
-        return store[xL:xH, yL:yH, zL:zH].read().result()
-    return meta.ws_ts_scale(mip)[xL:xH, yL:yH, zL:zH].read().result()
+    return _segmentation_store(meta, mip)[xL:xH, yL:yH, zL:zH].read().result()
+
+
+class SegmentationBlock(NamedTuple):
+    """One read of `segmentation_blocks`: the indices of the points it serves, the block
+    read from `start`, channel last, and the reach in voxels each point was widened by.
+    """
+
+    points: np.ndarray
+    start: np.ndarray
+    block: np.ndarray
+    reach: np.ndarray
+
+
+def segmentation_blocks(
+    meta, coordinates, radius_vx=0, mip: int = 0
+) -> list[SegmentationBlock]:
+    """The segmentation around each of `coordinates`, widened by `radius_vx` voxels.
+
+    Points whose widened boxes share a chunk of the store, directly or through a chain of
+    such points, form a group read once, as the box around their boxes clipped to the
+    volume, so far apart groups never read the chunks between them; every read is
+    issued before any is awaited.
+    """
+    coordinates = np.asarray(coordinates, dtype=np.int64).reshape(-1, 3)
+    store = _segmentation_store(meta, mip)
+    chunk = np.asarray(store.chunk_layout.read_chunk.shape[:3], dtype=np.int64)
+    low = np.asarray(store.domain.inclusive_min[:3], dtype=np.int64)
+    high = np.asarray(store.domain.exclusive_max[:3], dtype=np.int64)
+    reach = np.broadcast_to(np.asarray(radius_vx, dtype=np.int64), (3,))
+    starts = np.maximum(coordinates - reach, low)
+    ends = np.minimum(coordinates + reach + 1, high)
+    reads = []
+    for points in _touching(starts // chunk, (ends - 1) // chunk):
+        start, end = starts[points].min(axis=0), ends[points].max(axis=0)
+        box = store[start[0] : end[0], start[1] : end[1], start[2] : end[2]]
+        reads.append((points, start, box.read()))
+    return [
+        SegmentationBlock(points, start, np.asarray(pending.result()), reach)
+        for points, start, pending in reads
+    ]
+
+
+def _touching(first: np.ndarray, last: np.ndarray) -> list[np.ndarray]:
+    """Indices of boxes, each the chunk range `first` to `last`, grouped so boxes sharing
+    a chunk, directly or through others, are one group."""
+    group = list(range(len(first)))
+
+    def top(i: int) -> int:
+        while group[i] != i:
+            group[i] = group[group[i]]
+            i = group[i]
+        return i
+
+    for i in range(len(first)):
+        for j in range(i + 1, len(first)):
+            if np.all(first[i] <= last[j]) and np.all(first[j] <= last[i]):
+                group[top(i)] = top(j)
+    tops = np.array([top(i) for i in range(len(first))], dtype=np.int64)
+    return [np.flatnonzero(tops == each) for each in np.unique(tops)]
+
+
+def chunked(l: Sequence, n: int):
+    """Yield successive n-sized chunks from l."""
+    if n < 1:
+        n = len(l)
+    yield from batched(l, n)
