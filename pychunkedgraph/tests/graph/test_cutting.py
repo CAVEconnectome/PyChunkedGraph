@@ -1,9 +1,9 @@
-"""Tests for pychunkedgraph.graph.cutting"""
+"""Tests for pychunkedgraph.graph.edits.cutting"""
 
 import numpy as np
 import pytest
 
-from pychunkedgraph.graph.cutting import (
+from pychunkedgraph.graph.edits.cutting import (
     Cut,
     IsolatingCutException,
     LocalMincutGraph,

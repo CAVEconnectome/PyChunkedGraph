@@ -679,7 +679,9 @@ class TestExecuteErrorHandling:
         # dump (a doomed GCS write to the read-only watershed bucket in tests).
         with patch.object(
             MergeOperation, "_apply", side_effect=RuntimeError("test runtime error")
-        ), patch("pychunkedgraph.graph.err_dump.dump_err_artifact", return_value=None):
+        ), patch(
+            "pychunkedgraph.graph.edits.err_dump.dump_err_artifact", return_value=None
+        ):
             with pytest.raises(RuntimeError, match="test runtime error"):
                 cg.add_edges("test_user", [sv0, sv1], affinities=[0.3])
 

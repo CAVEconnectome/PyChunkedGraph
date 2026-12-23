@@ -17,8 +17,8 @@ from os import getenv
 from messagingclient import MessagingClient
 
 from pychunkedgraph.graph import ChunkedGraph
-from pychunkedgraph.graph.downsample import blocks_for_bbox, process_block
-from pychunkedgraph.graph.locks import DownsampleBlockLock
+from pychunkedgraph.graph.ocdbt.downsample import blocks_for_bbox, process_block
+from pychunkedgraph.graph.edits.locks import DownsampleBlockLock
 
 PCG_CACHE = {}
 

@@ -27,7 +27,7 @@ from typing import Callable, NamedTuple, Optional
 from flask import current_app, g, request
 
 from pychunkedgraph import __version__, get_logger
-from pychunkedgraph.utils import diagnostics
+from pychunkedgraph.profiler import store as diagnostics
 
 from . import main, spans
 from .hierarchical import BlockMetrics, HierarchicalProfiler

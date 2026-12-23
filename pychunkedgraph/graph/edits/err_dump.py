@@ -12,7 +12,7 @@ from datetime import datetime
 
 import numpy as np
 
-from pychunkedgraph.utils import diagnostics
+from pychunkedgraph.profiler import store as diagnostics
 
 # The diagnostics store's kind for a failed operation's dump.
 ERRORS = "errors"

@@ -12,7 +12,7 @@ from ..helpers import (
     make_cg_with_row_key_lock_registry,
 )
 from ...graph import attributes, exceptions
-from ...graph.locks import (
+from ...graph.edits.locks import (
     IndefiniteL2ChunkLock,
     L2ChunkLock,
     _l2_chunk_lock_row_key,
@@ -307,7 +307,7 @@ from unittest.mock import MagicMock, patch
 from collections import defaultdict
 import networkx as nx
 
-from ...graph.locks import RootLock, IndefiniteRootLock
+from ...graph.edits.locks import RootLock, IndefiniteRootLock
 from ...graph.exceptions import LockingError
 
 
@@ -364,7 +364,9 @@ class TestRootLockCreatesOperationId:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             lock = RootLock(cg, root_ids, operation_id=None)
             lock.__enter__()
 
@@ -383,7 +385,9 @@ class TestRootLockAcquired:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
             result = lock.__enter__()
 
@@ -402,7 +406,9 @@ class TestRootLockFailed:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
             with pytest.raises(LockingError, match="Could not acquire root lock"):
                 lock.__enter__()
@@ -419,7 +425,9 @@ class TestRootLockExitUnlocks:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
             lock.__enter__()
 
@@ -453,7 +461,9 @@ class TestRootLockExitUnlocks:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
             lock.__enter__()
 
@@ -628,7 +638,7 @@ class TestIndefiniteRootLockComputesFutureRootIds:
         mock_lgraph.add_edge(np.uint64(100), np.uint64(300))
 
         with patch(
-            "pychunkedgraph.graph.locks.lineage_graph", return_value=mock_lgraph
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_lgraph
         ):
             lock = IndefiniteRootLock(
                 cg,
@@ -654,7 +664,9 @@ class TestRootLockContextManager:
         mock_graph = nx.DiGraph()
         mock_graph.add_node(np.uint64(100))
 
-        with patch("pychunkedgraph.graph.locks.lineage_graph", return_value=mock_graph):
+        with patch(
+            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
+        ):
             with RootLock(cg, root_ids, operation_id=np.uint64(10)) as lock:
                 assert lock.lock_acquired is True
 

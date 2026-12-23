@@ -35,8 +35,8 @@ from ..graph import BackendClientInfo
 from ..graph.meta import ChunkedGraphMeta, DataSource, GraphConfig
 from ..graph.ocdbt import OcdbtConfig
 from ..utils.general import chunked
-from ..utils.redis import get_redis_connection
-from ..utils.redis import keys as r_keys
+from ..graph.utils.redis import get_redis_connection
+from ..graph.utils.redis import keys as r_keys
 
 logger = get_logger(__name__)
 

@@ -15,7 +15,7 @@ from rq.registry import StartedJobRegistry
 from rq.registry import FailedJobRegistry
 from flask.cli import AppGroup
 
-from ..utils.redis import get_redis_connection
+from ..graph.utils.redis import get_redis_connection
 
 # rq extended
 rq_cli = AppGroup("rq")

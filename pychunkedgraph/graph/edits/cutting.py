@@ -8,12 +8,12 @@ from typing import Tuple, Union
 from typing import Sequence
 from typing import Iterable
 
-from .utils import flatgraph
+from ..utils import flatgraph
 from pychunkedgraph.graph import basetypes
-from .utils.generic import get_bounding_box, assert_same_root
-from .edges import Edges
-from .exceptions import PreconditionError, SupervoxelSplitRequiredError
-from .exceptions import PostconditionError
+from ..utils.generic import get_bounding_box, assert_same_root
+from ..edges import Edges
+from ..exceptions import PreconditionError, SupervoxelSplitRequiredError
+from ..exceptions import PostconditionError
 
 DEBUG_MODE = False
 
@@ -260,7 +260,7 @@ class LocalMincutGraph:
 
     def _compute_mincut_direct(self):
         """Uses additional edges directly between source/sink points."""
-        from .utils import _graph_tool as graph_tool
+        from ..utils import _graph_tool as graph_tool
 
         self._filter_graph_connected_components()
         src, tgt = (
@@ -390,7 +390,7 @@ class LocalMincutGraph:
 
     def _compute_mincut_path_augmented(self):
         """Compute mincut using edges found from a shortest-path search."""
-        from .utils import _graph_tool as graph_tool
+        from ..utils import _graph_tool as graph_tool
 
         adj_capacity = self._augment_mincut_capacity()
 
@@ -549,7 +549,7 @@ class LocalMincutGraph:
         Filter out connected components in the graph
         that are not involved in the local mincut
         """
-        from .utils import _graph_tool as graph_tool
+        from ..utils import _graph_tool as graph_tool
 
         ccs = flatgraph.connected_components(self.weighted_graph)
 

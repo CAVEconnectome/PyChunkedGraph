@@ -1,4 +1,4 @@
-"""Comprehensive tests for pychunkedgraph.graph.sv_split.edges — edge routing after SV split."""
+"""Comprehensive tests for pychunkedgraph.graph.edits.sv_split.edges — edge routing after SV split."""
 
 import numpy as np
 import pytest
@@ -6,7 +6,7 @@ from scipy.spatial import cKDTree
 
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph.exceptions import PostconditionError
-from pychunkedgraph.graph.sv_split.edges import (
+from pychunkedgraph.graph.edits.sv_split.edges import (
     _get_new_edges,
     _match_by_label,
     _match_by_proximity,
@@ -16,7 +16,7 @@ from pychunkedgraph.graph.sv_split.edges import (
     _compute_partner_distances,
     validate_split_edges,
 )
-from pychunkedgraph.graph.sv_split.edges import cKDTree as ProdKDTree
+from pychunkedgraph.graph.edits.sv_split.edges import cKDTree as ProdKDTree
 
 ROOT_ID = np.uint64(1)
 OTHER_ROOT = np.uint64(2)

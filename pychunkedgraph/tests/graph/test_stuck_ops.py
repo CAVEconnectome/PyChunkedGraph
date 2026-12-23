@@ -1,4 +1,4 @@
-"""Tests for pychunkedgraph.repair.stuck_ops — cleanup + replay path
+"""Tests for pychunkedgraph.replay.stuck_ops — cleanup + replay path
 for SV-split ops that crashed mid-write.
 
 The heavy test (`test_cleanup_reverts_partial_writes_to_pre_op`)
@@ -18,9 +18,9 @@ import tensorstore as ts
 
 from pychunkedgraph.graph import attributes, ocdbt as ocdbt_mod
 from pychunkedgraph.graph.chunks.utils import get_chunk_coordinates
-from pychunkedgraph.graph.locks import _l2_chunk_lock_row_key
+from pychunkedgraph.graph.edits.locks import _l2_chunk_lock_row_key
 from pychunkedgraph.graph.meta import ChunkedGraphMeta, DataSource, GraphConfig
-from pychunkedgraph.repair import stuck_ops
+from pychunkedgraph.replay import stuck_ops
 
 # Pick up the shared `local_ocdbt` fixture from test_ocdbt.
 from .test_ocdbt import local_ocdbt  # noqa: F401

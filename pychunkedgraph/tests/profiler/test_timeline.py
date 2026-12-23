@@ -15,7 +15,7 @@ from flask import Flask, current_app
 
 from pychunkedgraph.app.segmentation.v1 import routes as v1_routes
 from pychunkedgraph.profiler import main, spans, timeline
-from pychunkedgraph.utils import diagnostics
+from pychunkedgraph.profiler import store as diagnostics
 
 from ..helpers import SV, build_graph
 

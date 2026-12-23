@@ -8,7 +8,7 @@ import pytest
 
 from ..helpers import SV, build_graph
 from ...graph import exceptions
-from ...graph.locks import RootLock
+from ...graph.edits.locks import RootLock
 
 
 class TestRootLock:

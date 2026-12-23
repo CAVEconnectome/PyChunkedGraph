@@ -8,9 +8,9 @@ import numpy as np
 
 from pychunkedgraph import get_logger
 
-from . import attributes, exceptions, serializers
-from .types import empty_1d
-from .lineage import lineage_graph
+from .. import attributes, exceptions, serializers
+from ..types import empty_1d
+from ..lineage import lineage_graph
 from .dry_run import is_dry_run
 
 logger = get_logger(__name__)

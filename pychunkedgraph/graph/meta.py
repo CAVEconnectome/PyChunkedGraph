@@ -20,7 +20,7 @@ from pychunkedgraph.graph.ocdbt import (
 
 from .utils.generic import compute_bitmasks
 from .chunks.utils import get_chunks_boundary
-from ..utils.redis import get_redis_connection
+from .utils.redis import get_redis_connection
 
 _datasource_fields = ("EDGES", "COMPONENTS", "WATERSHED", "DATA_VERSION", "CV_MIP")
 _datasource_defaults = (None, None, None, None, 0)
@@ -485,7 +485,8 @@ class ChunkedGraphMeta:
 def private_mesh_dirs(mesh_dir: str, graph_id: str) -> tuple[str, str]:
     """(dir, dynamic_mesh_dir) for a copied table whose meshes are all its own (source
     dynamic dir unset or the bare "dynamic"). Suffix the top-level dir per graph so even
-    initial meshes stay private; the dynamic subdir keeps the bare "dynamic" inside it."""
+    initial meshes stay private; the dynamic subdir keeps the bare "dynamic" inside it.
+    """
     return f"{mesh_dir}_{graph_id}", "dynamic"
 
 

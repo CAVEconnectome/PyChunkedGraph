@@ -29,9 +29,9 @@ import numpy as np
 from pychunkedgraph import get_logger
 from pychunkedgraph.graph import ChunkedGraph, attributes
 from pychunkedgraph.graph.chunks.utils import get_chunk_coordinates
-from pychunkedgraph.graph.locks import _l2_chunk_lock_row_key
+from pychunkedgraph.graph.edits.locks import _l2_chunk_lock_row_key
 from pychunkedgraph.graph.ocdbt import get_seg_source_and_destination_ocdbt
-from pychunkedgraph.repair.edits import repair_operation
+from pychunkedgraph.replay.edits import repair_operation
 
 logger = get_logger(__name__)
 
