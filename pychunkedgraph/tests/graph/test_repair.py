@@ -142,12 +142,11 @@ def _over_a_gap(gen_graph, joined: str = "", wide: str = "", twice: bool = False
     return cg, sv
 
 
-def _named(cg, node: int, layer: int, name: int) -> None:
+def _named(cg, node: int, layer: int, name: int, time_stamp=None) -> None:
     """Damage `node`'s cell at `layer` to add `name` as a partner beside those held."""
     held = cg.get_cross_chunk_edges([node])[node].get(layer, edges())
-    write_cell(
-        cg, node, _CROSS_EDGES[layer], np.concatenate([held, edges([node, name])])
-    )
+    named = np.concatenate([held, edges([node, name])])
+    write_cell(cg, node, _CROSS_EDGES[layer], named, time_stamp)
 
 
 def _split(cg, one: int, other: int):
@@ -354,14 +353,14 @@ def test_a_kept_sibling_fails_the_first_run(gen_graph, applied, dumps, first_run
     )
 
 
-def _kept_partner(cg, a: int, c: int) -> tuple[int, int, int]:
+def _kept_partner(cg, a: int, c: int, time_stamp=None) -> tuple[int, int, int]:
     """
     Damage the layer 3 node over `a`, which a split of `b` from `b1` groups, to hold at
     layer 3 the live layer 3 node over `c`, which the other object's root keeps. Returns
     the holding node, that partner and its keeper.
     """
     holder, partner = above(cg, a), above(cg, c)
-    _named(cg, holder, 3, partner)
+    _named(cg, holder, 3, partner, time_stamp)
     return int(holder), int(partner), int(cg.get_parent(partner))
 
 

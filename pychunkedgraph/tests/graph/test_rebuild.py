@@ -5,11 +5,13 @@ from their level 2 nodes and supervoxel pairs.
 """
 
 import copy
+from datetime import timedelta
 
 import numpy as np
 import pytest
 
-from ..helpers import StorageReads, above, spy, while_written, write_cell
+from ..helpers import StorageReads, above, fake_timestamp, spy, while_written
+from ..helpers import write_cell
 from ...graph import attributes, operation
 from ...graph.edges import Edges
 from ...graph.edits import locks
@@ -392,7 +394,8 @@ def test_a_replay_finishes_a_repaired_edit_whose_write_died(
     """
     cg, sv = _over_a_gap(gen_graph)
     own, other = int(cg.get_root(sv["a"])), int(cg.get_root(sv["c"]))
-    _kept_partner(cg, sv["a"], sv["c"])
+    # A replay reads from 10 ms before a first edit, so it meets older damage alone.
+    _kept_partner(cg, sv["a"], sv["c"], fake_timestamp() + timedelta(days=1))
     landed = [own, other] if replaced else []
     died = _dies(monkeypatch, cg, lambda: _split(cg, sv["b"], sv["b1"]), landed)
     assert cg.is_latest_roots(np.array([own, other])).any() != replaced
