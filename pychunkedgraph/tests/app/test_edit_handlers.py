@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import pickle
+import re
 from datetime import timedelta
 
 import numpy as np
@@ -166,6 +167,37 @@ def _asked(server, query: str, nodes: list[list[int]]) -> tuple[int, str, str]:
     answer = app.test_client().post(f"/merge{query}", json=nodes)
     (line,) = printed.getvalue().splitlines()
     return answer.status_code, answer.get_json()["message"], line
+
+
+@pytest.mark.timeout(60)
+def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
+    """Its table, ID and type, its objects' roots before and after it, and its time."""
+    cg, svs = _two_objects(gen_graph)
+    _handled(monkeypatch, cg, svs)
+    app, printed = server
+
+    def merge() -> None:
+        nodes = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
+        assert app.test_client().post("/merge", json=nodes).status_code == 200
+
+    ends = {"source_ids": svs[0], "sink_ids": svs[1]}
+    edits = {
+        "merge": merge,
+        "split": lambda: cg.remove_edges("anyone", mincut=False, **ends),
+        "undo": lambda: cg.undo_operation("anyone", np.uint64(2)),
+        "redo": lambda: cg.redo_operation("anyone", np.uint64(2)),
+    }
+    for operation_id, (kind, edit) in enumerate(edits.items(), 1):
+        before = set(map(str, cg.get_roots(svs)))
+        printed.seek(0)
+        printed.truncate()
+        edit()
+        (line,) = printed.getvalue().splitlines()
+        *named, old, _, new, took = line.partition("] ")[2].split()
+        assert named == [cg.graph_id, str(operation_id), kind]
+        assert set(old.split(",")) == before
+        assert set(new.split(",")) == set(map(str, cg.get_roots(svs)))
+        assert re.fullmatch(r"\d+\.\d\ds", took)
 
 
 @pytest.mark.timeout(60)
