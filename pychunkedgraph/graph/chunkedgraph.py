@@ -28,10 +28,14 @@ from . import utils as misc_utils
 from .edges import EDGE_TYPES
 from .edges import Edges
 from .edges import utils as edge_utils
+from .edits.unfinished import are_whole
 from .chunks import utils as chunk_utils
 from .chunks import hierarchy as chunk_hierarchy
 from .subgraph import get_subgraph_nodes
 from .subgraph import get_subgraph_edges_and_leaves
+
+#: Before any edit.
+_NEVER = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 
 
 def _parent_history(cells: list[object]) -> list[tuple]:
@@ -40,6 +44,10 @@ def _parent_history(cells: list[object]) -> list[tuple]:
 
 
 class ChunkedGraph:
+    #: `publish_finished(user_id, result)` sends the message of an edit that died and that
+    #: an edit on this graph object finished; with None, none is finished.
+    publish_finished = None
+
     def __init__(
         self,
         *,
@@ -536,6 +544,50 @@ class ChunkedGraph:
             else:
                 return all_parent_ids[-1]
 
+    def get_whole_roots(
+        self,
+        node_ids: typing.Sequence[np.uint64],
+        time_stamp: typing.Optional[datetime.datetime] = None,
+    ) -> np.ndarray:
+        """
+        The root of each of `node_ids` in the newest tree over it that is whole, 0 where
+        none is. Where a climb ends under no root, or at one whose edit has not ended, that
+        edit is still writing, or its process died: the climb is made again as of just
+        before it, as it left the tree it replaces as it was.
+        """
+        node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
+        time_stamp = get_valid_timestamp(time_stamp)
+        roots = self.get_roots(node_ids, time_stamp=time_stamp, fail_to_zero=True)
+        found, at = np.unique(roots, return_inverse=True)
+        # A root asked for itself is its own answer, as `get_roots` gives it.
+        broken = np.flatnonzero(~are_whole(self, found)[at] & (roots != node_ids))
+        if broken.size == 0:
+            return roots
+        roots[broken] = 0
+        moved = self._last_moved(node_ids[broken], time_stamp)
+        for stamp in np.unique(moved[moved > _NEVER]):
+            those = broken[moved == stamp]
+            before = stamp - datetime.timedelta(milliseconds=1)
+            roots[those] = self.get_whole_roots(node_ids[those], before)
+        return roots
+
+    def _last_moved(self, node_ids: np.ndarray, time_stamp) -> np.ndarray:
+        """The time of the newest `Parent` cell each of `node_ids` meets climbing as of
+        `time_stamp`, that of the last edit to move it or a node over it; `_NEVER` for
+        one with no parent."""
+        moved, nodes = np.full(node_ids.size, _NEVER), node_ids.copy()
+        climbing = np.arange(node_ids.size)
+        while climbing.size:
+            asked, at = np.unique(nodes[climbing], return_inverse=True)
+            cells = self._read_parent_cells(asked, time_stamp)
+            newest = [cells[one][0] if cells.get(one) else None for one in asked]
+            stamps = [_NEVER if cell is None else cell.timestamp for cell in newest]
+            moved[climbing] = np.maximum(moved[climbing], np.array(stamps)[at])
+            parents = [0 if cell is None else cell.value for cell in newest]
+            nodes[climbing] = np.array(parents, dtype=basetypes.NODE_ID)[at]
+            climbing = climbing[nodes[climbing] != 0]
+        return moved
+
     def is_latest_roots(
         self,
         root_ids: typing.Iterable,
@@ -911,7 +963,7 @@ class ChunkedGraph:
             sink_coords=sink_coords,
             allow_same_segment_merge=allow_same_segment_merge,
             stitch_mode=stitch_mode,
-        ).execute()
+        ).execute_past_dead()
 
     def remove_edges(
         self,
@@ -950,7 +1002,7 @@ class ChunkedGraph:
                 bbox_offset=bb_offset,
                 path_augment=path_augment,
                 disallow_isolating_cut=disallow_isolating_cut,
-            ).execute()
+            ).execute_past_dead()
 
         if not atomic_edges:
             # Shim - can remove this check once all functions call the split properly/directly
@@ -967,7 +1019,7 @@ class ChunkedGraph:
             removed_edges=atomic_edges,
             source_coords=source_coords,
             sink_coords=sink_coords,
-        ).execute()
+        ).execute_past_dead()
 
     def undo_operation(
         self, user_id: str, operation_id: np.uint64
@@ -982,7 +1034,7 @@ class ChunkedGraph:
             user_id=user_id,
             operation_id=operation_id,
             multicut_as_split=True,
-        ).execute()
+        ).execute_past_dead()
 
     def redo_operation(
         self, user_id: str, operation_id: np.uint64
@@ -997,7 +1049,7 @@ class ChunkedGraph:
             user_id=user_id,
             operation_id=operation_id,
             multicut_as_split=True,
-        ).execute()
+        ).execute_past_dead()
 
     # HELPERS / WRAPPERS
     def is_root(self, node_id: basetypes.NODE_ID) -> bool:

@@ -303,8 +303,7 @@ def get_seg_source_and_destination_ocdbt(
     the fork's manifest to be present (set up at ingest time).
 
     When ``pinned_at`` is set, the destination OCDBT handles are opened
-    read-only at that version — used by the recovery path to read
-    pre-op seg values via ``ChunkedGraphMeta.pinned_seg_reads``.
+    read-only at that version.
 
     Returns:
         (src_list, dst_list, resolutions): per-scale TensorStore handles

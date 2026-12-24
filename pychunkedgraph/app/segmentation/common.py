@@ -6,6 +6,7 @@ import pickle
 import time
 from datetime import datetime, timezone
 from collections import deque, defaultdict
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -151,12 +152,12 @@ def handle_root(table_id, atomic_id):
 
     # Call ChunkedGraph
     cg = app_utils.get_cg(table_id)
-    root_id = cg.get_root(
-        np.uint64(atomic_id), stop_layer=stop_layer, time_stamp=timestamp
-    )
-
-    # Return root ID
-    return root_id
+    node_id = np.uint64(atomic_id)
+    if stop_layer in (None, cg.meta.layer_count):
+        root_id = cg.get_whole_roots([node_id], timestamp)[0]
+        if root_id:
+            return root_id
+    return cg.get_root(node_id, stop_layer=stop_layer, time_stamp=timestamp)
 
 
 ### GET MINIMAL COVERING NODES --------------------------------------------------
@@ -266,15 +267,17 @@ def handle_roots(table_id, is_binary=False):
     is_root_layer = stop_layer == cg.meta.layer_count
     assert_roots = bool(request.args.get("assert_roots", False))
     fail_to_zero = bool(request.args.get("fail_to_zero", True))
-    root_ids = cg.get_roots(
+    if is_root_layer:
+        root_ids = cg.get_whole_roots(node_ids, timestamp)
+        if root_ids.all() or (fail_to_zero and not assert_roots):
+            return root_ids
+    return cg.get_roots(
         node_ids,
         stop_layer=stop_layer,
         time_stamp=timestamp,
         assert_roots=assert_roots and is_root_layer,
         fail_to_zero=fail_to_zero,
     )
-
-    return root_ids
 
 
 ### RANGE READ -------------------------------------------------------------------
@@ -360,6 +363,14 @@ def publish_edit(
     c.publish(exchange, pickle.dumps(payload), attributes)
 
 
+def _get_edit_cg(table_id: str) -> ChunkedGraph:
+    """The graph object of one edit request: an edit on it finishes a dead one that holds
+    its objects, and sends that one's message."""
+    cg = app_utils.get_edit_cg(table_id)
+    cg.publish_finished = partial(publish_edit, table_id)
+    return cg
+
+
 ### MERGE ----------------------------------------------------------------------
 
 
@@ -376,7 +387,7 @@ def handle_merge(table_id, allow_same_segment_merge=False):
     assert len(nodes) == 2
 
     # Call ChunkedGraph
-    cg = app_utils.get_edit_cg(table_id)
+    cg = _get_edit_cg(table_id)
     # One read cache from the lookup's root check through the edit, on this copy alone.
     with request_scope(cg):
         node_ids = []
@@ -461,7 +472,7 @@ def handle_split(table_id):
     remesh = request.args.get("remesh", True, type=str2bool)
     mincut = request.args.get("mincut", True, type=str2bool)
 
-    cg = app_utils.get_edit_cg(table_id)
+    cg = _get_edit_cg(table_id)
     current_app.logger.debug(data)
     # One read cache from the lookup's root check through the edit, on this copy alone.
     with request_scope(cg):
@@ -510,7 +521,7 @@ def handle_undo(table_id):
     current_app.logger.debug(data)
 
     # Call ChunkedGraph
-    cg = app_utils.get_edit_cg(table_id)
+    cg = _get_edit_cg(table_id)
     operation_id = np.uint64(data["operation_id"])
 
     try:
@@ -543,7 +554,7 @@ def handle_redo(table_id):
     current_app.logger.debug(data)
 
     # Call ChunkedGraph
-    cg = app_utils.get_edit_cg(table_id)
+    cg = _get_edit_cg(table_id)
     operation_id = np.uint64(data["operation_id"])
 
     try:
@@ -578,7 +589,7 @@ def handle_rollback(table_id):
     )
 
     # Call ChunkedGraph
-    cg = app_utils.get_edit_cg(table_id)
+    cg = _get_edit_cg(table_id)
     user_operations = all_user_operations(table_id)
     operation_ids = user_operations["operation_id"]
     timestamps = user_operations["timestamp"]

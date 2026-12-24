@@ -213,12 +213,16 @@ def get_activated_edges(
     from .operation import MergeOperation
     from .utils import get_bounding_box as get_bbox
 
-    log, time_stamp = cg.client.read_log_entry(operation_id)
+    log, _ = cg.client.read_log_entry(operation_id)
     assert (
         GraphEditOperation.get_log_record_type(log) == MergeOperation
     ), "Must be a merge operation."
 
-    time_stamp -= timedelta(milliseconds=delta)
+    # Finished after its process died, it logged a later time beside its own.
+    times = cg.client.read_node(
+        operation_id, properties=attributes.OperationLogs.OperationTimeStamp
+    )
+    time_stamp = times[-1].value - timedelta(milliseconds=delta)
     operation = GraphEditOperation.from_log_record(cg, log)
     bbox = get_bbox(
         operation.source_coords, operation.sink_coords, operation.bbox_offset

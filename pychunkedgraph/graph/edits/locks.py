@@ -13,6 +13,7 @@ from ..cache import forget
 from ..types import empty_1d
 from ..lineage import lineage_graph
 from .dry_run import is_dry_run
+from .unfinished import are_whole, held_by
 
 logger = get_logger(__name__)
 
@@ -39,7 +40,7 @@ def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
 
 class RootLock:
     """Attempts to lock the requested root IDs using a unique operation ID.
-    A root it locks has its row, so its whole tree: an edit writes its new roots' rows last.
+    The tree under a root it locks is whole, `are_whole`.
     :raises exceptions.LockingError: throws when one or more root ID locks could not be
         acquired.
     """
@@ -86,14 +87,10 @@ class RootLock:
         if self.privileged_mode:
             return self
 
-        self._await_rows()
-        try:
-            self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
-        except KeyError as err:
-            # It reads the children cell of each root that replaced one of these.
-            raise exceptions.LockingError(
-                "An edit has not finished writing the roots that replaced these."
-            ) from err
+        self._await_whole()
+        column = attributes.Hierarchy.NewParent
+        if self.cg.client.read_nodes(node_ids=self.root_ids, properties=column):
+            self._find_successors()
 
         self.lock_acquired, self.locked_root_ids = self.cg.client.lock_roots(
             root_ids=self.root_ids,
@@ -110,23 +107,35 @@ class RootLock:
             self.future_root_ids_d.setdefault(root, empty_1d)
         return self
 
-    def _await_rows(self) -> None:
+    def _await_whole(self) -> None:
         """
-        Wait for the roots' rows. A root with no row is waited for as one held is: the
-        edit that makes it still writes the tree under it, or its write died. What was
-        read before the row landed is dropped.
+        Wait for the trees under the roots to be whole. A root whose edit has not ended is
+        waited for as one held is: that edit still writes the tree, or its process died.
+        What was read before it ended is dropped.
         """
         for left in range(_ROOT_TRIES - 1, -1, -1):
-            made = self.cg.client.read_nodes(
-                node_ids=self.root_ids, properties=attributes.Hierarchy.Child
-            )
-            missing = [int(root) for root in self.root_ids if not made.get(root)]
-            if not missing:
+            whole = are_whole(self.cg, self.root_ids)
+            if whole.all():
                 return
             forget(self.cg)
             if left:
                 time.sleep(_ROOT_WAIT_S)
-        raise exceptions.LockingError(f"An edit has not finished writing {missing}.")
+        unfinished = self.root_ids[~whole].tolist()
+        raise exceptions.LockingError(f"An edit has not finished writing {unfinished}.")
+
+    def _find_successors(self) -> None:
+        """Find the roots that replaced these, to be locked in their place."""
+        try:
+            self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
+            later = np.concatenate([empty_1d, *self.future_root_ids_d.values()])
+            whole = are_whole(self.cg, np.unique(later)).all()
+        except KeyError:
+            # The walk reads the children cell of each root that replaced one of these.
+            whole = False
+        if not whole:
+            raise exceptions.LockingError(
+                "An edit has not finished writing the roots that replaced these."
+            )
 
     def hold(self, root_ids: np.ndarray) -> None:
         """
@@ -135,19 +144,16 @@ class RootLock:
         operation's write left locked for good when it died, and no other.
         """
         if self.privileged_mode:
-            column = attributes.Concurrency.IndefiniteLock
-            cells = self.cg.client.read_nodes(node_ids=root_ids, properties=column)
-            held = all(
-                cells.get(root) and cells[root][0].value == self.operation_id
-                for root in root_ids
-            )
+            held = held_by(self.cg, root_ids, self.operation_id).all()
         else:
-            held, _ = self.cg.client.lock_roots(
-                root_ids=root_ids,
-                operation_id=self.operation_id,
-                future_root_ids_d=self.future_root_ids_d,
-                max_tries=3,
-            )
+            held = are_whole(self.cg, root_ids).all()
+            if held:
+                held, _ = self.cg.client.lock_roots(
+                    root_ids=root_ids,
+                    operation_id=self.operation_id,
+                    future_root_ids_d=self.future_root_ids_d,
+                    max_tries=3,
+                )
         if not held:
             raise exceptions.LockingError(
                 f"Could not lock the trees to repair, {np.asarray(root_ids).tolist()}."
@@ -239,10 +245,10 @@ class IndefiniteRootLock:
         if exception_type is not None:
             # Partial bigtable hierarchy writes may have landed before
             # the exception propagated. Keep the indefinite cells held
-            # so subsequent ops on these roots refuse to acquire —
-            # forces operator recovery (`repair_operation(..., unlock=
-            # True)`) rather than letting a silent corruption slip into
-            # further edits.
+            # so subsequent ops on these roots refuse to acquire
+            # until one of them, past `DEAD_AFTER`, finishes this one
+            # (`GraphEditOperation.finish`), rather than letting a
+            # silent corruption slip into further edits.
             return
         if self.acquired:
             max_workers = min(8, max(1, len(self.root_ids)))
@@ -518,9 +524,9 @@ class IndefiniteL2ChunkLock:
     Structurally mirrors `IndefiniteRootLock`: acquired inside the
     temporal lock (`L2ChunkLock`) context after preconditions are
     established, and held across the write phase. Doesn't expire — the
-    cell persists on bigtable until explicitly released (or operator
-    recovery clears it), so a worker that dies with writes in flight
-    leaves the chunks marked indefinitely-held.
+    cell persists on bigtable until explicitly released, so a worker
+    that dies with writes in flight leaves the chunks marked
+    indefinitely-held.
 
     The temporal `L2ChunkLock` must already be held by the same
     `operation_id`; the acquire filter for temporal now rejects on
@@ -529,10 +535,10 @@ class IndefiniteL2ChunkLock:
 
     Durable scope: `__enter__` writes `chunk_ids` to the op-log row's
     `OperationLogs.L2ChunkLockScope` column. This persists through a
-    worker crash, giving `stuck_ops replay` the exact chunk set to
-    clean up without a bigtable-wide lock-row scan.
+    worker crash, giving a recovery the exact chunk set to clean up
+    without a bigtable-wide lock-row scan.
 
-    `privileged_mode=True` is the operator recovery escape hatch:
+    `privileged_mode=True` is a recovery's escape hatch:
     skips the acquire step (the cells already exist, held by this same
     op_id from the crashed attempt), pre-populates `acquired_keys` from
     `chunk_ids` so `__exit__` still value-matches-releases those cells,
@@ -589,9 +595,8 @@ class IndefiniteL2ChunkLock:
             # Partial OCDBT seg / bigtable SV-hierarchy writes may have
             # landed before the exception propagated. Leave the
             # indefinite cells held and the op-log scope intact so
-            # subsequent ops refuse at `L2ChunkLock` acquire — forces
-            # operator recovery (`stuck_ops replay`) rather than
-            # leaking orphan SV IDs into downstream reads.
+            # subsequent ops refuse at `L2ChunkLock` acquire rather than
+            # leak orphan SV IDs into downstream reads.
             return
         self._release_acquired()
         self._clear_scope_on_op_log()

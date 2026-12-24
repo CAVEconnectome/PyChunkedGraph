@@ -1,6 +1,6 @@
 # Edits
 
-[What lives here](#what-lives-here) · [How does an edit run](#how-does-an-edit-run) · [What keeps the graph valid](#what-keeps-the-graph-valid) · [Which module may import which](#which-module-may-import-which) · [What lives elsewhere](#what-lives-elsewhere) · [Where are the tests](#where-are-the-tests)
+[What lives here](#what-lives-here) · [How does an edit run](#how-does-an-edit-run) · [What becomes of an edit whose process dies in its write](#what-becomes-of-an-edit-whose-process-dies-in-its-write) · [What keeps the graph valid](#what-keeps-the-graph-valid) · [Which module may import which](#which-module-may-import-which) · [What lives elsewhere](#what-lives-elsewhere) · [Where are the tests](#where-are-the-tests)
 
 ### What lives here
 | module | holds |
@@ -12,6 +12,7 @@
 | `repair/` | the gate that judges every edit before it writes, the repair of a damaged tree an edit meets, and the damage they report: `records.py`, `exceptions.py` and `proof.py`; its own [README](repair/README.md) and [CLAUDE.md](repair/CLAUDE.md) |
 | `utils.py` | helpers the edit's steps share: `flip_ids`, `_init_old_hierarchy`, `_analyze_affected_edges`, `_get_descendants_batch`, `_changed_sources` |
 | `locks.py` | the locks an edit takes: `RootLock` and `IndefiniteRootLock` on its roots, `L2ChunkLock` and `IndefiniteL2ChunkLock` on a supervoxel split's chunks, `DownsampleBlockLock` on a downsample block |
+| `unfinished.py` | edits whose write has not ended: whether a tree is whole, `are_whole`, which dead edits hold an object, `dead_holders`, and the claim that lets one process finish one |
 | `dry_run.py` | the switch under which an edit runs and writes nothing, `is_dry_run` and `dry_run_scope` |
 | `err_dump.py` | a failed edit's dump: `build_err_payload`, `dump_err_artifact`, `read_err_artifact` and the log's `payload_summary` |
 
@@ -22,7 +23,22 @@
 4. The level 2 step makes the new level 2 nodes; `CreateParentNodes.run` rebuilds every parent above them and updates their cx partners.
 5. The gate, `repair.gate.gate`, judges what the run would write, unless `PCG_EDIT_GATE_ENABLED` is off; any finding fails the run.
 6. An edit whose run met damage, when it can run again, is retried in rounds that repair it; the first one the gate passes is written.
-7. `operation.py` writes the rows under an indefinite root lock: first every row but the roots' own, then those with the last log row, so a new root has a row once its whole tree is there.
+7. `operation.py` writes the rows under an indefinite root lock: first every row but the roots' own, then those with the last log row, which ends the edit. No edit locks a new root before that.
+
+### What becomes of an edit whose process dies in its write
+- Its objects stay locked for good under its operation ID, with some of its rows in, in any order when an earlier version made it.
+- A lookup of a supervoxel's root gives that of the last whole tree over it, `ChunkedGraph.get_whole_roots`: the object as it was before that edit.
+- The next edit on one of the objects finishes the dead one, then goes on, `GraphEditOperation.execute_past_dead`:
+  1. The lock must be older than `unfinished.DEAD_AFTER`, the longest the server lets a request run, or its process may live.
+  2. `unfinished.claim` locks the dead edit's log row for good, so one process tries it at a time.
+  3. `GraphEditOperation.finish` runs it again as of just before it, through the gate and the repair, writes at the present time, and sends its message before the log row that opens its objects.
+- When that try fails or dies too, an edit on the objects is refused with `unfinished.told`, and the first one `DEAD_AFTER` later tries again. What failed is in the server's log alone.
+
+| never finished by the next edit | why |
+|---|---|
+| an edit that ever began to split supervoxels | [what that wrote to the segmentation](sv_split/README.md#7-worker-crash-mid-write) would have to be taken back first, which nothing does |
+| any, with `PCG_EDIT_GATE_ENABLED` off | nothing would judge what is written |
+| any, by an edit of a script | it has no `publish_finished`, so nobody would mesh what it made |
 
 ### What keeps the graph valid
 - Three parts, each in this package:
@@ -41,7 +57,7 @@
 ### What lives elsewhere
 | what | where | why |
 |---|---|---|
-| the operations and their write | `pychunkedgraph/graph/operation.py` | every caller's entry point |
+| the operations, their write and the finishing of a dead one | `pychunkedgraph/graph/operation.py` | every caller's entry point |
 | the resolution of stale cx edges | `pychunkedgraph/graph/edges/stale.py` | it is about edges |
 | the layer test `active_pairs` that resolution runs on | `pychunkedgraph/graph/edges/utils.py` | it is about edges |
 | the open edit's cells | `pychunkedgraph/graph/cache.py` | reads consult it too |
@@ -55,6 +71,7 @@
 | `cutting.py` | `graph/test_cutting.py`, `graph/edits/test_multicut.py` |
 | `sv_split/` | `graph/edits/test_edits_sv.py`, `graph/test_edges_sv.py`, `graph/test_coords_sv.py` |
 | `repair/` | `graph/test_check.py`, `graph/test_judging.py`, `graph/test_rebuild.py`, `graph/test_rejoin.py`, `graph/test_repair.py`, `graph/test_writes.py`, `graph/test_lone_edges.py`, `graph/test_left_out.py`, `graph/edits/test_random_repairs.py` |
-| `locks.py` | `graph/test_locks.py`, `graph/test_root_lock.py`, `graph/test_stuck_ops.py` |
+| `locks.py` | `graph/test_locks.py`, `graph/test_root_lock.py` |
+| an edit whose process dies in its write | `graph/edits/test_dead_edits.py` |
 | `err_dump.py` | `graph/edits/test_operation.py` |
 | the import rules | `graph/test_imports.py` |

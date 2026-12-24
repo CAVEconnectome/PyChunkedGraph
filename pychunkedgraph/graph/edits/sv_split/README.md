@@ -3,7 +3,7 @@
 Reference for the SV-split sub-flow of a multicut edit. Covers what the
 operation does, where it sits in the edit pipeline, the voxel-level cut
 algorithm, edge re-routing afterwards, the concurrency / storage contracts,
-recovery, performance characteristics, and the failure modes.
+what a crash leaves, performance characteristics, and the failure modes.
 
 Companion: `NOTES.md` (sibling) holds known issues, open failure modes, and
 future-work threads. Any code or design change that alters a contract /
@@ -361,9 +361,9 @@ Per-row columns for temporal and durable locks. Per-chunk rows are hash-
 prefixed for write distribution. Acquire refuses if either column is set.
 Value-matched release on `__exit__` prevents an op from clearing a lock
 another op holds. The op log durably records the chunk set the indefinite
-lock covers — recovery reads this to know which chunks need cleanup (§7).
+lock covers: the chunks a crash can have left half written (§7).
 
-## 7. Recovery — worker crash mid-write
+## 7. Worker crash mid-write
 
 Both writes inside the indefinite L2 chunk lock — OCDBT seg + BT rows —
 must land for the op to be consistent. A worker death inside that block
@@ -376,40 +376,12 @@ leaves:
 Future ops on any of those chunks refuse to start (the lock blocks them)
 — the crashed state is isolated, not amplified.
 
-The authoritative signal that an op is stuck is the chunk-set record
-non-empty past the clean exit point. A minimum-age threshold (≈ 10 min)
-filters in-flight ops from definitively-dead ones.
+A worker death after that block, in the edit's own write, leaves the
+edit's object locked for good, as any edit's does. The next edit finishes
+such an edit, but none whose log ever recorded a chunk set: a second run
+would split the supervoxels it already split.
 
-### Why a single pinned read is not enough
-
-The SV-split reads a 1-voxel shell around each chunk; the shell's
-neighbouring chunks may have been mutated by other ops since the crash.
-A single pinned read of the world at the op's parent timestamp would
-return stale neighbour values; routing fresh edges to those stale ids
-corrupts the graph. Recovery cannot rely on a single pinned view.
-
-### Cleanup-then-replay
-
-1. **Cleanup.** For each chunk in the crashed op's lock scope: read the
-   chunk's voxels at the op's parent timestamp (pinned handle), write
-   those values back to the latest (unpinned) handle. The crashed op's
-   chunks now show pre-op state at the latest manifest; neighbour chunks
-   and any concurrent ops' work are untouched.
-2. **Replay.** Re-run the op under the privileged-repair path. Reads see
-   pre-op values on the op's chunks + current state on every other chunk
-   — a consistent world. Allocates fresh ids (the crashed op's ids leak),
-   writes new seg + hierarchy, lands the op-log row at success. The
-   indefinite lock's `__exit__` value-matched-releases the cells the
-   crashed op originally set (replay reuses the operation id), freeing
-   the chunks.
-
-### Orphan history
-
-OCDBT is append-only — the crashed op's partial writes still exist in
-OCDBT commit history, just overshadowed at the latest manifest. Readers
-pinning a historical version between crash and replay still see the
-partial state; readers at latest never observe it. Orphan ids are never
-referenced by any hierarchy row.
+Nothing recovers either kind.
 
 ## 8. Performance
 
