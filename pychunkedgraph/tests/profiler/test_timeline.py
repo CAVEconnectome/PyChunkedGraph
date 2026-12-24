@@ -13,6 +13,8 @@ import pytest
 from flask import Flask, current_app
 
 from pychunkedgraph.app.segmentation.v1 import routes as v1_routes
+from pychunkedgraph.graph import types
+from pychunkedgraph.graph.edits import locks
 from pychunkedgraph.profiler import main, spans, timeline
 from pychunkedgraph.profiler.store import put_json
 
@@ -175,6 +177,52 @@ def test_a_failed_edit_over_the_threshold_leaves_its_timeline_with_its_status(
     (path,) = _stored(tmp_path)
     record = _record(path)
     assert record["status"] == 500 and record["total_s"] > timeline.SLOW_S
+
+
+@pytest.mark.timeout(60)
+def test_an_edit_refused_its_root_lock_leaves_no_timeline(
+    gen_graph, tmp_path, monkeypatch
+):
+    """Whoever holds the root lets go, and the same edit, let through, leaves one."""
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=2,
+        atomic_chunk_bounds=np.array([1, 1, 1]),
+        supervoxels={"a0": SV(), "a1": SV(seg=1)},
+    )
+    monkeypatch.setattr(main, "TIMELINES", True)
+    monkeypatch.setattr(timeline, "SLOW_S", 0.0)
+    monkeypatch.setattr(locks, "_ROOT_TRIES", 1)
+    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0.0)
+    app = Flask(__name__)
+
+    @app.route("/merge")
+    def handle_merge():
+        current_app.table_id = "g1"
+        cg.add_edges("anyone", [sv["a1"], sv["a0"]], affinities=[0.3])
+        return "ok"
+
+    root, other = cg.get_root(sv["a0"]), cg.id_client.create_operation_id()
+    assert cg.client.lock_roots([root], other, {root: types.empty_1d})[0]
+    try:
+        assert timeline.init_app(app, {"g1": _graph(tmp_path)}.get)
+        assert app.test_client().get("/merge").status_code == 500
+        assert _stored(tmp_path) == []
+        assert cg.client.unlock_root(root, other)
+        assert app.test_client().get("/merge").status_code == 200
+    finally:
+        spans.uninstall()
+    (path,) = _stored(tmp_path)
+    assert _record(path)["status"] == 200
+
+
+@pytest.mark.parametrize(
+    "stages, out", [(["lock"], True), (["lock", "apply"], False), (["get_cg"], False)]
+)
+def test_an_edit_is_locked_out_when_it_fails_before_its_work(stages, out):
+    blocks = [timeline.Block(f"request.{one}", 1.0, 1, 1.0, 0, 0) for one in stages]
+    assert _timeline(status=500, blocks=tuple(blocks)).locked_out is out
+    assert not _timeline(status=200, blocks=tuple(blocks)).locked_out
 
 
 @pytest.mark.parametrize("route", ["/merge/g1", "/split/g1"])
