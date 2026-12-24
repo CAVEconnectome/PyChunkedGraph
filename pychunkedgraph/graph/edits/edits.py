@@ -1395,7 +1395,7 @@ class CreateParentNodes:
         refuse = None
         if not is_dry_run():
             new_roots, refuse = self._made_real(new_roots)
-        rows = pending_rows(self.cg, refuse) + self.root_lineage_rows()
+        rows = pending_rows(self.cg, refuse, self.root_lineage())
         return new_roots, self._to_mesh(), rows + self.stale_log_rows()
 
     def _to_mesh(self) -> np.ndarray:
@@ -1503,22 +1503,26 @@ class CreateParentNodes:
             held=self._held,
         )
 
-    def root_lineage_rows(self) -> list[object]:
-        """Rows linking the new roots and the roots they replace; none in stitch mode."""
+    def root_lineage(self) -> Rows:
+        """
+        The cells linking the new roots and the roots they replace; none in stitch mode. A
+        new root's land with its children, in one mutation: its former roots tell whether
+        the edit that made it has ended, `unfinished.are_whole`.
+        """
         if self.stitch_mode:
-            return []
+            return {}
         new_roots = self._new_ids_d[self.cg.meta.layer_count]
         if self._repaired:
-            return self._repaired_lineage_rows(new_roots)
+            return self._repaired_lineage(new_roots)
         former_roots = self.former_roots()
 
         err = f"new roots are inconsistent; op {self._opid}"
         assert len(former_roots) < 2 or len(new_roots) < 2, err
-        return self._lineage_rows({root: former_roots for root in new_roots}, {})
+        return self._lineage({root: former_roots for root in new_roots}, {})
 
-    def _repaired_lineage_rows(self, new_roots: Iterable[int]) -> list[object]:
+    def _repaired_lineage(self, new_roots: Iterable[int]) -> Rows:
         """
-        A repair's lineage rows: each new root lists as former the roots above its old
+        A repair's lineage cells: each new root lists as former the roots above its old
         nodes, and each of those lists the new roots made from it, marked repaired; a
         repair may make several roots of several.
         """
@@ -1527,44 +1531,30 @@ class CreateParentNodes:
             for root in new_roots
         }
         repaired = attributes.Hierarchy.IntegrityStates.REPAIRED
-        return self._lineage_rows(formers, integrity_cell(repaired))
+        return self._lineage(formers, integrity_cell(repaired))
 
-    def _lineage_rows(
+    def _lineage(
         self,
         formers: dict[int, np.ndarray],
         extra_cells: dict[attributes._Attribute, object],
-    ) -> list[object]:
+    ) -> Rows:
         """
-        Lineage rows: each new root of `formers` lists its former roots, and each former
+        Lineage cells: each new root of `formers` lists its former roots, and each former
         root lists the new roots made from it, `extra_cells` beside.
         """
-        rows = []
+        rows = {}
         for root, former in formers.items():
-            val_dict = {
+            rows[root, self._time_stamp] = {
                 attributes.Hierarchy.FormerParent: former,
                 attributes.OperationLogs.OperationID: self._opid,
             }
-            rows.append(
-                self.cg.client.mutate_row(
-                    serializers.serialize_uint64(root),
-                    val_dict,
-                    time_stamp=self._time_stamp,
-                )
-            )
         for old in np.unique(np.concatenate([types.empty_1d, *formers.values()])):
             made = [root for root, former in formers.items() if old in former]
-            val_dict = {
+            rows[old, self._time_stamp] = {
                 attributes.Hierarchy.NewParent: np.array(made, dtype=basetypes.NODE_ID),
                 attributes.OperationLogs.OperationID: self._opid,
                 **extra_cells,
             }
-            rows.append(
-                self.cg.client.mutate_row(
-                    serializers.serialize_uint64(old),
-                    val_dict,
-                    time_stamp=self._time_stamp,
-                )
-            )
         return rows
 
     def check_new_nodes(self):

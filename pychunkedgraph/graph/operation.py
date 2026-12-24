@@ -4,10 +4,12 @@ import time
 from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+from typing import Callable
 from typing import Dict
 from typing import List
+from typing import NamedTuple
 from typing import Type
 from typing import Tuple
 from typing import Union
@@ -22,6 +24,7 @@ from .edits import err_dump
 from .edits import locks
 from .edits import edits
 from .edits import sv_split
+from .edits import unfinished
 from . import types
 from .ocdbt import write_seg_chunks
 from .edits.dry_run import is_dry_run
@@ -57,6 +60,14 @@ logger = get_logger(__name__)
 _REPAIR_ROUNDS = 6
 
 
+class _Finishing(NamedTuple):
+    """What the write that finishes a dead edit does beside an edit's own: send its
+    message, and replace the new roots an earlier try landed."""
+
+    publish: Callable
+    landed: np.ndarray
+
+
 def _log_edit_done(result, op_type, elapsed):
     new_roots = list(map(int, np.asarray(result.new_root_ids).tolist()))
     old_roots = list(map(int, np.asarray(result.old_root_ids).tolist()))
@@ -81,6 +92,7 @@ class GraphEditOperation(ABC):
         "_repair_started",
         "_repair_ended",
         "_replay_held",
+        "_finishing",
     ]
     #: `new_lvl2_ids` is what the edit's message hands the mesh worker to climb from: its
     #: new level 2 nodes, and one it kept under each node it made over kept children.
@@ -128,6 +140,8 @@ class GraphEditOperation(ABC):
         self._repair_ended = None
         # The roots a replay's repair held, which the write that died left locked for good.
         self._replay_held = types.empty_1d
+        # Set by `finish` on the edit it runs again.
+        self._finishing: Optional[_Finishing] = None
 
         if source_coords is not None:
             self.source_coords = np.atleast_2d(source_coords).astype(
@@ -415,6 +429,15 @@ class GraphEditOperation(ABC):
         :return: New most recent root IDs
         :rtype: np.ndarray
         """
+
+    @abstractmethod
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        """The supervoxels this edit joins to, or parts from, each other."""
+
+    def _is_made(self) -> bool:
+        """Whether its sides already are as this edit asks, by their roots now; never for
+        an undo, whose own run answers it."""
+        return False
 
     @abstractmethod
     def _apply(
@@ -716,6 +739,118 @@ class GraphEditOperation(ABC):
         :rtype: GraphEditOperation
         """
 
+    def execute_past_dead(self) -> "GraphEditOperation.Result":
+        """
+        Execute this edit, finishing first each edit whose process died in its write and
+        left an object of this one locked for good. When what this edit asks is made by
+        then, as for the same edit asked again, its result is the finished edit's, with no
+        level 2 nodes, as that one's message is sent.
+        """
+        try:
+            return self.execute()
+        except Exception:
+            # A run that wrote its log row held its objects, so no dead edit did.
+            finished = self._finish_dead() if self._log_created is None else None
+            if finished is None:
+                raise
+        if self._is_made():
+            return finished._replace(new_lvl2_ids=types.empty_1d)
+        return self.execute()
+
+    def _finish_dead(self) -> Optional["GraphEditOperation.Result"]:
+        """
+        Finish the edits whose processes died holding objects of this one; the last one's
+        result. None with no such edit, for a graph object that has nobody to tell what is
+        made of one, and where a damaged edit is not run again either.
+
+        One that is not finished, by this process or another, refuses this edit and says
+        so; what failed is for the log alone.
+        """
+        publish = self.cg.publish_finished
+        if publish is None or not self._repeatable():
+            return None
+        # What this edit kept can be from before the one that holds its objects.
+        forget(self.cg)
+        roots = self.cg.get_whole_roots(np.concatenate(self._sides()))
+        roots, finished = np.unique(roots[roots != 0]), None
+        for dead in unfinished.dead_holders(self.cg, roots):
+            try:
+                finished = self.finish(self.cg, dead, publish)
+            except Exception:
+                logger.exception(
+                    f"finishing operation {dead}, dead in its write, failed"
+                )
+                finished = None
+            if finished is None:
+                raise LockingError(unfinished.told(dead))
+            for root in roots:
+                # One its repair held beside its own objects can stand as it was.
+                self.cg.client.unlock_indefinitely_locked_root(root, dead)
+            forget(self.cg)
+        return finished
+
+    @classmethod
+    def finish(
+        cls, cg: "ChunkedGraph", operation_id: np.uint64, publish: Callable
+    ) -> Optional["GraphEditOperation.Result"]:
+        """
+        Finish the edit `operation_id`, whose process died in its write, for the next edit
+        that meets its locks. It runs once more on the graph as of just before it, judged
+        and repaired as any edit, and writes at the present time, above every cell it and
+        any try left. One whose write never began is only released, and one that ended is
+        left as it is.
+
+        None when another process tries it, or did a short while ago, and for one that
+        ever began a supervoxel split: this run would split what that split.
+
+        `publish(user_id, result)` sends its message, before the log row that opens its
+        objects is written. New roots that did land are replaced by this run's; one that
+        an edit of an earlier version, which took it for whole, replaced since fails the
+        call.
+        """
+        operation_id, logs = np.uint64(operation_id), attributes.OperationLogs
+        columns = [*logs.all(), attributes.Concurrency.IndefiniteLock]
+        row = cg.client.read_node(operation_id, properties=columns)
+        if unfinished.has_ended(cg, operation_id):
+            none = types.empty_1d
+            return cls.Result(operation_id, row[logs.RootID][0].value, none, none)
+        if unfinished.began_split(cg, operation_id):
+            return None
+        if not unfinished.claim(cg, operation_id, row):
+            return None
+        return cls._finish_claimed(cg, operation_id, publish, row)
+
+    @classmethod
+    def _finish_claimed(
+        cls, cg, operation_id, publish, row
+    ) -> "GraphEditOperation.Result":
+        """`finish`, once no other process can: the cells of its log row are in `row`."""
+        logs = attributes.OperationLogs
+        log = {column: cells[0].value for column, cells in row.items()}
+        # A redo cuts the pairs its multicut cut, as `ChunkedGraph.redo_operation` does.
+        operation = cls.from_log_record(
+            cg, log, multicut_as_split=logs.RedoOperationID in log
+        )
+        operation.privileged_mode = True
+        # Each try logs its own time; the first is the edit's.
+        before = row[logs.OperationTimeStamp][-1].value - timedelta(milliseconds=1)
+        old_roots = np.unique(
+            cg.get_roots(
+                np.concatenate(operation._sides()), assert_roots=True, time_stamp=before
+            )
+        )
+        landed = types.empty_1d
+        result = cls.Result(operation_id, log[logs.RootID], landed, old_roots)
+        # It writes once it holds them all, and lets go of one once it has written.
+        if unfinished.held_by(cg, old_roots, operation_id).all():
+            landed = unfinished.landed_roots(cg, operation_id, old_roots)
+            operation._finishing = _Finishing(publish, landed)
+            result = operation.execute(operation_id=operation_id, parent_ts=before)
+        for root in np.unique([*old_roots, *landed, *operation._replay_held]):
+            cg.client.unlock_root(root, operation_id)
+            cg.client.unlock_indefinitely_locked_root(root, operation_id)
+        return result
+
     def execute(
         self, *, operation_id=None, parent_ts=None, override_ts=None
     ) -> "GraphEditOperation.Result":
@@ -728,7 +863,7 @@ class GraphEditOperation(ABC):
           of the locked trees with the edit applied, written once the gate passes it
         * Calls the subclass's _create_log_record method
         * Lock roots indefinitely to prevent corruption in case persisting changes fails
-          Such cases are retired in a cron job.
+          Such an edit is finished by the next one on its roots, `execute_past_dead`.
         * Persist changes
         * Release indefinite locks
         * Releases normal root ID lock
@@ -823,9 +958,9 @@ class GraphEditOperation(ABC):
         Helper to persist changes after an edit. The log row of an edit a repair run let
         through keeps, in its exception column, what was found and what was left out.
 
-        The rows of its roots, new and old, land after every other, with the last log row:
-        a new root with a row is one whose whole tree is there, `RootLock` waits for one,
-        and a write that dies before gives it none.
+        The rows of its roots, new and old, land after every other, with the last log row,
+        which ends the edit: until then no edit locks a new root of it, `RootLock`. A write
+        that finishes a dead edit sends its message before that log row.
         """
         new_root_ids = np.array(new_root_ids, dtype=basetypes.NODE_ID)
         new_lvl2_ids = np.array(new_lvl2_ids, dtype=basetypes.NODE_ID)
@@ -843,6 +978,16 @@ class GraphEditOperation(ABC):
 
         # this must be written first to indicate writing has started.
         log_record_after_edit = log_row(statuses.WRITE_STARTED)
+        result = GraphEditOperation.Result(
+            operation_id=lock.operation_id,
+            new_root_ids=new_root_ids,
+            new_lvl2_ids=new_lvl2_ids,
+            old_root_ids=old_root_ids,
+            # Only set when the operation actually ran SV splits (MulticutOperation
+            # populates this; other operations leave the attr absent and it defaults
+            # to None via the Result namedtuple's default).
+            seg_bbox=getattr(self, "seg_bboxes", None) or None,
+        )
 
         with locks.IndefiniteRootLock(
             self.cg,
@@ -857,6 +1002,8 @@ class GraphEditOperation(ABC):
             roots = {serializers.serialize_uint64(root) for root in roots}
             last = [row for row in affected_records if row.row_key in roots]
             rest = [row for row in affected_records if row.row_key not in roots]
+            if self._finishing is not None:
+                last += self._replace_landed(lock.operation_id, new_root_ids, timestamp)
             self.cg.client.write(
                 [log_record_after_edit, *rest],
                 # A replay has no lock of its own to renew.
@@ -866,26 +1013,28 @@ class GraphEditOperation(ABC):
             )
             timing = self._timing_row(lock.operation_id, succeeded=True)
             try:
+                if self._finishing is not None:
+                    self.cg.client.write(last)
+                    self._finishing.publish(self.user_id, result)
+                    last = []
                 self.cg.client.write([*last, log_row(statuses.SUCCESS), *timing])
             except Exception:
                 # Some of these can be in storage, the log row's among them.
                 self.cg.client.write([log_row(statuses.WRITE_STARTED)])
                 raise
-        return GraphEditOperation.Result(
-            operation_id=lock.operation_id,
-            new_root_ids=new_root_ids,
-            new_lvl2_ids=new_lvl2_ids,
-            old_root_ids=old_root_ids,
-            # Only set when the operation actually ran SV splits (MulticutOperation
-            # populates this; other operations leave the attr absent and it defaults
-            # to None via the Result namedtuple's default).
-            seg_bbox=getattr(self, "seg_bboxes", None) or None,
-        )
+        return result
 
-    def roots_left_locked(self) -> np.ndarray:
-        """The roots this operation's write left locked for good when it died, once a replay
-        has finished it: its own, and those its repair held beside them."""
-        return np.union1d(self._update_root_ids(), self._replay_held)
+    def _replace_landed(self, operation_id, new_root_ids, timestamp) -> List[Any]:
+        """Lock for good the new roots an earlier try landed; the rows that give each the
+        roots replacing it."""
+        landed = self._finishing.landed
+        unfinished.hold_for(self.cg, operation_id, landed)
+        cells = {
+            attributes.Hierarchy.NewParent: new_root_ids,
+            attributes.OperationLogs.OperationID: operation_id,
+        }
+        keys = [serializers.serialize_uint64(root) for root in landed]
+        return [self.cg.client.mutate_row(key, cells, timestamp) for key in keys]
 
     def _persist_rows(self, rows):
         """Persist BT mutation rows; no-op under ``PCG_DRY_RUN=1``."""
@@ -956,6 +1105,13 @@ class MergeOperation(GraphEditOperation):
 
         layers = self.cg.get_chunk_layers(self.added_edges.ravel())
         assert np.sum(layers) == layers.size, "Supervoxels expected."
+
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.added_edges[:, 0], self.added_edges[:, 1]
+
+    def _is_made(self) -> bool:
+        one, other = (self.cg.get_roots(side) for side in self._sides())
+        return not self.allow_same_segment_merge and bool(np.all(one == other))
 
     def _update_root_ids(self) -> np.ndarray:
         root_ids = np.unique(
@@ -1103,6 +1259,13 @@ class SplitOperation(GraphEditOperation):
         layers = self.cg.get_chunk_layers(self.removed_edges.ravel())
         assert np.sum(layers) == layers.size, "IDs must be supervoxels."
 
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.removed_edges[:, 0], self.removed_edges[:, 1]
+
+    def _is_made(self) -> bool:
+        one, other = (self.cg.get_roots(side) for side in self._sides())
+        return bool(np.all(one != other))
+
     def _update_root_ids(self) -> np.ndarray:
         sv_ids = self.removed_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
@@ -1231,6 +1394,13 @@ class MulticutOperation(GraphEditOperation):
         layers = self.cg.get_chunk_layers(ids)
         assert np.sum(layers) == layers.size, "IDs must be supervoxels."
 
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.source_ids, self.sink_ids
+
+    def _is_made(self) -> bool:
+        one, other = (self.cg.get_roots(side) for side in self._sides())
+        return not np.isin(one, other).any()
+
     def _update_root_ids(self) -> np.ndarray:
         sink_and_source_ids = np.concatenate((self.source_ids, self.sink_ids)).astype(
             basetypes.NODE_ID
@@ -1263,7 +1433,7 @@ class MulticutOperation(GraphEditOperation):
             #   - `IndefiniteL2ChunkLock` is scoped tightly to the writes
             #     only. A worker death inside it leaves the indefinite
             #     cell set on every chunk row in scope, blocking future
-            #     ops until operator replay clears them.
+            #     splits there: nothing clears them.
             tasks, chunk_ids = sv_split.edits.plan_sv_splits(
                 self.cg,
                 sv_remapping=result.sv_remapping,
@@ -1473,6 +1643,12 @@ class RedoOperation(GraphEditOperation):
         if hasattr(self.superseded_operation, "removed_edges"):
             self.removed_edges = self.superseded_operation.removed_edges
 
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.superseded_operation._sides()
+
+    def _is_made(self) -> bool:
+        return self.superseded_operation._is_made()
+
     def _update_root_ids(self):
         if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
             return types.empty_1d
@@ -1533,6 +1709,7 @@ class RedoOperation(GraphEditOperation):
                 new_lvl2_ids=types.empty_1d,
                 old_root_ids=types.empty_1d,
             )
+        self.superseded_operation.parent_ts = parent_ts
         return super().execute(
             operation_id=operation_id, parent_ts=parent_ts, override_ts=override_ts
         )
@@ -1606,6 +1783,9 @@ class UndoOperation(GraphEditOperation):
         if hasattr(self.inverse_superseded_operation, "removed_edges"):
             self.removed_edges = self.inverse_superseded_operation.removed_edges
 
+    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
+        return self.inverse_superseded_operation._sides()
+
     def _update_root_ids(self):
         if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
             return types.empty_1d
@@ -1676,43 +1856,24 @@ class UndoOperation(GraphEditOperation):
     def execute(
         self, *, operation_id=None, parent_ts=None, override_ts=None
     ) -> "GraphEditOperation.Result":
+        none = types.empty_1d
+        nothing = GraphEditOperation.Result(operation_id, none, none, none)
         if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
             # Don't undo failed operations
-            return GraphEditOperation.Result(
-                operation_id=operation_id,
-                new_root_ids=types.empty_1d,
-                new_lvl2_ids=types.empty_1d,
-                old_root_ids=types.empty_1d,
-            )
-        if isinstance(self.inverse_superseded_operation, MergeOperation):
+            return nothing
+        inverse = self.inverse_superseded_operation
+        inverse.parent_ts = parent_ts
+        merges = isinstance(inverse, MergeOperation)
+        edges = inverse.added_edges if merges else inverse.removed_edges
+        exist, active = get_edges_status(inverse.cg, edges, parent_ts)
+        if not np.all(exist):
+            raise PreconditionError("All edges must exist.")
+        if np.all(active == merges):
             # in case we are undoing a partial split (with only one resulting root id)
-            e, a = get_edges_status(
-                self.inverse_superseded_operation.cg,
-                self.inverse_superseded_operation.added_edges,
-            )
-            if np.any(~e):
-                raise PreconditionError("All edges must exist.")
-            if np.all(a):
-                return GraphEditOperation.Result(
-                    operation_id=operation_id,
-                    new_root_ids=types.empty_1d,
-                    new_lvl2_ids=types.empty_1d,
-                    old_root_ids=types.empty_1d,
-                )
-        if isinstance(self.inverse_superseded_operation, SplitOperation):
-            e, a = get_edges_status(
-                self.inverse_superseded_operation.cg,
-                self.inverse_superseded_operation.removed_edges,
-            )
-            if np.any(~e):
-                raise PreconditionError("All edges must exist.")
-            if np.all(~a):
-                return GraphEditOperation.Result(
-                    operation_id=operation_id,
-                    new_root_ids=types.empty_1d,
-                    new_lvl2_ids=types.empty_1d,
-                    old_root_ids=types.empty_1d,
-                )
+            roots = np.unique(self.cg.get_roots(edges.ravel(), time_stamp=parent_ts))
+            if not unfinished.are_whole(self.cg, roots).all():
+                raise LockingError("An edit has not finished writing these objects.")
+            return nothing
         return super().execute(
             operation_id=operation_id, parent_ts=parent_ts, override_ts=override_ts
         )

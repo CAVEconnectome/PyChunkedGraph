@@ -9,7 +9,6 @@ omit =
     pychunkedgraph/export/*
     pychunkedgraph/jobs/*
     pychunkedgraph/logging/*
-    pychunkedgraph/replay/*
     pychunkedgraph/meshing/*
     pychunkedgraph/app/*
 

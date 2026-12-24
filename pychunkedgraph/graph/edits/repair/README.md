@@ -129,7 +129,7 @@
 | a split between points that only another object's supervoxels join in its box | its object has nothing there to cut |
 | any sure finding beside one not sure | one unsure finding fails the whole edit |
 | anything in stitch mode, a dry run, or a multicut whose split is written | the edit cannot run again |
-| an operator's replay of a failed write, on a tree that write did not leave locked | another edit may be on it: the replay takes no lock, and holds only what its operation's write locked for good |
+| the finishing of an edit whose process died in its write, on a tree that write did not leave locked | another edit may be on it: the finishing holds only what the dead edit's write locked for good |
 
 ### What does a root's flag say
 | flag | meaning |

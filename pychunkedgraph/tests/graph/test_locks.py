@@ -1,5 +1,8 @@
+import re
 import threading
 import time
+from datetime import timedelta
+from pathlib import Path
 from time import sleep
 
 import numpy as np
@@ -17,7 +20,15 @@ from ...graph.edits.locks import (
     L2ChunkLock,
     _l2_chunk_lock_row_key,
 )
+from ...graph.edits.unfinished import DEAD_AFTER
 from ...graph.lineage import get_future_root_ids
+
+
+def test_no_request_outlives_the_time_after_which_its_edit_counts_as_dead():
+    """Or another process would finish an edit that is still being written."""
+    settings = Path(__file__).resolve().parents[3] / "uwsgi.ini"
+    limit = re.search(r"^harakiri = (\d+)$", settings.read_text(), re.MULTILINE)
+    assert timedelta(seconds=int(limit[1])) <= DEAD_AFTER
 
 
 class TestGraphLocks:
@@ -325,7 +336,11 @@ def _make_mock_cg():
     )
     cg.client.unlock_indefinitely_locked_root.return_value = None
     cg.get_node_timestamps.return_value = [MagicMock()]
-    cg.client.read_nodes.return_value = {np.uint64(100): [MagicMock()]}
+    # One root with its row, which replaced none, which none replaced or holds.
+    whole = {np.uint64(100): {attributes.Hierarchy.Child: [MagicMock()]}}
+    cg.client.read_nodes.side_effect = lambda node_ids, properties: (
+        whole if isinstance(properties, list) else {}
+    )
     return cg
 
 
