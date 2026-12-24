@@ -115,6 +115,22 @@ class _Gone(BaseException):
     """The process is gone, so no code of its edit runs on."""
 
 
+@pytest.mark.timeout(60)
+def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch):
+    """Its columns by name, an array as a list and the status as a number."""
+    cg, svs = _two_objects(gen_graph)
+    made = cg.add_edges("first", svs, affinities=[0.3])
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    asked = {"operation_ids": json.dumps([int(made.operation_id)])}
+    with app.test_request_context(query_string=asked):
+        g.auth_user = {"id": "anyone"}
+        ((operation_id, log),) = common.operation_details("test").items()
+    assert operation_id == made.operation_id and log["user"] == "first"
+    assert log["operation_status"] == 0
+    assert log["roots"] == made.new_root_ids.tolist()
+    assert log["added_edges"] == [svs.tolist()]
+
+
 @pytest.fixture
 def dead(gen_graph, monkeypatch) -> tuple[ChunkedGraph, np.ndarray, int]:
     """Two objects a merge was to join, its process gone once every row but its root's was
