@@ -14,10 +14,10 @@ from flask import current_app, g, jsonify, request
 from cloudfiles import compression
 
 from pychunkedgraph import get_logger
-from pychunkedgraph.graph.exceptions import LockingError
+from pychunkedgraph.graph.exceptions import ClientError, LockingError
 from pychunkedgraph.logging.log_db import get_log_db
 
-#: Prints a record once: a logger under `pychunkedgraph.app` does as JSON and as text.
+#: Beside `pychunkedgraph.app`, whose level a deployment sets: a refusal is told at any.
 logger = get_logger("pychunkedgraph.requests")
 
 USER_NOT_FOUND = "-1"
@@ -131,12 +131,13 @@ def unhandled_exception(e):
 
 
 def _log_refused(e, response_time):
-    """One line for an edit refused because another holds its object: where it was raised
-    tells nothing, and asked again it can pass."""
+    """One line for a request refused for what it asks, or for another edit that holds its
+    object: where that was raised tells nothing."""
     user_id = g.get("auth_user", {}).get("id", USER_NOT_FOUND)
-    asked = " ".join(request.data.decode(errors="replace").split())
+    said, asked = str(e.message), request.data.decode(errors="replace")
+    said, asked = " ".join(said.split()), " ".join(asked.split())
     logger.note(
-        f"{request.path} refused in {response_time / 1000:.2f} s: {e.message}"
+        f"{request.path} refused in {response_time / 1000:.2f} s: {said}"
         f" | user {user_id} | {asked[:300]}"
     )
 
@@ -145,7 +146,7 @@ def api_exception(e):
     response_time = (time.time() - current_app.request_start_time) * 1000
     _log_request(response_time)
 
-    if isinstance(e.__context__, LockingError):
+    if isinstance(e, ClientError) or isinstance(e.__context__, LockingError):
         _log_refused(e, response_time)
     else:
         user_ip = str(request.remote_addr)

@@ -97,6 +97,8 @@ def configure_app(app):
     )
     formatter.converter = time.gmtime
     handler.setFormatter(formatter)
+    # A record is printed once: the app logger's own as JSON, any other as text.
+    handler.addFilter(lambda record: record.name == app.logger.name)
     app.logger.removeHandler(default_handler)
     logging.getLogger().removeHandler(default_handler)
     app.logger.addHandler(handler)
@@ -119,6 +121,7 @@ def configure_app(app):
         if isinstance(h, logging.StreamHandler) and not isinstance(
             h, logging.NullHandler
         ):
+            h.addFilter(lambda record: record.name != app.logger.name)
             app_ns_logger.addHandler(h)
             break
 

@@ -14,6 +14,7 @@ import pytest
 from flask import Flask, g
 from kvdbclient import read_scope
 
+from ... import get_logger
 from ...app import app_utils, configure_app
 from ...app import common as app_common
 from ...app.segmentation import common
@@ -150,34 +151,61 @@ def server(monkeypatch) -> tuple[Flask, io.StringIO]:
     server.register_error_handler(
         exceptions.ChunkedGraphAPIError, app_common.api_exception
     )
+    server.register_error_handler(Exception, app_common.unhandled_exception)
     server.add_url_rule(
         "/merge", "merge", lambda: str(common.handle_merge("test")), methods=["POST"]
     )
     return server, printed
 
 
-@pytest.mark.timeout(60)
-def test_a_refused_lock_is_one_line_of_the_log(server, gen_graph, monkeypatch):
-    """Who asked, what and why; any other failure keeps its trace. The answers stay."""
+def _asked(server, query: str, nodes: list[list[int]]) -> tuple[int, str, str]:
+    """A merge request's status and message, and the one line the server prints of it."""
     app, printed = server
+    printed.seek(0)
+    printed.truncate()
+    answer = app.test_client().post(f"/merge{query}", json=nodes)
+    (line,) = printed.getvalue().splitlines()
+    return answer.status_code, answer.get_json()["message"], line
+
+
+@pytest.mark.timeout(60)
+def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch):
+    """
+    Refused for what it asks, or for a lock another holds: who asked, what and why, with
+    no trace. Any other failure: one JSON record, with its trace. The answers stay.
+    """
     cg, svs = _two_objects(gen_graph)
     _handled(monkeypatch, cg, svs)
+    apart = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
+    status, told, line = _asked(server, "?chebyshev_distance=0", apart)
+    assert status == 400 and told.startswith("[400]: Chebyshev distance")
+    assert "/merge refused in " in line and "s: Chebyshev distance" in line
+    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+
+    status, _, line = _asked(server, "", [])
+    record = json.loads(line)
+    assert status == record["response_code"] == 500 and record["severity"] == "ERROR"
+    assert record["traceback"][0].startswith("Traceback (most recent call last)")
 
     def refused(lock):
         raise exceptions.LockingError("Could not acquire root lock")
 
-    nodes = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
     monkeypatch.setattr(locks.RootLock, "__enter__", refused)
-    printed.truncate(0)
-    answer = app.test_client().post("/merge", json=nodes)
-    assert answer.status_code == 500
-    (line,) = printed.getvalue().strip("\0").splitlines()
-    assert answer.get_json()["message"] == "[500]: Could not acquire root lock"
+    status, told, line = _asked(server, "", apart)
+    assert status == 500 and told == "[500]: Could not acquire root lock"
     assert "/merge refused in " in line and "s: Could not acquire root lock | " in line
-    assert f"user 7 | {json.dumps(nodes)}" in line
-    answer = app.test_client().post("/merge?chebyshev_distance=0", json=nodes)
-    assert answer.status_code == 400
-    assert "Traceback (most recent call last)" in printed.getvalue()
+    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+
+
+def test_a_record_is_printed_once(server):
+    """The app logger's own as JSON, one of a logger under it or beside it as text."""
+    app, printed = server
+    app.logger.error("own")
+    get_logger("pychunkedgraph.app.segmentation.common").error("under")
+    get_logger("pychunkedgraph.graph.operation").error("beside")
+    own, under, beside = printed.getvalue().splitlines()
+    assert json.loads(own)["message"] == "own"
+    assert under.endswith("] under") and beside.endswith("] beside")
 
 
 @pytest.mark.timeout(60)
