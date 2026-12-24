@@ -3,7 +3,9 @@ root check through the edit; and what they do with an object whose last edit's p
 in its write, as the handlers of a click do."""
 
 import copy
+import io
 import json
+import logging
 import pickle
 from datetime import timedelta
 
@@ -12,7 +14,8 @@ import pytest
 from flask import Flask, g
 from kvdbclient import read_scope
 
-from ...app import app_utils
+from ...app import app_utils, configure_app
+from ...app import common as app_common
 from ...app.segmentation import common
 from ...graph import ChunkedGraph, exceptions
 from ...graph.edits import locks, unfinished
@@ -109,6 +112,79 @@ def test_a_merge_whose_lock_fails_leaves_the_copy_s_own_client(
     with pytest.raises(exceptions.InternalServerError):
         _merge(app, cg, svs)
     assert copies[0].client is cg.client
+
+
+@pytest.fixture
+def server(monkeypatch) -> tuple[Flask, io.StringIO]:
+    """An app that logs as the server's does, its merge route calling the handler, and
+    what it prints."""
+    loggers = [logging.getLogger(n) for n in ("pychunkedgraph", "pychunkedgraph.app")]
+    for one in (*loggers, logging.getLogger()):
+        monkeypatch.setattr(one, "handlers", [])
+    for one in loggers:
+        monkeypatch.setattr(one, "propagate", one.propagate)
+        monkeypatch.setattr(one, "level", one.level)
+    server, printed = Flask("pychunkedgraph.app"), io.StringIO()
+    configure_app(server)
+    server.logger.setLevel(logging.INFO)
+    for handler in (*loggers[0].handlers, *loggers[1].handlers):
+        handler.setStream(printed)
+    server.before_request(app_common.before_request)
+    server.before_request(lambda: setattr(g, "auth_user", {"id": 7}))
+    server.register_error_handler(
+        exceptions.ChunkedGraphAPIError, app_common.api_exception
+    )
+    server.add_url_rule(
+        "/merge", "merge", lambda: str(common.handle_merge("test")), methods=["POST"]
+    )
+    return server, printed
+
+
+@pytest.mark.timeout(60)
+def test_a_refused_lock_is_one_line_of_the_log(server, gen_graph, monkeypatch):
+    """Who asked, what and why; any other failure keeps its trace. The answers stay."""
+    app, printed = server
+    cg, svs = _two_objects(gen_graph)
+    _handled(monkeypatch, cg, svs)
+
+    def refused(lock):
+        raise exceptions.LockingError("Could not acquire root lock")
+
+    nodes = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
+    monkeypatch.setattr(locks.RootLock, "__enter__", refused)
+    printed.truncate(0)
+    answer = app.test_client().post("/merge", json=nodes)
+    assert answer.status_code == 500
+    (line,) = printed.getvalue().strip("\0").splitlines()
+    assert answer.get_json()["message"] == "[500]: Could not acquire root lock"
+    assert "/merge refused in " in line and "s: Could not acquire root lock | " in line
+    assert f"user 7 | {json.dumps(nodes)}" in line
+    answer = app.test_client().post("/merge?chebyshev_distance=0", json=nodes)
+    assert answer.status_code == 400
+    assert "Traceback (most recent call last)" in printed.getvalue()
+
+
+@pytest.mark.timeout(60)
+def test_the_log_alone_says_what_failed_in_finishing_a_dead_edit(
+    server, dead, monkeypatch
+):
+    """Whoever asks for the next edit is told that an earlier one is unfinished, not that
+    another one is at work."""
+    app, printed = server
+    cg, svs, died = dead
+    monkeypatch.setattr(common, "MessagingClient", lambda: 1 / 0)
+    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
+    nodes = _clicks(monkeypatch, app, cg, svs)
+    printed.truncate(0)
+    answer = app.test_client().post("/merge", json=nodes)
+    assert answer.status_code == 500
+    told = f"Earlier edit {died} is unfinished"
+    assert answer.get_json()["message"] == f"[500]: {told}"
+    assert "ZeroDivisionError" not in answer.text
+    logged = printed.getvalue()
+    assert logged.count("/merge refused in ") == logged.count(told) == 1
+    assert logged.count("ZeroDivisionError: division by zero") == 1
 
 
 class _Gone(BaseException):
