@@ -4,7 +4,8 @@
 `main.TIMELINES`, is on unless set to `0` or `false`, and off installs nothing. On, it
 wraps the functions `spans.SPANS` lists, opens a profiler scope around each edit request,
 and queues the blocks of one slower than `SLOW_S` for the one thread that writes them,
-gzipped, to the diagnostics store, so no answer waits on the bucket.
+gzipped, to the diagnostics store, so no answer waits on the bucket. An edit refused its
+root locks leaves none: it only waited, and a timeline is there to find what is slow.
 
 All of it is light by construction: a scope never traces allocations, starts one RSS
 sampler thread per request and none per span, and outside an edit request a wrapped
@@ -143,6 +144,12 @@ class Timeline(NamedTuple):
     def total_s(self) -> float:
         """The request's seconds, from its arrival to its answer: its root block's."""
         return next((b.elapsed_s for b in self.blocks if b.path == ROOT_BLOCK), 0.0)
+
+    @property
+    def locked_out(self) -> bool:
+        """Whether its edit failed at its root locks, with none of its work begun."""
+        met = {block.path.rpartition(".")[2] for block in self.blocks}
+        return self.status != 200 and "lock" in met and "apply" not in met
 
     def payload(self) -> dict[str, object]:
         """The record as JSON-ready values."""
@@ -316,9 +323,9 @@ def _queue(timeline: Timeline, graph_of: Callable) -> None:
 
 def _finish(status: int, graph_of: Callable) -> None:
     """End the request's scope, if it has one open, and queue its timeline when the
-    request took longer than `SLOW_S`."""
+    request took longer than `SLOW_S` and its edit got its locks."""
     timeline = _close(status)
-    if timeline is not None and timeline.total_s > SLOW_S:
+    if timeline is not None and timeline.total_s > SLOW_S and not timeline.locked_out:
         _queue(timeline, graph_of)
 
 
