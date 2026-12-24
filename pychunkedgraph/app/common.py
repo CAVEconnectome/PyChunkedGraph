@@ -13,7 +13,12 @@ from flask import current_app, g, jsonify, request
 # them costs a worker's first request more than a second.
 from cloudfiles import compression
 
+from pychunkedgraph import get_logger
+from pychunkedgraph.graph.exceptions import ClientError, LockingError
 from pychunkedgraph.logging.log_db import get_log_db
+
+#: Beside `pychunkedgraph.app`, whose level a deployment sets: a refusal is told at any.
+logger = get_logger("pychunkedgraph.requests")
 
 USER_NOT_FOUND = "-1"
 
@@ -125,26 +130,39 @@ def unhandled_exception(e):
     return jsonify(resp), status_code
 
 
+def _log_refused(e, response_time):
+    """One line for a request refused for what it asks, or for another edit that holds its
+    object: where that was raised tells nothing."""
+    user_id = g.get("auth_user", {}).get("id", USER_NOT_FOUND)
+    said, asked = str(e.message), request.data.decode(errors="replace")
+    said, asked = " ".join(said.split()), " ".join(asked.split())
+    logger.note(
+        f"{request.path} refused in {response_time / 1000:.2f} s: {said}"
+        f" | user {user_id} | {asked[:300]}"
+    )
+
+
 def api_exception(e):
     response_time = (time.time() - current_app.request_start_time) * 1000
-    user_ip = str(request.remote_addr)
-    tb = traceback.format_exception(e)
-
     _log_request(response_time)
 
-    current_app.logger.error(
-        {
-            "message": str(e),
-            "user_id": user_ip,
-            "user_ip": user_ip,
-            "request_time": current_app.request_start_date,
-            "request_url": request.url,
-            "request_data": request.data,
-            "response_time": response_time,
-            "response_code": e.status_code.value,
-            "traceback": tb,
-        }
-    )
+    if isinstance(e, ClientError) or isinstance(e.__context__, LockingError):
+        _log_refused(e, response_time)
+    else:
+        user_ip = str(request.remote_addr)
+        current_app.logger.error(
+            {
+                "message": str(e),
+                "user_id": user_ip,
+                "user_ip": user_ip,
+                "request_time": current_app.request_start_date,
+                "request_url": request.url,
+                "request_data": request.data,
+                "response_time": response_time,
+                "response_code": e.status_code.value,
+                "traceback": traceback.format_exception(e),
+            }
+        )
 
     resp = {
         "timestamp": current_app.request_start_date,

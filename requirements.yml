@@ -6,8 +6,9 @@ dependencies:
   - pip
   - numpy==2.4.6  # sole numpy source (graph-tool ABI); pip excludes it from the lock
   - graph-tool-base==2.98
-  # uwsgi has no conda-forge py314 build; pip-installed from sdist below.
+  # uwsgi has no conda-forge py314 build. This is its ready-made wheel, which has pcre in
+  # it: built here without that library, uwsgi ignores the log rules of uwsgi.ini.
   - pip:
-    - uwsgi==2.0.31
+    - pyuwsgi==2.0.31
     - -r requirements.txt
     - -r requirements-dev.txt
