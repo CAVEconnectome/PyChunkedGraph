@@ -22,6 +22,7 @@ the `assert_graph_unchanged` context manager.
 | multicut | path-augmented cut over real supervoxel data | multi-source / multi-sink cut | supervoxel-split-required is signalled |
 | undo / redo | split ↔ merge inversion | state restoration; chain resolution; subgraph leaves preserved; edge re-validation on undo | — |
 | supervoxel split | supervoxel-level split over real watershed data | split applied | — |
+| any, its process dying in its write | an object over four chunks; random graphs, sound and damaged | finished by the next edit after any number of its rows landed, also after a try at it that died too | while its process may live; with the gate off; one that ever split supervoxels; once an edit changed a half that opened alone |
 
 Per-operation **atomicity** (graph unchanged after a rejected edit) is asserted for
 the merge, split, and mincut rejection cases.
@@ -38,8 +39,6 @@ single-edit-rollback follow-ups, ticking off rows here as they land.
 - **Fail-before-persist proven for every bad input** — zero hierarchy mutation *and*
   no `SUCCESS` operation-log row written. Two non-blocking rejection cases currently
   `warn` instead of asserting the graph is unchanged.
-- **Mid-write crash + recovery** — interrupt the operation mid-persist and prove
-  `repair_operation` restores a consistent state.
 - **Concurrent-write isolation** — two edits on the same vs disjoint roots.
 - **OCDBT-backed edit paths.**
 - **The multicut scenario that currently skips itself** on a too-small graph.

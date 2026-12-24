@@ -14,12 +14,11 @@ from ..helpers import StorageReads, above, fake_timestamp, spy, while_written
 from ..helpers import write_cell
 from ...graph import attributes, operation
 from ...graph.edges import Edges
-from ...graph.edits import locks
+from ...graph.edits import locks, unfinished
 from ...graph.edits.repair import judging, rebuild
 from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.records import Damage, Finding
 from ...graph.exceptions import LockingError
-from ...replay import edits as replay
 from .test_repair import _PARENT, _STATES, _assert_one_parent_each
 from .test_repair import _false_name, _flags, _kept_partner, _over_a_gap, _runs, _split
 from .test_repair import _two_objects
@@ -383,18 +382,19 @@ def _dies(monkeypatch, cg, edit, landed) -> int:
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("replaced", [False, True])
-def test_a_replay_finishes_a_repaired_edit_whose_write_died(
+def test_the_next_edit_finishes_a_repaired_one_whose_write_died(
     gen_graph, applied, monkeypatch, replaced
 ):
     """
     The write that died leaves the edit's object and the one it repaired beside it locked
     for good, with new nodes over their supervoxels and no root there: no edit goes on.
-    The operator's replay repairs again under those locks, writes the edit and opens both,
-    also where the two old roots already say an edit `replaced` them.
+    Once its process counts as dead, the next edit on the one beside repairs again under
+    those locks, writes the dead edit and opens both, also where the two old roots already
+    say an edit `replaced` them; then it goes on itself.
     """
     cg, sv = _over_a_gap(gen_graph)
     own, other = int(cg.get_root(sv["a"])), int(cg.get_root(sv["c"]))
-    # A replay reads from 10 ms before a first edit, so it meets older damage alone.
+    # The edit is finished as of just before it, so on damage older than it alone.
     _kept_partner(cg, sv["a"], sv["c"], fake_timestamp() + timedelta(days=1))
     landed = [own, other] if replaced else []
     died = _dies(monkeypatch, cg, lambda: _split(cg, sv["b"], sv["b1"]), landed)
@@ -406,18 +406,21 @@ def test_a_replay_finishes_a_repaired_edit_whose_write_died(
     for root in (own, other):
         assert not cg.client.lock_root(np.uint64(root), _ANOTHER_EDIT)
     del applied[:]
-    made = replay.repair_operation(cg, died, unlock=True)
-    assert _runs(applied) == ["strict", "retry"]
+    sent = []
+    cg.publish_finished = lambda user_id, result: sent.append(result)
+    monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
+    _split(cg, sv["c"], sv["c1"])
+    assert _runs(applied) == ["strict", "retry", "strict"]
     assert applied[1]["repair"].beside == [other]
     assert cg.get_root(sv["a"]) == cg.get_root(sv["b"]) != cg.get_root(sv["b1"])
-    assert cg.get_root(sv["b1"]) in made.new_root_ids
+    assert cg.get_root(sv["c"]) != cg.get_root(sv["c1"])
+    assert [made.operation_id for made in sent] == [died]
+    assert cg.get_root(sv["b1"]) in sent[0].new_root_ids
     _assert_one_parent_each(cg, sv.values())
     log, _ = cg.client.read_log_entry(died)
     assert log[attributes.OperationLogs.Status] == _STATUS.SUCCESS.value
     column = attributes.Concurrency.IndefiniteLock
     assert not cg.client.read_nodes(node_ids=[own, other], properties=column)
-    _split(cg, sv["c"], sv["c1"])
-    _assert_one_parent_each(cg, sv.values())
 
 
 @pytest.mark.timeout(180)

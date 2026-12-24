@@ -1,8 +1,11 @@
 """The Flask edit handlers: one read cache over a request, from the supervoxel lookup's
-root check through the edit."""
+root check through the edit; and what they do with an object whose last edit's process died
+in its write, as the handlers of a click do."""
 
 import copy
 import json
+import pickle
+from datetime import timedelta
 
 import numpy as np
 import pytest
@@ -12,10 +15,11 @@ from kvdbclient import read_scope
 from ...app import app_utils
 from ...app.segmentation import common
 from ...graph import ChunkedGraph, exceptions
-from ...graph.edits import locks
+from ...graph.edits import locks, unfinished
 from ...graph.operation import MergeOperation
 from ...graph.sv_lookup import main as sv_lookup
-from ..helpers import SV, StorageReads, build_graph, spy
+from ..helpers import SV, SegmentationVolume, StorageReads, build_graph, spy
+from ..helpers import while_written
 
 
 @pytest.fixture
@@ -105,3 +109,103 @@ def test_a_merge_whose_lock_fails_leaves_the_copy_s_own_client(
     with pytest.raises(exceptions.InternalServerError):
         _merge(app, cg, svs)
     assert copies[0].client is cg.client
+
+
+class _Gone(BaseException):
+    """The process is gone, so no code of its edit runs on."""
+
+
+@pytest.fixture
+def dead(gen_graph, monkeypatch) -> tuple[ChunkedGraph, np.ndarray, int]:
+    """Two objects a merge was to join, its process gone once every row but its root's was
+    in: the graph the app has open, their supervoxels and the operation."""
+    cg, svs = _two_objects(gen_graph)
+
+    def die():
+        raise _Gone
+
+    with monkeypatch.context() as patch:
+        while_written(patch, cg.client, die)
+        with pytest.raises(_Gone):
+            cg.add_edges("first", svs, affinities=[0.3])
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    return cg, svs, int(cg.id_client.get_max_operation_id())
+
+
+def _click(app: Flask, cg: ChunkedGraph, svs: np.ndarray, **asked) -> list[int]:
+    """The root the server gives each of `svs`, asked one at a time and all at once."""
+    with app.test_request_context(query_string=asked):
+        each = [int(common.handle_root("test", sv)) for sv in svs]
+    data = json.dumps({"node_ids": svs.tolist()})
+    with app.test_request_context(data=data, query_string=asked):
+        assert common.handle_roots("test").tolist() == each
+    return each
+
+
+def _clicks(monkeypatch, app: Flask, cg: ChunkedGraph, svs: np.ndarray) -> list[list]:
+    """The nodes of a merge request: a click on each of the two `svs`, at the root its
+    object shows, over a segmentation that holds them."""
+    volume = SegmentationVolume(np.repeat(svs, 256).reshape(8, 8, 8), (8, 8, 8))
+    monkeypatch.setattr(cg.meta, "ws_ts_scale", lambda mip=0: volume)
+    at = ([1, 1, 1], [6, 1, 1])
+    return [[root, *point] for root, point in zip(_click(app, cg, svs), at)]
+
+
+@pytest.mark.timeout(60)
+def test_a_click_on_a_half_written_object_gets_its_last_whole_root(app, dead):
+    """
+    The object as it was before the edit, whose tree is there to show; a layer below the
+    root is climbed to as ever, and so is a supervoxel no tree holds.
+    """
+    cg, svs, _ = dead
+    old = _click(app, cg, svs)
+    assert len(set(old)) == 2
+    for root, sv in zip(old, svs):
+        assert cg.get_subgraph([np.uint64(root)], leaves_only=True).tolist() == [sv]
+    assert not set(old) & {int(cg.get_root(sv)) for sv in svs}
+    with app.test_request_context(query_string={"stop_layer": 2}):
+        assert common.handle_root("test", svs[0]) == cg.get_parent(svs[0])
+    unknown = np.uint64(svs[0] + 7)
+    with app.test_request_context():
+        with pytest.raises(exceptions.ChunkedGraphError, match="Cannot find root id"):
+            common.handle_root("test", unknown)
+    asked = json.dumps({"node_ids": [int(unknown), int(svs[0])]})
+    with app.test_request_context(data=asked):
+        assert common.handle_roots("test").tolist() == [0, old[0]]
+    with app.test_request_context(data=asked, query_string={"assert_roots": 1}):
+        with pytest.raises(AssertionError, match="roots not found"):
+            common.handle_roots("test")
+
+
+@pytest.mark.timeout(60)
+def test_a_merge_of_half_written_objects_goes_through(app, dead, monkeypatch):
+    """Asked again by clicks on the objects as they show: the answer is the dead edit's
+    new root, and the one message sent is its own."""
+    cg, svs, died = dead
+    sent = []
+
+    class _Client:
+        def publish(self, exchange, payload, attributes):
+            sent.append((pickle.loads(payload), attributes))
+
+    monkeypatch.setattr(common, "MessagingClient", _Client)
+    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    nodes = _clicks(monkeypatch, app, cg, svs)
+
+    def merge():
+        with app.test_request_context(data=json.dumps(nodes)):
+            g.auth_user = {"id": "second"}
+            return common.handle_merge("test")
+
+    with pytest.raises(exceptions.InternalServerError):
+        merge()
+    assert not sent
+    monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
+    made = merge()
+    root = cg.get_root(svs[0])
+    assert made.operation_id == died and made.new_root_ids.tolist() == [root]
+    assert _click(app, cg, svs) == [root, root]
+    ((payload, told),) = sent
+    assert payload["operation_id"] == died and payload["new_root_ids"] == [root]
+    assert payload["new_lvl2_ids"] and told["remesh"] == "true"
+    assert told["table_id"] == "test" and told["user_id"] == "first"

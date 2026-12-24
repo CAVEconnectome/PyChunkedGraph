@@ -546,18 +546,21 @@ def set_cross_edges(cg, node, edges_by_layer, *, time_stamp, layers=None):
 
 
 def pending_rows(
-    cg, refuse: Callable[[np.ndarray], None] | None = None
+    cg, refuse: Callable[[np.ndarray], None] | None = None, more: Rows | None = None
 ) -> list[object]:
     """The rows of the open edit's final state, one mutation per node and time stamp.
 
     A cell written more than once at one time stamp is written once, with its last
     value; a write at another time stamp keeps the value stated for it. A node the edit
     created carries, at its own time stamp, its children and the cross edges readers
-    answer for it at this call. `refuse`, when given, is handed every ID the rows hold
-    before any is built, to raise on one that must not be written.
+    answer for it at this call. The cells of `more` join the mutation of their node.
+    `refuse`, when given, is handed every ID the rows hold before any is built, to raise
+    on one that must not be written.
     """
     _open_edit(cg)
-    rows = written_rows(cg)
+    rows = dict(written_rows(cg))
+    for key, cells in (more or {}).items():
+        rows[key] = {**rows.get(key, {}), **cells}
     if refuse is not None:
         refuse(_row_ids(rows))
     mutate_row = cg.client.mutate_row

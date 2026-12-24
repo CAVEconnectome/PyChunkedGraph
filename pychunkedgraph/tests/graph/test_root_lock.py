@@ -12,11 +12,13 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from ..helpers import SV, StorageReads, build_graph, while_written
-from ...graph import attributes, exceptions
+from ..helpers import SV, StorageReads, build_graph, spy, while_written
+from ...graph import attributes, exceptions, serializers
+from ...graph.cache import request_scope
 from ...graph.edits import locks
 from ...graph.edits.locks import RootLock
-from ...graph.lineage import lineage_graph
+from ...graph.edits.unfinished import are_whole
+from ...graph.lineage import get_previous_root_ids, lineage_graph
 
 #: An operation id no edit of these tests draws.
 _ANOTHER_EDIT = np.uint64(999_999)
@@ -111,16 +113,32 @@ class TestWhatALockReads:
         return cg, sv, np.concatenate(roots).astype(np.uint64)
 
     @pytest.mark.timeout(60)
-    def test_no_root_its_roots_came_from_is_read(self, edited, monkeypatch):
+    def test_no_root_before_the_last_edit_s_is_read(self, edited, monkeypatch):
         """A merge of an object with a history and one as old as the graph asks storage
-        for neither's former roots, however many edits lie between the two."""
+        for the roots the last edit of each replaced, whose locks say whether it ended,
+        and for none before them, however many edits lie between the two."""
         cg, sv, roots = edited
         asked = np.unique(cg.get_roots(np.array([sv["e"], sv["f"]], dtype=np.uint64)))
         assert asked.size == 2
         reads = StorageReads(monkeypatch, cg.client)
         with RootLock(cg, asked) as lock:
             assert sorted(lock.locked_root_ids) == asked.tolist()
-        assert reads.asked[None] & set(roots.tolist()) == set(asked.tolist())
+        last = np.concatenate([*get_previous_root_ids(cg, asked).values()])
+        read = reads.asked[None] & set(roots.tolist())
+        assert read == set(asked.tolist()) | set(last.tolist()) != set(roots.tolist())
+
+    @pytest.mark.timeout(60)
+    def test_a_lock_in_an_edit_asks_storage_twice(self, edited, monkeypatch):
+        """For its roots' rows, which say also that none was replaced, and for the locks
+        on the roots before them."""
+        cg, sv, _ = edited
+        asked, seen = cg.get_roots(np.array([sv["e"], sv["f"]], dtype=np.uint64)), []
+        last = np.concatenate([*get_previous_root_ids(cg, asked).values()])
+        kind = type(cg.client)
+        spy(monkeypatch, kind, "read_nodes", lambda _, **given: seen.append(given))
+        with request_scope(cg), RootLock(cg, asked):
+            read = [sorted(map(int, given["node_ids"])) for given in seen]
+        assert read == [sorted(asked.tolist()), sorted(last.tolist())]
 
     @pytest.mark.timeout(60)
     def test_each_root_leads_to_every_one_after_it(self, edited):
@@ -234,6 +252,37 @@ class TestATreeHalfWritten:
         assert refused == [former]
         for root in made.new_root_ids:
             assert cg.client.lock_root(root, _ANOTHER_EDIT)
+
+    @pytest.mark.timeout(60)
+    def test_no_lock_holds_beside_its_own_a_tree_still_written(
+        self, graph, monkeypatch
+    ):
+        """As the repair of an edit on one object asks for the root of another."""
+        cg, reader, sv = graph
+        beside = []
+
+        def hold():
+            beside.append(reader.get_root(sv["b"]))
+            with RootLock(reader, np.array([reader.get_root(sv["c"])])) as lock:
+                with pytest.raises(exceptions.LockingError, match="not lock the trees"):
+                    lock.hold(np.array(beside))
+
+        while_written(monkeypatch, cg.client, hold)
+        made = self._split(cg, sv["a"], sv["b"])
+        assert beside[0] in made.new_root_ids
+        with RootLock(reader, np.array([reader.get_root(sv["c"])])) as lock:
+            lock.hold(np.array(beside))
+
+    @pytest.mark.timeout(60)
+    def test_a_tree_whose_edit_logged_nothing_is_not_whole(self, graph):
+        """The root it replaced is locked for good by an operation with no log row."""
+        cg, _, sv = graph
+        former = serializers.serialize_uint64(cg.get_root(sv["a"]))
+        made = self._split(cg, sv["a"], sv["b"]).new_root_ids
+        assert are_whole(cg, made).all()
+        lock = {attributes.Concurrency.IndefiniteLock: _ANOTHER_EDIT}
+        cg.client.write([cg.client.mutate_row(former, lock)])
+        assert not are_whole(cg, made).any()
 
     @pytest.mark.timeout(60)
     def test_a_last_write_that_fails_reads_as_one_not_ended(self, graph, monkeypatch):
