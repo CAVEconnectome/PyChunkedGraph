@@ -13,10 +13,11 @@ import numpy as np
 import pytest
 
 from ..helpers import SV, StorageReads, build_graph, spy, while_written
-from ...graph import attributes, exceptions
+from ...graph import attributes, exceptions, serializers
 from ...graph.cache import request_scope
 from ...graph.edits import locks
 from ...graph.edits.locks import RootLock
+from ...graph.edits.unfinished import are_whole
 from ...graph.lineage import get_previous_root_ids, lineage_graph
 
 #: An operation id no edit of these tests draws.
@@ -251,6 +252,37 @@ class TestATreeHalfWritten:
         assert refused == [former]
         for root in made.new_root_ids:
             assert cg.client.lock_root(root, _ANOTHER_EDIT)
+
+    @pytest.mark.timeout(60)
+    def test_no_lock_holds_beside_its_own_a_tree_still_written(
+        self, graph, monkeypatch
+    ):
+        """As the repair of an edit on one object asks for the root of another."""
+        cg, reader, sv = graph
+        beside = []
+
+        def hold():
+            beside.append(reader.get_root(sv["b"]))
+            with RootLock(reader, np.array([reader.get_root(sv["c"])])) as lock:
+                with pytest.raises(exceptions.LockingError, match="not lock the trees"):
+                    lock.hold(np.array(beside))
+
+        while_written(monkeypatch, cg.client, hold)
+        made = self._split(cg, sv["a"], sv["b"])
+        assert beside[0] in made.new_root_ids
+        with RootLock(reader, np.array([reader.get_root(sv["c"])])) as lock:
+            lock.hold(np.array(beside))
+
+    @pytest.mark.timeout(60)
+    def test_a_tree_whose_edit_logged_nothing_is_not_whole(self, graph):
+        """The root it replaced is locked for good by an operation with no log row."""
+        cg, _, sv = graph
+        former = serializers.serialize_uint64(cg.get_root(sv["a"]))
+        made = self._split(cg, sv["a"], sv["b"]).new_root_ids
+        assert are_whole(cg, made).all()
+        lock = {attributes.Concurrency.IndefiniteLock: _ANOTHER_EDIT}
+        cg.client.write([cg.client.mutate_row(former, lock)])
+        assert not are_whole(cg, made).any()
 
     @pytest.mark.timeout(60)
     def test_a_last_write_that_fails_reads_as_one_not_ended(self, graph, monkeypatch):
