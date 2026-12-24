@@ -1261,9 +1261,16 @@ def handle_root_timestamps(table_id, is_binary, latest: bool = False):
 ### OPERATION DETAILS ------------------------------------------------------------
 
 
-def operation_details(table_id):
-    from pychunkedgraph.export.operation_logs import parse_attr
+def _log_cell(attr, val) -> tuple:
+    """A log row's column and value as JSON takes them; `attr` can be a name already."""
+    if isinstance(val, attributes.OperationLogs.StatusCodes):
+        val = val.value
+    elif isinstance(val, np.ndarray):
+        val = val.tolist()
+    return getattr(attr, "key", attr), val
 
+
+def operation_details(table_id):
     current_app.table_id = table_id
     user_id = str(g.auth_user.get("id", current_app.user_id))
     operation_ids = json.loads(request.args.get("operation_ids", "[]"))
@@ -1275,7 +1282,7 @@ def operation_details(table_id):
     for k, v in log_rows.items():
         details = {}
         for _k, _v in v.items():
-            _k, _v = parse_attr(_k, _v)
+            _k, _v = _log_cell(_k, _v)
             try:
                 details[_k.decode("utf-8")] = _v
             except AttributeError:
