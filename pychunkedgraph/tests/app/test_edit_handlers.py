@@ -114,6 +114,22 @@ def test_a_merge_whose_lock_fails_leaves_the_copy_s_own_client(
     assert copies[0].client is cg.client
 
 
+@pytest.mark.timeout(60)
+def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch):
+    """Its columns by name, an array as a list and the status as a number."""
+    cg, svs = _two_objects(gen_graph)
+    made = cg.add_edges("first", svs, affinities=[0.3])
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    asked = {"operation_ids": json.dumps([int(made.operation_id)])}
+    with app.test_request_context(query_string=asked):
+        g.auth_user = {"id": "anyone"}
+        ((operation_id, log),) = common.operation_details("test").items()
+    assert operation_id == made.operation_id and log["user"] == "first"
+    assert log["operation_status"] == 0
+    assert log["roots"] == made.new_root_ids.tolist()
+    assert log["added_edges"] == [svs.tolist()]
+
+
 @pytest.fixture
 def server(monkeypatch) -> tuple[Flask, io.StringIO]:
     """An app that logs as the server's does, its merge route calling the handler, and
