@@ -3,8 +3,11 @@ root check through the edit; and what they do with an object whose last edit's p
 in its write, as the handlers of a click do."""
 
 import copy
+import io
 import json
+import logging
 import pickle
+import re
 from datetime import timedelta
 
 import numpy as np
@@ -12,7 +15,9 @@ import pytest
 from flask import Flask, g
 from kvdbclient import read_scope
 
-from ...app import app_utils
+from ... import get_logger
+from ...app import app_utils, configure_app
+from ...app import common as app_common
 from ...app.segmentation import common
 from ...graph import ChunkedGraph, exceptions
 from ...graph.edits import locks, unfinished
@@ -111,10 +116,6 @@ def test_a_merge_whose_lock_fails_leaves_the_copy_s_own_client(
     assert copies[0].client is cg.client
 
 
-class _Gone(BaseException):
-    """The process is gone, so no code of its edit runs on."""
-
-
 @pytest.mark.timeout(60)
 def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch):
     """Its columns by name, an array as a list and the status as a number."""
@@ -129,6 +130,141 @@ def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch)
     assert log["operation_status"] == 0
     assert log["roots"] == made.new_root_ids.tolist()
     assert log["added_edges"] == [svs.tolist()]
+
+
+@pytest.fixture
+def server(monkeypatch) -> tuple[Flask, io.StringIO]:
+    """An app that logs as the server's does, its merge route calling the handler, and
+    what it prints."""
+    loggers = [logging.getLogger(n) for n in ("pychunkedgraph", "pychunkedgraph.app")]
+    for one in (*loggers, logging.getLogger()):
+        monkeypatch.setattr(one, "handlers", [])
+    for one in loggers:
+        monkeypatch.setattr(one, "propagate", one.propagate)
+        monkeypatch.setattr(one, "level", one.level)
+    server, printed = Flask("pychunkedgraph.app"), io.StringIO()
+    configure_app(server)
+    server.logger.setLevel(logging.INFO)
+    for handler in (*loggers[0].handlers, *loggers[1].handlers):
+        handler.setStream(printed)
+    server.before_request(app_common.before_request)
+    server.before_request(lambda: setattr(g, "auth_user", {"id": 7}))
+    server.register_error_handler(
+        exceptions.ChunkedGraphAPIError, app_common.api_exception
+    )
+    server.register_error_handler(Exception, app_common.unhandled_exception)
+    server.add_url_rule(
+        "/merge", "merge", lambda: str(common.handle_merge("test")), methods=["POST"]
+    )
+    return server, printed
+
+
+def _asked(server, query: str, nodes: list[list[int]]) -> tuple[int, str, str]:
+    """A merge request's status and message, and the one line the server prints of it."""
+    app, printed = server
+    printed.seek(0)
+    printed.truncate()
+    answer = app.test_client().post(f"/merge{query}", json=nodes)
+    (line,) = printed.getvalue().splitlines()
+    return answer.status_code, answer.get_json()["message"], line
+
+
+@pytest.mark.timeout(60)
+def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
+    """Its table, ID and type, its objects' roots before and after it, and its time."""
+    cg, svs = _two_objects(gen_graph)
+    _handled(monkeypatch, cg, svs)
+    app, printed = server
+
+    def merge() -> None:
+        nodes = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
+        assert app.test_client().post("/merge", json=nodes).status_code == 200
+
+    ends = {"source_ids": svs[0], "sink_ids": svs[1]}
+    edits = {
+        "merge": merge,
+        "split": lambda: cg.remove_edges("anyone", mincut=False, **ends),
+        "undo": lambda: cg.undo_operation("anyone", np.uint64(2)),
+        "redo": lambda: cg.redo_operation("anyone", np.uint64(2)),
+    }
+    for operation_id, (kind, edit) in enumerate(edits.items(), 1):
+        before = set(map(str, cg.get_roots(svs)))
+        printed.seek(0)
+        printed.truncate()
+        edit()
+        (line,) = printed.getvalue().splitlines()
+        *named, old, _, new, took = line.partition("] ")[2].split()
+        assert named == [cg.graph_id, str(operation_id), kind]
+        assert set(old.split(",")) == before
+        assert set(new.split(",")) == set(map(str, cg.get_roots(svs)))
+        assert re.fullmatch(r"\d+\.\d\ds", took)
+
+
+@pytest.mark.timeout(60)
+def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch):
+    """
+    Refused for what it asks, or for a lock another holds: who asked, what and why, with
+    no trace. Any other failure: one JSON record, with its trace. The answers stay.
+    """
+    cg, svs = _two_objects(gen_graph)
+    _handled(monkeypatch, cg, svs)
+    apart = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
+    status, told, line = _asked(server, "?chebyshev_distance=0", apart)
+    assert status == 400 and told.startswith("[400]: Chebyshev distance")
+    assert "/merge refused in " in line and "s: Chebyshev distance" in line
+    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+
+    status, _, line = _asked(server, "", [])
+    record = json.loads(line)
+    assert status == record["response_code"] == 500 and record["severity"] == "ERROR"
+    assert record["traceback"][0].startswith("Traceback (most recent call last)")
+
+    def refused(lock):
+        raise exceptions.LockingError("Could not acquire root lock")
+
+    monkeypatch.setattr(locks.RootLock, "__enter__", refused)
+    status, told, line = _asked(server, "", apart)
+    assert status == 500 and told == "[500]: Could not acquire root lock"
+    assert "/merge refused in " in line and "s: Could not acquire root lock | " in line
+    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+
+
+def test_a_record_is_printed_once(server):
+    """The app logger's own as JSON, one of a logger under it or beside it as text."""
+    app, printed = server
+    app.logger.error("own")
+    get_logger("pychunkedgraph.app.segmentation.common").error("under")
+    get_logger("pychunkedgraph.graph.operation").error("beside")
+    own, under, beside = printed.getvalue().splitlines()
+    assert json.loads(own)["message"] == "own"
+    assert under.endswith("] under") and beside.endswith("] beside")
+
+
+@pytest.mark.timeout(60)
+def test_the_log_alone_says_what_failed_in_finishing_a_dead_edit(
+    server, dead, monkeypatch
+):
+    """Whoever asks for the next edit is told that an earlier one is unfinished, not that
+    another one is at work."""
+    app, printed = server
+    cg, svs, died = dead
+    monkeypatch.setattr(common, "MessagingClient", lambda: 1 / 0)
+    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
+    nodes = _clicks(monkeypatch, app, cg, svs)
+    printed.truncate(0)
+    answer = app.test_client().post("/merge", json=nodes)
+    assert answer.status_code == 500
+    told = f"Earlier edit {died} is unfinished"
+    assert answer.get_json()["message"] == f"[500]: {told}"
+    assert "ZeroDivisionError" not in answer.text
+    logged = printed.getvalue()
+    assert logged.count("/merge refused in ") == logged.count(told) == 1
+    assert logged.count("ZeroDivisionError: division by zero") == 1
+
+
+class _Gone(BaseException):
+    """The process is gone, so no code of its edit runs on."""
 
 
 @pytest.fixture

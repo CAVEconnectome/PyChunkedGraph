@@ -68,13 +68,13 @@ class _Finishing(NamedTuple):
     landed: np.ndarray
 
 
-def _log_edit_done(result, op_type, elapsed):
-    new_roots = list(map(int, np.asarray(result.new_root_ids).tolist()))
-    old_roots = list(map(int, np.asarray(result.old_root_ids).tolist()))
-    logger.note(
-        f"<{result.operation_id}> {op_type} done "
-        f"new_roots={new_roots} old_roots={old_roots} elapsed={elapsed:.2f}s"
-    )
+def _log_edit_done(edit: "GraphEditOperation", result, elapsed: float) -> None:
+    """One line: the edit's table, ID and type, its roots before and after, its time."""
+    kind = type(edit).__name__.removesuffix("Operation").lower()
+    old = ",".join(map(str, result.old_root_ids))
+    new = ",".join(map(str, result.new_root_ids))
+    named = f"{edit.cg.graph_id} {result.operation_id} {kind}"
+    logger.note(f"{named} {old} -> {new} {elapsed:.2f}s")
 
 
 class GraphEditOperation(ABC):
@@ -878,8 +878,6 @@ class GraphEditOperation(ABC):
         handler's when one is open, so the roots `_update_root_ids` reads are read once
         for every run and round of the edit.
         """
-        is_merge = isinstance(self, MergeOperation)
-        op_type = "merge" if is_merge else "split"
         self.parent_ts = parent_ts
         t_edit_start = time.time()
         with request_scope(self.cg):
@@ -942,7 +940,7 @@ class GraphEditOperation(ABC):
                     affected_records,
                     root_ids,
                 )
-                _log_edit_done(result, op_type, time.time() - t_edit_start)
+                _log_edit_done(self, result, time.time() - t_edit_start)
                 return result
 
     def _write(
