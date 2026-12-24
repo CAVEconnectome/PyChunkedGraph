@@ -157,7 +157,7 @@
 - The two never overlap: the gate of a round counts in `repair_ms` alone.
 - An edit whose repair starts and then finds the damage not sure has a `repair_ms` too, the time that judging took.
 - A log query over these cells gives their percentiles over all edits.
-- An edit request slower than 3 s also keeps a timeline, which splits both: `gate` into `gate_tree`, `gate_judge` and `gate_writes`, with what ran beside the rebuild in `gate_ahead`, under it; and `repair` into `repair_judge` and `repair_rebuild`, a round's `gate` under its rebuild.
+- An edit request slower than 3 s, unless it was refused its locks, also keeps a timeline, which splits both: `gate` into `gate_tree`, `gate_judge` and `gate_writes`, with what ran beside the rebuild in `gate_ahead`, under it; and `repair` into `repair_judge` and `repair_rebuild`, a round's `gate` under its rebuild.
 
 ### What does turning them off do
 - `PCG_EDIT_GATE_ENABLED` set to `0`, `false`, `no` or `off` turns off both; unset, empty, or any other value leaves both on, and a value it does not know warns.
