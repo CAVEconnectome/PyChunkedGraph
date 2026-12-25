@@ -1211,16 +1211,13 @@ class ChunkedGraph:
         return get_proofread_root_ids(self, start_time, end_time)
 
     def get_earliest_timestamp(self):
-        from datetime import timedelta
-
-        for op_id in range(100):
-            _log, timestamp = self.client.read_log_entry(op_id)
-            if timestamp is not None:
-                return timestamp - timedelta(milliseconds=500)
-            if _log:
-                return self.client.read_node(
-                    op_id, properties=attributes.OperationLogs.Status
-                )[-1].timestamp
+        """Half a second before the first edit or, with none yet, the end of the ingest."""
+        logs = self.client.read_log_entries(np.arange(100, dtype=np.uint64)).values()
+        if logs:
+            # Of the first by time, not by number: an edit that waited for its turn is made
+            # after others that were asked later.
+            first = min(log["timestamp"] for log in logs)
+            return first - datetime.timedelta(milliseconds=500)
         # no ops: the ingest-completion boundary stamped during the root-layer build
         stamped = self.meta.custom_data.get("earliest_ts")
         if stamped is not None:
