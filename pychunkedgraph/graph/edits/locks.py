@@ -1,10 +1,10 @@
 import hashlib
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Sequence, Union
+from typing import Callable, Iterable, Sequence, Union
 from collections import defaultdict
 
 import numpy as np
+from kvdbclient.base import LOCK_WORKERS, fan_out
 
 from pychunkedgraph import get_logger
 
@@ -19,6 +19,18 @@ logger = get_logger(__name__)
 
 #: How many times a root is asked for, its row or its lock, and the seconds between.
 _ROOT_TRIES, _ROOT_WAIT_S = 7, 0.5
+
+
+def each(
+    call: Callable[..., object], asked: Iterable[object], operation_id: np.uint64
+) -> None:
+    """`call`, one that takes a lock or lets it go, in the name of `operation_id` for each
+    of `asked`, roots or rows, several at once. One that raised is logged alone and can
+    have gone through: what holds is for the rows to tell."""
+    calls = [(one, operation_id) for one in asked]
+    for outcome in fan_out(call, calls, LOCK_WORKERS):
+        if outcome.error is not None:
+            logger.warning(f"A lock was not reached: {outcome.error}")
 
 
 def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
@@ -165,19 +177,7 @@ class RootLock:
         if is_dry_run():
             return
         if self.lock_acquired:
-            max_workers = min(8, max(1, len(self.locked_root_ids)))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                unlock_futures = [
-                    executor.submit(
-                        self.cg.client.unlock_root, root_id, self.operation_id
-                    )
-                    for root_id in self.locked_root_ids
-                ]
-                for future in as_completed(unlock_futures):
-                    try:
-                        future.result()
-                    except Exception as e:
-                        logger.warning(f"Failed to unlock root: {e}")
+            each(self.cg.client.unlock_root, self.locked_root_ids, self.operation_id)
 
 
 class IndefiniteRootLock:
@@ -255,67 +255,93 @@ class IndefiniteRootLock:
             # silent corruption slip into further edits.
             return
         if self.acquired:
-            max_workers = min(8, max(1, len(self.root_ids)))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                unlock_futures = [
-                    executor.submit(
-                        self.cg.client.unlock_indefinitely_locked_root,
-                        root_id,
-                        self.operation_id,
-                    )
-                    for root_id in self.root_ids
-                ]
-                for future in as_completed(unlock_futures):
-                    try:
-                        future.result()
-                    except Exception as e:
-                        logger.warning(f"Failed to unlock root: {e}")
+            unlock = self.cg.client.unlock_indefinitely_locked_root
+            each(unlock, self.root_ids, self.operation_id)
 
 
-def _downsample_block_lock_row_key(block_coord) -> bytes:
-    """Row key for one pyramid_block's downsample lock cell.
-
-    Hash-prefixed so spatially-clustered block coords — common when a
-    team edits the same region — scatter across bigtable tablets instead
-    of piling up in one lexicographic range, which would hot-spot a
-    single tablet under concurrent load.
-
-    26 bytes total:
-      - 2-byte blake2b hash of the packed coord (tablet distribution).
-      - 24 bytes of packed coord (big-endian uint64 per axis).
-    uint64 per axis tracks the existing node-id width and puts no cap on
-    the block grid. The full coord in the key guarantees uniqueness even
-    if two coords share the 2-byte hash prefix.
+def _scattered(packed: bytes) -> bytes:
     """
-    bx, by, bz = (int(c) for c in block_coord)
-    packed = (
-        bx.to_bytes(8, "big", signed=False)
-        + by.to_bytes(8, "big", signed=False)
-        + bz.to_bytes(8, "big", signed=False)
-    )
+    The key of the lock row of what `packed` names: a 2-byte blake2b hash, then `packed`.
+    Blocks or chunks that lie close, common when a team edits one region, scatter by it
+    across bigtable tablets instead of piling up in one lexicographic range, which would
+    hot-spot a single tablet under concurrent load. `packed`, whole in the key, keeps it
+    unique where two share the hash.
+    """
     return hashlib.blake2b(packed, digest_size=2).digest() + packed
 
 
-class DownsampleBlockLock:
-    """Lock a set of pyramid_blocks for the lifetime of a downsample task.
+def _downsample_block_lock_row_key(block_coord) -> bytes:
+    """Row key for one pyramid_block's downsample lock cell, 26 bytes: its coordinates,
+    `_scattered`, a big-endian uint64 per axis, which puts no cap on the block grid."""
+    return _scattered(b"".join(int(c).to_bytes(8, "big") for c in block_coord))
 
-    The downsample worker holds one across read → tinybrain → write for
-    every block it touches. All-or-nothing: on partial acquisition we
-    release what we got and retry with backoff; on repeated failure we
-    raise so the pubsub message ends up un-acked and redelivered.
 
-    Uses `cg.client.lock_by_row_key` with hash-prefixed row keys — the
-    generic row-key lock primitive in kvdbclient — so these rows never
-    collide with node-id-keyed root locks even though both use the same
-    `Concurrency.Lock` column.
+def _l2_chunk_lock_row_key(chunk_id) -> bytes:
+    """Row key for one L2 chunk's spatial lock cell, 10 bytes: its ID, `_scattered`, which
+    holds its layer and its coordinates."""
+    return _scattered(int(chunk_id).to_bytes(8, "big"))
+
+
+class _RowLocks:
+    """
+    Locks on rows of their own, `cg.client`'s generic ones by row key, in the name of one
+    operation: all of them or none. They share their columns with the root locks, and the
+    row key tells them apart. Each is asked for in an order every worker keeps, which
+    reduces contention between workers whose rows overlap.
     """
 
-    __slots__ = ["cg", "block_coords", "operation_id", "acquired_keys"]
+    __slots__ = ["cg", "operation_id", "acquired_keys"]
 
     # Retry budget for partial-acquire failures. Each attempt releases
     # anything it got in the previous pass, then re-acquires from scratch.
     _MAX_ACQUIRE_ATTEMPTS = 7
     _ACQUIRE_BACKOFF_BASE_SEC = 0.5
+
+    def __init__(self, cg, operation_id: np.uint64) -> None:
+        self.cg = cg
+        self.operation_id = np.uint64(operation_id)
+        self.acquired_keys: list = []
+
+    def _calls(self) -> tuple[Callable[..., bool], Callable[..., bool]]:
+        """The client's calls that take one lock and let it go."""
+        return self.cg.client.lock_by_row_key, self.cg.client.unlock_by_row_key
+
+    def _acquire(self, keys: Iterable[bytes]) -> bool:
+        """Whether every one of `keys` could be locked; none is held where one was not."""
+        lock, _ = self._calls()
+        for key in keys:
+            if not lock(key, self.operation_id):
+                self._release_acquired()
+                return False
+            self.acquired_keys.append(key)
+        return True
+
+    def _acquire_in_time(self, keys: list[bytes], named: str) -> None:
+        """`_acquire`, with backoff while another holds one; `named` says of what the
+        `LockingError` that ends the attempts is."""
+        for attempt in range(self._MAX_ACQUIRE_ATTEMPTS):
+            if self._acquire(keys):
+                return
+            time.sleep(self._ACQUIRE_BACKOFF_BASE_SEC * (2**attempt))
+        raise exceptions.LockingError(
+            f"Could not acquire {named} after {self._MAX_ACQUIRE_ATTEMPTS} attempts"
+        )
+
+    def _release_acquired(self) -> None:
+        _, unlock = self._calls()
+        each(unlock, self.acquired_keys, self.operation_id)
+        self.acquired_keys = []
+
+
+class DownsampleBlockLock(_RowLocks):
+    """Lock a set of pyramid_blocks for the lifetime of a downsample task.
+
+    The downsample worker holds one across read → tinybrain → write for
+    every block it touches; where it cannot, it raises so the pubsub message
+    ends up un-acked and redelivered.
+    """
+
+    __slots__ = ["block_coords"]
 
     def __init__(
         self,
@@ -323,115 +349,27 @@ class DownsampleBlockLock:
         block_coords: Sequence,
         operation_id: np.uint64,
     ) -> None:
-        self.cg = cg
-        # Sort so every `__enter__` uses a consistent acquisition order
-        # across workers — reduces contention between workers whose block
-        # sets overlap. Sort is on the coord tuple (not the hashed row
-        # key) so the order is stable and debuggable.
+        super().__init__(cg, operation_id)
+        # Sorted by the coord tuple, not the hashed row key, so the order is
+        # stable and debuggable.
         self.block_coords = sorted(
             (int(bx), int(by), int(bz)) for bx, by, bz in block_coords
         )
-        self.operation_id = np.uint64(operation_id)
-        self.acquired_keys: list = []
 
     def __enter__(self):
-        for attempt in range(self._MAX_ACQUIRE_ATTEMPTS):
-            self.acquired_keys = []
-            all_ok = True
-            for coord in self.block_coords:
-                row_key = _downsample_block_lock_row_key(coord)
-                if self.cg.client.lock_by_row_key(row_key, self.operation_id):
-                    self.acquired_keys.append(row_key)
-                else:
-                    all_ok = False
-                    break
-            if all_ok:
-                return self
-            self._release_acquired()
-            time.sleep(self._ACQUIRE_BACKOFF_BASE_SEC * (2**attempt))
-        raise exceptions.LockingError(
-            f"Could not acquire downsample block locks for coords "
-            f"{self.block_coords} after {self._MAX_ACQUIRE_ATTEMPTS} attempts"
-        )
+        keys = [_downsample_block_lock_row_key(coord) for coord in self.block_coords]
+        named = f"downsample block locks for coords {self.block_coords}"
+        self._acquire_in_time(keys, named)
+        return self
 
     def __exit__(self, exception_type, exception_value, traceback):
         self._release_acquired()
 
-    def _release_acquired(self):
-        if not self.acquired_keys:
-            return
-        max_workers = min(8, max(1, len(self.acquired_keys)))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    self.cg.client.unlock_by_row_key, key, self.operation_id
-                )
-                for key in self.acquired_keys
-            ]
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    logger.warning(f"Failed to unlock downsample block: {e}")
-        self.acquired_keys = []
 
-    def renew(self) -> bool:
-        """Extend expiry on every held lock. Returns False if any failed."""
-        ok = True
-        for key in self.acquired_keys:
-            if not self.cg.client.renew_lock_by_row_key(key, self.operation_id):
-                logger.warning(f"Failed to renew downsample block lock {key!r}")
-                ok = False
-        return ok
+class _ChunkLocks(_RowLocks):
+    """Locks on the rows of L2 chunks."""
 
-
-def _l2_chunk_lock_row_key(chunk_id) -> bytes:
-    """Row key for one L2 chunk's spatial lock cell.
-
-    Hash-prefixed so spatially-clustered chunk IDs scatter across
-    bigtable tablets instead of piling up in one lexicographic range,
-    which would hot-spot a single tablet under concurrent load.
-
-    10 bytes total:
-      - 2-byte blake2b hash of the chunk_id (tablet distribution).
-      - 8 bytes of big-endian uint64 chunk_id.
-    chunk_id already encodes layer+xyz in its bits, so the full key is
-    unique per L2 chunk.
-    """
-    packed = int(chunk_id).to_bytes(8, "big", signed=False)
-    return hashlib.blake2b(packed, digest_size=2).digest() + packed
-
-
-class L2ChunkLock:
-    """Lock a set of L2 chunks to serialize SV splits that touch them.
-
-    Closes the cross-root spatial race: two SV splits on overlapping L2
-    chunks but distinct roots acquire disjoint root-lock sets and would
-    otherwise race on seg state. This lock is held across the
-    `split_supervoxel` loop (seg write + SV-level hierarchy row write)
-    so the pair commits atomically.
-
-    All-or-nothing: on partial acquisition we release what we got and
-    retry with backoff; on repeated failure we raise `LockingError`.
-
-    Uses `cg.client.lock_by_row_key` — the generic row-key lock in
-    kvdbclient — with a row-key namespace distinct from root and
-    downsample block locks (all three share `attributes.Concurrency.Lock`
-    under the hood; the row key disambiguates).
-    """
-
-    __slots__ = [
-        "cg",
-        "chunk_ids",
-        "operation_id",
-        "privileged_mode",
-        "acquired_keys",
-    ]
-
-    # Retry budget for partial-acquire failures. Each attempt releases
-    # anything it got in the previous pass, then re-acquires from scratch.
-    _MAX_ACQUIRE_ATTEMPTS = 7
-    _ACQUIRE_BACKOFF_BASE_SEC = 0.5
+    __slots__ = ["chunk_ids", "privileged_mode"]
 
     def __init__(
         self,
@@ -441,88 +379,55 @@ class L2ChunkLock:
         *,
         privileged_mode: bool = False,
     ) -> None:
-        self.cg = cg
-        # Sort so every `__enter__` uses a consistent acquisition order
-        # across workers — reduces contention when overlapping lock sets
-        # would otherwise race AB/BA.
+        super().__init__(cg, operation_id)
         self.chunk_ids = sorted(int(c) for c in chunk_ids)
-        self.operation_id = np.uint64(operation_id)
         self.privileged_mode = privileged_mode
-        self.acquired_keys: list = []
+
+    @property
+    def keys(self) -> list[bytes]:
+        return [_l2_chunk_lock_row_key(chunk_id) for chunk_id in self.chunk_ids]
+
+
+class L2ChunkLock(_ChunkLocks):
+    """Lock a set of L2 chunks to serialize SV splits that touch them.
+
+    Closes the cross-root spatial race: two SV splits on overlapping L2
+    chunks but distinct roots acquire disjoint root-lock sets and would
+    otherwise race on seg state. This lock is held across the
+    `split_supervoxel` loop (seg write + SV-level hierarchy row write)
+    so the pair commits atomically.
+    """
+
+    __slots__ = []
+
+    def _calls(self):
+        # `_with_indefinite`: the temporal acquire must also refuse if the
+        # indefinite column is set. Closes the crash-recovery race — a worker
+        # that died holding `IndefiniteL2ChunkLock` leaves the indefinite
+        # cell set, and the next op must see it rather than silently racing
+        # into partial state.
+        client = self.cg.client
+        return client.lock_by_row_key_with_indefinite, client.unlock_by_row_key
 
     def __enter__(self):
-        if is_dry_run():
-            return self
-        if self.privileged_mode:
-            # Replay path: the crashed op's `IndefiniteL2ChunkLock` cells
-            # are still set on these chunks (that's what's blocking new
-            # ops), and `lock_by_row_key_with_indefinite` would refuse.
-            # Mirror `RootLock`/`IndefiniteRootLock`'s privileged escape
-            # hatch — skip temporal acquire, the indefinite cells are
-            # our de-facto lock and they'll be released by the inner
-            # `IndefiniteL2ChunkLock(privileged_mode=True)` on exit.
-            return self
-        for attempt in range(self._MAX_ACQUIRE_ATTEMPTS):
-            self.acquired_keys = []
-            all_ok = True
-            for chunk_id in self.chunk_ids:
-                row_key = _l2_chunk_lock_row_key(chunk_id)
-                # `_with_indefinite`: the temporal acquire must also
-                # refuse if the indefinite column is set. Closes the
-                # crash-recovery race — a worker that died holding
-                # `IndefiniteL2ChunkLock` leaves the indefinite cell
-                # set, and the next op must see it rather than silently
-                # racing into partial state.
-                if self.cg.client.lock_by_row_key_with_indefinite(
-                    row_key, self.operation_id
-                ):
-                    self.acquired_keys.append(row_key)
-                else:
-                    all_ok = False
-                    break
-            if all_ok:
-                return self
-            self._release_acquired()
-            time.sleep(self._ACQUIRE_BACKOFF_BASE_SEC * (2**attempt))
-        raise exceptions.LockingError(
-            f"Could not acquire L2 chunk locks for chunks {self.chunk_ids} "
-            f"after {self._MAX_ACQUIRE_ATTEMPTS} attempts"
-        )
+        # Replay path: the crashed op's `IndefiniteL2ChunkLock` cells are
+        # still set on these chunks (that's what's blocking new ops), and
+        # the acquire would refuse. Mirror `RootLock`/`IndefiniteRootLock`'s
+        # privileged escape hatch — skip temporal acquire, the indefinite
+        # cells are our de-facto lock and they'll be released by the inner
+        # `IndefiniteL2ChunkLock(privileged_mode=True)` on exit.
+        if not is_dry_run() and not self.privileged_mode:
+            named = f"L2 chunk locks for chunks {self.chunk_ids}"
+            self._acquire_in_time(self.keys, named)
+        return self
 
     def __exit__(self, exception_type, exception_value, traceback):
         if is_dry_run():
             return
         self._release_acquired()
 
-    def _release_acquired(self):
-        if not self.acquired_keys:
-            return
-        max_workers = min(8, max(1, len(self.acquired_keys)))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    self.cg.client.unlock_by_row_key, key, self.operation_id
-                )
-                for key in self.acquired_keys
-            ]
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    logger.warning(f"Failed to unlock L2 chunk: {e}")
-        self.acquired_keys = []
 
-    def renew(self) -> bool:
-        """Extend expiry on every held lock. Returns False if any failed."""
-        ok = True
-        for key in self.acquired_keys:
-            if not self.cg.client.renew_lock_by_row_key(key, self.operation_id):
-                logger.warning(f"Failed to renew L2 chunk lock {key!r}")
-                ok = False
-        return ok
-
-
-class IndefiniteL2ChunkLock:
+class IndefiniteL2ChunkLock(_ChunkLocks):
     """Upgrade held-temporal L2 chunk locks to indefinite.
 
     Structurally mirrors `IndefiniteRootLock`: acquired inside the
@@ -549,21 +454,12 @@ class IndefiniteL2ChunkLock:
     and does not re-write the op-log scope column.
     """
 
-    __slots__ = ["cg", "chunk_ids", "operation_id", "privileged_mode", "acquired_keys"]
+    __slots__ = []
 
-    def __init__(
-        self,
-        cg,
-        chunk_ids: Sequence[int],
-        operation_id: np.uint64,
-        *,
-        privileged_mode: bool = False,
-    ) -> None:
-        self.cg = cg
-        self.chunk_ids = sorted(int(c) for c in chunk_ids)
-        self.operation_id = np.uint64(operation_id)
-        self.privileged_mode = privileged_mode
-        self.acquired_keys: list = []
+    def _calls(self):
+        client = self.cg.client
+        unlock = client.unlock_indefinitely_locked_by_row_key
+        return client.lock_by_row_key_indefinitely, unlock
 
     def __enter__(self):
         if is_dry_run():
@@ -573,23 +469,19 @@ class IndefiniteL2ChunkLock:
             # under this op_id. Populate acquired_keys so __exit__'s
             # value-matched release deletes them after the replay writes
             # succeed.
-            self.acquired_keys = [_l2_chunk_lock_row_key(c) for c in self.chunk_ids]
+            self.acquired_keys = self.keys
             return self
-        for chunk_id in self.chunk_ids:
-            row_key = _l2_chunk_lock_row_key(chunk_id)
-            if not self.cg.client.lock_by_row_key_indefinitely(
-                row_key, self.operation_id
-            ):
-                # Partial acquire: release what we got and fail. No
-                # retry — an indefinite cell belongs to a currently-
-                # running or crashed op and won't clear on its own.
-                self._release_acquired()
-                raise exceptions.LockingError(
-                    f"Could not upgrade L2 chunk {chunk_id} to indefinite lock "
-                    f"(another op holds it)"
-                )
-            self.acquired_keys.append(row_key)
-        self._write_scope_to_op_log()
+        if not self._acquire(self.keys):
+            # No retry — an indefinite cell belongs to a currently-
+            # running or crashed op and won't clear on its own.
+            raise exceptions.LockingError(
+                f"Could not upgrade L2 chunks {self.chunk_ids} to indefinite locks "
+                f"(another op holds one)"
+            )
+        # A worker crash after this point leaves both the per-chunk
+        # indefinite cells AND this field set, so recovery can locate the
+        # partial-write region without a bigtable scan.
+        self._log_scope(self.chunk_ids)
         return self
 
     def __exit__(self, exception_type, exception_value, traceback):
@@ -605,17 +497,13 @@ class IndefiniteL2ChunkLock:
         self._release_acquired()
         self._clear_scope_on_op_log()
 
-    def _write_scope_to_op_log(self):
-        """Record the chunk scope on the op-log row before seg/bigtable
-        writes begin. A worker crash after this point leaves both the
-        per-chunk indefinite cells AND this field set, so recovery can
-        locate the partial-write region without a bigtable scan.
-        """
+    def _log_scope(self, chunk_ids: Sequence[int]) -> None:
+        """Have the op-log row name `chunk_ids` as the scope."""
+        chunk_ids = np.array(chunk_ids, dtype=np.uint64)
         row_key = serializers.serialize_uint64(self.operation_id)
-        scope = np.asarray(self.chunk_ids, dtype=np.uint64)
         entry = self.cg.client.mutate_row(
             row_key,
-            {attributes.OperationLogs.L2ChunkLockScope: scope},
+            {attributes.OperationLogs.L2ChunkLockScope: chunk_ids},
         )
         self.cg.client.write([entry])
 
@@ -627,32 +515,6 @@ class IndefiniteL2ChunkLock:
         logged but don't propagate.
         """
         try:
-            row_key = serializers.serialize_uint64(self.operation_id)
-            empty = np.array([], dtype=np.uint64)
-            entry = self.cg.client.mutate_row(
-                row_key,
-                {attributes.OperationLogs.L2ChunkLockScope: empty},
-            )
-            self.cg.client.write([entry])
+            self._log_scope([])
         except Exception as e:
             logger.warning(f"Failed to clear L2ChunkLockScope on op-log row: {e}")
-
-    def _release_acquired(self):
-        if not self.acquired_keys:
-            return
-        max_workers = min(8, max(1, len(self.acquired_keys)))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    self.cg.client.unlock_indefinitely_locked_by_row_key,
-                    key,
-                    self.operation_id,
-                )
-                for key in self.acquired_keys
-            ]
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    logger.warning(f"Failed to unlock indefinite L2 chunk: {e}")
-        self.acquired_keys = []

@@ -15,12 +15,7 @@ from unittest.mock import MagicMock, patch
 from pychunkedgraph.graph import ocdbt as ocdbt_mod
 from pychunkedgraph.graph.meta import ChunkedGraphMeta, GraphConfig, DataSource
 
-SCALE_META_BASE = {
-    "encoding": "compressed_segmentation",
-    "compressed_segmentation_block_size": [8, 8, 8],
-    "chunk_size": [32, 32, 32],
-}
-MULTISCALE_META = {"type": "segmentation", "data_type": "uint64", "num_channels": 1}
+from .conftest import MULTISCALE_META, SCALE_META_BASE
 
 
 def _make_mock_src(num_scales=2):
@@ -140,71 +135,25 @@ class TestModeDownsample:
 
 
 class TestCopyWsChunk:
-    def test_basic_copy(self):
-
-        mock_source = MagicMock()
-        mock_destination = MagicMock()
-
-        # Simulate source read
-        data = np.ones((64, 64, 64), dtype=np.uint64)
-        mock_source.__getitem__ = MagicMock(
-            return_value=MagicMock(
-                read=MagicMock(
-                    return_value=MagicMock(result=MagicMock(return_value=data))
-                )
-            )
-        )
-        mock_destination.__getitem__ = MagicMock(
-            return_value=MagicMock(
-                write=MagicMock(
-                    return_value=MagicMock(result=MagicMock(return_value=None))
-                )
-            )
-        )
-
-        voxel_bounds = np.array([[0, 256], [0, 256], [0, 256]])
+    @pytest.mark.parametrize(
+        "coords, end, box",
+        [([0, 0, 0], 256, (0, 64)), ([3, 0, 0], 224, (192, 224))],
+        ids=["whole", "clipped by the volume's end"],
+    )
+    def test_it_writes_the_box_it_read(self, coords, end, box):
+        source, destination = MagicMock(), MagicMock()
         ocdbt_mod.copy_ws_chunk(
-            mock_source,
-            mock_destination,
+            source,
+            destination,
             chunk_size=(64, 64, 64),
-            coords=[0, 0, 0],
-            voxel_bounds=voxel_bounds,
+            coords=coords,
+            voxel_bounds=np.array([[0, end], [0, 256], [0, 256]]),
         )
-        # Should have read from source and written to destination
-        mock_source.__getitem__.assert_called_once()
-        mock_destination.__getitem__.assert_called_once()
-
-    def test_boundary_clipping(self):
-
-        mock_source = MagicMock()
-        mock_destination = MagicMock()
-
-        data = np.ones((32, 64, 64), dtype=np.uint64)
-        mock_source.__getitem__ = MagicMock(
-            return_value=MagicMock(
-                read=MagicMock(
-                    return_value=MagicMock(result=MagicMock(return_value=data))
-                )
-            )
-        )
-        mock_destination.__getitem__ = MagicMock(
-            return_value=MagicMock(
-                write=MagicMock(
-                    return_value=MagicMock(result=MagicMock(return_value=None))
-                )
-            )
-        )
-
-        # Volume ends at 224 in x, so last chunk (192-256) is clipped to (192-224)
-        voxel_bounds = np.array([[0, 224], [0, 256], [0, 256]])
-        ocdbt_mod.copy_ws_chunk(
-            mock_source,
-            mock_destination,
-            chunk_size=(64, 64, 64),
-            coords=[3, 0, 0],
-            voxel_bounds=voxel_bounds,
-        )
-        mock_source.__getitem__.assert_called_once()
+        key = (slice(*box), slice(0, 64), slice(0, 64))
+        source.__getitem__.assert_called_once_with(key)
+        destination.__getitem__.assert_called_once_with(key)
+        read = source[key].read().result()
+        destination[key].write.assert_called_once_with(read)
 
 
 # --------------------------------------------------------------------------
@@ -215,86 +164,6 @@ class TestCopyWsChunk:
 # skipped scales). These use an actual local file-backed OCDBT to exercise
 # the full read/write cycle end-to-end.
 # --------------------------------------------------------------------------
-
-
-@pytest.fixture
-def local_ocdbt():
-    """Shared OCDBT test environment.
-
-    Creates a local 3-scale precomputed base OCDBT (factors 2,2,1 per
-    level) and exposes helpers for fork-based tests. Every OCDBT test
-    that needs real storage uses this fixture — no duplicated tmpdir
-    scaffolding.
-
-    Yields:
-        tmpdir: on-disk workspace (cleaned up on teardown).
-        ws: `file://{tmpdir}` URL — what `build_cg_ocdbt_spec` expects.
-        base: base OCDBT kvstore URL.
-        scales: 3 precomputed handles on the base (multi-scale tests).
-        resolutions: per-scale [x,y,z] resolution arrays.
-        make_fork(graph_id, *, scale_index=0, pinned_at=None): opens a
-            precomputed handle through a fork of the base. Creates the
-            fork on first call per `graph_id` and reuses it thereafter;
-            repeated calls with the same id never re-copy the manifest
-            (which would clobber fork writes).
-    """
-    tmpdir = tempfile.mkdtemp()
-    ws = f"file://{tmpdir}"
-    base = f"{ws}/ocdbt/base"
-
-    def _mk_scale(size, resolution, *, include_mm):
-        # Match OcdbtConfig defaults so forks (which always use them) don't
-        # trip the "Configuration mismatch on max_inline_value_bytes" check.
-        spec = {
-            "driver": "neuroglancer_precomputed",
-            "kvstore": {
-                "driver": "ocdbt",
-                "base": base,
-                "config": ocdbt_mod.OcdbtConfig().ts_config(),
-            },
-            "scale_metadata": {
-                "size": size,
-                "resolution": resolution,
-                **SCALE_META_BASE,
-            },
-        }
-        if include_mm:
-            spec["multiscale_metadata"] = MULTISCALE_META
-        return ts.open(spec, create=True).result()
-
-    scales = [
-        _mk_scale([64, 64, 32], [4, 4, 40], include_mm=True),
-        _mk_scale([32, 32, 32], [8, 8, 40], include_mm=False),
-        _mk_scale([16, 16, 32], [16, 16, 40], include_mm=False),
-    ]
-    resolutions = [[4, 4, 40], [8, 8, 40], [16, 16, 40]]
-
-    _created_forks = set()
-
-    def make_fork(graph_id, *, scale_index=0, pinned_at=None):
-        if graph_id not in _created_forks:
-            ocdbt_mod.fork_base_manifest(ws, graph_id)
-            _created_forks.add(graph_id)
-        spec = ocdbt_mod.build_cg_ocdbt_spec(
-            ws, graph_id, ocdbt_mod.OcdbtConfig(), pinned_at=pinned_at
-        )
-        return ts.open(
-            {
-                "driver": "neuroglancer_precomputed",
-                "kvstore": spec,
-                "scale_index": scale_index,
-            }
-        ).result()
-
-    yield {
-        "tmpdir": tmpdir,
-        "ws": ws,
-        "base": base,
-        "scales": scales,
-        "resolutions": resolutions,
-        "make_fork": make_fork,
-    }
-    shutil.rmtree(tmpdir)
 
 
 class TestPropagateToCoarserScales:

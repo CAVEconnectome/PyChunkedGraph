@@ -3,12 +3,12 @@
 import os
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 
 import pytest
 
 from pychunkedgraph.io import store as io_store
+from pychunkedgraph.tests.helpers import forked
 
 
 class TestKeptStore:
@@ -18,22 +18,6 @@ class TestKeptStore:
         kept.write("one", b"1").result()
         assert io_store.kept_store(folder) is kept
         assert (tmp_path / "one").read_bytes() == b"1"
-
-
-def _forked(child) -> int:
-    """Fork, run `child` in the child, and answer the child's wait status; the child
-    exits with what `child` answers, or 4 when it raises anything else."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:
-        code = 4
-        try:
-            code = child()
-        finally:
-            os._exit(code)  # pylint: disable=protected-access
-    _, status = os.waitpid(pid, 0)
-    return status
 
 
 class TestForkedChild:
@@ -53,7 +37,7 @@ class TestForkedChild:
                 return 0 if "forked" in str(err) else 2
             return 3
 
-        status = _forked(child)
+        _, status = os.waitpid(forked(child), 0)
         assert os.WIFEXITED(status), f"the child died of signal {os.WTERMSIG(status)}"
         assert os.WEXITSTATUS(status) == 0
         assert io_store.kept_store(parent_s).read("x").result().value == b"parent"

@@ -5,7 +5,6 @@ import logging
 import os
 import tempfile
 import time
-import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +14,7 @@ from pychunkedgraph.io import edge_cache
 from pychunkedgraph.io import store as io_store
 from pychunkedgraph.io.edge_cache import EdgeFileCache
 from pychunkedgraph.io.edges import ChunkEdgesMemo, get_chunk_edges
+from pychunkedgraph.tests.helpers import forked
 
 # `edges_dir` is the fixture the tests below are handed.
 from .test_io_edges import (  # noqa: F401 pylint: disable=unused-import
@@ -78,20 +78,6 @@ def asked(monkeypatch) -> list[str]:
         io_store, "kept_store", lambda folder: Counting(kept_store(folder))
     )
     return names
-
-
-def _fork(work) -> int:
-    """Fork a child that runs `work` and exits with what it answers, 4 if it raises."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:
-        code = 4
-        try:
-            code = work()
-        finally:
-            os._exit(code)  # pylint: disable=protected-access
-    return pid
 
 
 class TestAHit:
@@ -332,7 +318,7 @@ class TestTwoProcesses:
                 cache.put(FOLDER, "f", blob)
             return 0
 
-        pids = [_fork(lambda blob=blob: putting(blob)) for blob in blobs]
+        pids = [forked(lambda blob=blob: putting(blob)) for blob in blobs]
         statuses, reads = {}, set()
         while len(statuses) < len(pids):
             reads.add(cache.get(FOLDER, "f"))

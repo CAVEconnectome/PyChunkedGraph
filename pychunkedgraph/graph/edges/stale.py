@@ -23,7 +23,7 @@ from pychunkedgraph.graph import types
 from ..cache import new_nodes
 from ..chunks.hierarchy import get_chunk_coords_over
 from ..utils import find_sorted, get_parents_at_timestamp, parents_by_time
-from .utils import active_pairs, cx_rows, edge_file_pairs, in2d
+from .utils import active_pairs, cx_rows, edge_file_pairs, flat, in2d
 
 logger = get_logger(__name__)
 
@@ -305,9 +305,7 @@ def _lie_over(
         down = (above > low[places]) & (coords == over).all(axis=1) & ~found[places]
         places, nodes = places[down], nodes[down]
         lists = _children(cg, np.unique(nodes)) if nodes.size else {}
-        lists = [lists[node] for node in nodes]
-        places = np.repeat(places, [len(one) for one in lists])
-        nodes = np.concatenate([types.empty_1d, *lists]).astype(basetypes.NODE_ID)
+        nodes, places = flat([lists[node] for node in nodes], places)
     return found
 
 
@@ -337,12 +335,9 @@ def _holding(
         held = [one[cg.get_chunk_layers(one) == 2] for one in held]
     # Each held node, and beside it the place in `asked` it is held for.
     every = np.arange(len(asked), dtype=basetypes.NODE_ID)
-    places = np.repeat(every, [len(one) for one in held])
-    held = np.concatenate([types.empty_1d, *held]).astype(basetypes.NODE_ID)
+    held, places = flat(held, every)
     first = np.array([one[0] for one in sought], dtype=basetypes.NODE_ID)
-    sought = np.column_stack(
-        (np.repeat(every, [len(one) for one in sought]), np.concatenate(sought))
-    )
+    sought = np.column_stack(flat(sought, every)[::-1])
     return _lie_over(cg, held, places, first, sought)
 
 

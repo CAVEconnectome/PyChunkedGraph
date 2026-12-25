@@ -1,10 +1,15 @@
+"""The locks an edit takes: on roots, on chunks and on downsample blocks."""
+
 import re
 import threading
-import time
+from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 from time import sleep
+from typing import NamedTuple
+from unittest.mock import MagicMock
 
+import networkx as nx
 import numpy as np
 import pytest
 
@@ -15,9 +20,15 @@ from ..helpers import (
     make_cg_with_row_key_lock_registry,
 )
 from ...graph import attributes, exceptions
+from ...graph.chunkedgraph import ChunkedGraph
+from ...graph.edits import locks
 from ...graph.edits.locks import (
+    DownsampleBlockLock,
     IndefiniteL2ChunkLock,
+    IndefiniteRootLock,
     L2ChunkLock,
+    RootLock,
+    _downsample_block_lock_row_key,
     _l2_chunk_lock_row_key,
 )
 from ...graph.edits.unfinished import DEAD_AFTER
@@ -31,9 +42,34 @@ def test_no_request_outlives_the_time_after_which_its_edit_counts_as_dead():
     assert timedelta(seconds=int(limit[1])) <= DEAD_AFTER
 
 
+class Asked(NamedTuple):
+    """One root, and two operations that ask for its lock."""
+
+    cg: ChunkedGraph
+    sv: dict[str, np.uint64]
+    root: np.uint64
+    one: np.uint64
+    other: np.uint64
+
+    def lock(
+        self, operation: np.uint64, for_good: bool = False, **tries
+    ) -> list[np.uint64]:
+        """The roots the client locks for `operation`, by those that replaced the root;
+        none when it is refused."""
+        client, later = self.cg.client, get_future_root_ids(self.cg, self.root)
+        ask = client.lock_roots_indefinitely if for_good else client.lock_roots
+        locked, roots, *_ = ask(
+            root_ids=[self.root],
+            operation_id=operation,
+            future_root_ids_d={self.root: later},
+            **tries,
+        )
+        return list(roots) if locked else []
+
+
 class TestGraphLocks:
-    @pytest.mark.timeout(30)
-    def test_lock_unlock(self, gen_graph):
+    @pytest.fixture
+    def asked(self, gen_graph) -> Asked:
         """
         No connection between 1, 2 and 3
         ┌─────┬─────┐
@@ -41,917 +77,288 @@ class TestGraphLocks:
         │  1  │  3  │
         │  2  │     │
         └─────┴─────┘
-
-        (1) Try lock (opid = 1)
-        (2) Try lock (opid = 2)
-        (3) Try unlock (opid = 1)
-        (4) Try lock (opid = 2)
         """
-
         cg, sv = build_graph(
             gen_graph,
             n_layers=3,
             supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
         )
-
-        operation_id_1 = cg.id_client.create_operation_id()
-        root_id = cg.get_root(sv["a1"])
-
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        operation_id_2 = cg.id_client.create_operation_id()
-        assert not cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        assert cg.client.unlock_root(root_id=root_id, operation_id=operation_id_1)
-
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
+        one, other = (cg.id_client.create_operation_id() for _ in range(2))
+        return Asked(cg, sv, cg.get_root(sv["a1"]), one, other)
 
     @pytest.mark.timeout(30)
-    def test_lock_expiration(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
-
-        (1) Try lock (opid = 1)
-        (2) Try lock (opid = 2)
-        (3) Try lock (opid = 2) with retries
-        """
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=3,
-            supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
-        )
-
-        operation_id_1 = cg.id_client.create_operation_id()
-        root_id = cg.get_root(sv["a1"])
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        operation_id_2 = cg.id_client.create_operation_id()
-        assert not cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        sleep(cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
-
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-            max_tries=10,
-            waittime_s=0.5,
-        )[0]
+    def test_a_root_is_one_operation_s_until_it_lets_go(self, asked):
+        assert asked.lock(asked.one) == [asked.root]
+        assert not asked.lock(asked.other)
+        assert asked.cg.client.unlock_root(asked.root, asked.one)
+        assert asked.lock(asked.other)
 
     @pytest.mark.timeout(30)
-    def test_lock_renew(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
-
-        (1) Try lock (opid = 1)
-        (2) Try lock (opid = 2)
-        (3) Try lock (opid = 2) with retries
-        """
-
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=3,
-            supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
-        )
-
-        operation_id_1 = cg.id_client.create_operation_id()
-        root_id = cg.get_root(sv["a1"])
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        assert cg.client.renew_locks(root_ids=[root_id], operation_id=operation_id_1)
+    def test_a_lock_not_renewed_runs_out(self, asked):
+        assert asked.lock(asked.one) and not asked.lock(asked.other)
+        assert asked.cg.client.renew_locks([asked.root], asked.one)
+        sleep(asked.cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
+        assert asked.lock(asked.other, max_tries=10, waittime_s=0.5)
 
     @pytest.mark.timeout(30)
-    def test_lock_merge_lock_old_id(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
-
-        (1) Merge (includes lock opid 1)
-        (2) Try lock opid 2 --> should be successful and return new root id
-        """
-
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=3,
-            supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
-        )
-
-        root_id = cg.get_root(sv["a1"])
-
-        new_root_ids = cg.add_edges(
-            "Chuck Norris",
-            [sv["a1"], sv["a2"]],
-            affinities=1.0,
-        ).new_root_ids
-
-        assert new_root_ids is not None
-
-        operation_id_2 = cg.id_client.create_operation_id()
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-        success, new_root_id = cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-            max_tries=10,
-            waittime_s=0.5,
-        )
-
-        assert success
-        assert new_root_ids[0] == new_root_id
+    def test_the_root_that_replaced_the_one_asked_is_locked(self, asked):
+        pair = [asked.sv["a1"], asked.sv["a2"]]
+        made = asked.cg.add_edges("Chuck Norris", pair, affinities=1.0)
+        locked = asked.lock(asked.other, max_tries=10, waittime_s=0.5)
+        assert locked == made.new_root_ids.tolist()
 
     @pytest.mark.timeout(30)
-    def test_indefinite_lock(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
+    @pytest.mark.parametrize("held_before", [False, True])
+    def test_a_lock_for_good_holds_until_it_is_let_go(self, asked, held_before):
+        """Also past the end of the lock that runs out, where its operation has both."""
+        if held_before:
+            assert asked.lock(asked.one)
+        assert asked.lock(asked.one, for_good=True)
+        if held_before:
+            sleep(asked.cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
+        assert not asked.lock(asked.other)
+        client = asked.cg.client
+        assert client.unlock_indefinitely_locked_root(asked.root, asked.one)
+        assert asked.lock(asked.other)
 
-        (1) Try indefinite lock (opid = 1), get indefinite lock
-        (2) Try normal lock (opid = 2), doesn't get the normal lock
-        (3) Try unlock indefinite lock (opid = 1), should unlock indefinite lock
-        (4) Try lock (opid = 2), should get the normal lock
-        """
 
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=3,
-            supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
+_ROOT, _LATER, _OPERATION = (np.uint64(one) for one in (100, 101, 10))
+
+
+def _root_lock(cg, **named) -> RootLock:
+    return RootLock(cg, [_ROOT], **{"operation_id": _OPERATION, **named})
+
+
+def _indefinite_root_lock(cg, **named) -> IndefiniteRootLock:
+    later = {"future_root_ids_d": defaultdict(list)}
+    return IndefiniteRootLock(cg, _OPERATION, [_ROOT], **{**later, **named})
+
+
+class TestRootLocks:
+    """What the two root locks ask of the client, which is a stand-in."""
+
+    @pytest.fixture
+    def cg(self) -> MagicMock:
+        """One root with its row, which replaced none, which none replaced or holds. The
+        client locks it and, as if it had been replaced, another."""
+        cg = MagicMock()
+        cg.id_client.create_operation_id.return_value = np.uint64(42)
+        cg.client.lock_roots.return_value = True, [_ROOT, _LATER]
+        cg.client.lock_roots_indefinitely.return_value = True, [_ROOT, _LATER], []
+        cg.client.renew_locks.return_value = True
+        whole = {_ROOT: {attributes.Hierarchy.Child: [MagicMock()]}}
+        cg.client.read_nodes.side_effect = lambda node_ids, properties: (
+            whole if isinstance(properties, list) else {}
         )
+        return cg
 
-        operation_id_1 = cg.id_client.create_operation_id()
-        root_id = cg.get_root(sv["a1"])
+    @pytest.fixture(params=["until it runs out", "for good"])
+    def kind(self, request, cg):
+        """How one is made, and the client's calls that take it and let it go."""
+        client = cg.client
+        if request.param == "for good":
+            unlock = client.unlock_indefinitely_locked_root
+            return _indefinite_root_lock, client.lock_roots_indefinitely, unlock
+        return _root_lock, client.lock_roots, client.unlock_root
 
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-        assert cg.client.lock_roots_indefinitely(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
+    def test_each_root_locked_is_let_go(self, cg, kind, monkeypatch):
+        """Also after one that could not be, which is logged alone."""
+        make, _, unlock = kind
+        warned = []
+        monkeypatch.setattr(locks.logger, "warning", warned.append)
+        for raised in (None, RuntimeError("unlock failed")):
+            unlock.reset_mock(side_effect=True)
+            unlock.side_effect = raised
+            with make(cg):
+                unlock.assert_not_called()
+            asked = sorted(call.args for call in unlock.call_args_list)
+            assert asked == [(_ROOT, _OPERATION), (_LATER, _OPERATION)]
+        assert len(warned) == 2 and all("unlock failed" in one for one in warned)
 
-        operation_id_2 = cg.id_client.create_operation_id()
-        assert not cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
+    def test_with_privileged_mode_none_is_asked_for(self, cg, kind):
+        make, lock, unlock = kind
+        with make(cg, privileged_mode=True):
+            pass
+        for call in (lock, unlock, cg.client.renew_locks):
+            call.assert_not_called()
 
-        assert cg.client.unlock_indefinitely_locked_root(
-            root_id=root_id, operation_id=operation_id_1
-        )
+    def test_a_refused_lock_raises_and_lets_go_of_none(self, cg, kind):
+        make, lock, unlock = kind
+        lock.return_value = False, [], [_ROOT]
+        if make is _root_lock:
+            lock.return_value = False, []
+        refused = "Could not acquire root lock|have been locked indefinitely"
+        with pytest.raises(exceptions.LockingError, match=refused):
+            with make(cg):
+                raise AssertionError("it is held")
+        one = make(cg)
+        one.__exit__(None, None, None)
+        unlock.assert_not_called()
 
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
+    def test_a_root_lock_draws_its_operation_s_id_where_it_is_given_none(self, cg):
+        with _root_lock(cg, operation_id=None) as lock:
+            assert lock.operation_id == 42 and lock.lock_acquired
+            assert lock.locked_root_ids == [_ROOT, _LATER]
 
-    @pytest.mark.timeout(30)
-    def test_indefinite_lock_with_normal_lock_expiration(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
-
-        (1) Try normal lock (opid = 1), get normal lock
-        (2) Try indefinite lock (opid = 1), get indefinite lock
-        (3) Wait until normal lock expires
-        (4) Try normal lock (opid = 2), doesn't get the normal lock
-        (5) Try unlock indefinite lock (opid = 1), should unlock indefinite lock
-        (6) Try lock (opid = 2), should get the normal lock
-        """
-
-        # 1. TODO renew lock test when getting indefinite lock
-        cg, sv = build_graph(
-            gen_graph,
-            n_layers=3,
-            supervoxels={"a1": SV(seg=1), "a2": SV(seg=2), "b1": SV(x=1, seg=1)},
-        )
-
-        operation_id_1 = cg.id_client.create_operation_id()
-        root_id = cg.get_root(sv["a1"])
-
-        future_root_ids_d = {root_id: get_future_root_ids(cg, root_id)}
-
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        assert cg.client.lock_roots_indefinitely(
-            root_ids=[root_id],
-            operation_id=operation_id_1,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        sleep(cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
-
-        operation_id_2 = cg.id_client.create_operation_id()
-        assert not cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-        assert cg.client.unlock_indefinitely_locked_root(
-            root_id=root_id, operation_id=operation_id_1
-        )
-
-        assert cg.client.lock_roots(
-            root_ids=[root_id],
-            operation_id=operation_id_2,
-            future_root_ids_d=future_root_ids_d,
-        )[0]
-
-
-# =====================================================================
-# Pure unit tests (no BigTable emulator needed)
-# =====================================================================
-from unittest.mock import MagicMock, patch
-from collections import defaultdict
-import networkx as nx
-
-from ...graph.edits.locks import RootLock, IndefiniteRootLock
-from ...graph.exceptions import LockingError
-
-
-def _make_mock_cg():
-    """Create a mock ChunkedGraph object with the methods needed by locks."""
-    cg = MagicMock()
-    cg.id_client.create_operation_id.return_value = np.uint64(42)
-    cg.client.lock_roots.return_value = (True, [np.uint64(100)])
-    cg.client.unlock_root.return_value = None
-    cg.client.renew_locks.return_value = True
-    cg.client.lock_roots_indefinitely.return_value = (
-        True,
-        [np.uint64(100)],
-        [],
-    )
-    cg.client.unlock_indefinitely_locked_root.return_value = None
-    cg.get_node_timestamps.return_value = [MagicMock()]
-    # One root with its row, which replaced none, which none replaced or holds.
-    whole = {np.uint64(100): {attributes.Hierarchy.Child: [MagicMock()]}}
-    cg.client.read_nodes.side_effect = lambda node_ids, properties: (
-        whole if isinstance(properties, list) else {}
-    )
-    return cg
-
-
-class TestRootLockPrivilegedMode:
-    def test_rootlock_privileged_mode(self):
-        """privileged_mode=True should skip locking entirely and return self."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        op_id = np.uint64(999)
-
-        lock = RootLock(cg, root_ids, operation_id=op_id, privileged_mode=True)
-        result = lock.__enter__()
-
-        assert result is lock
-        assert lock.lock_acquired is False
-        cg.client.lock_roots.assert_not_called()
-
-    def test_rootlock_privileged_mode_exit_no_unlock(self):
-        """When privileged and lock was never acquired, __exit__ should not unlock."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        op_id = np.uint64(999)
-
-        lock = RootLock(cg, root_ids, operation_id=op_id, privileged_mode=True)
-        lock.__enter__()
-        lock.__exit__(None, None, None)
-
-        cg.client.unlock_root.assert_not_called()
-
-
-class TestRootLockCreatesOperationId:
-    def test_rootlock_creates_operation_id(self):
-        """When operation_id is None, __enter__ should create one via cg.id_client."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            lock = RootLock(cg, root_ids, operation_id=None)
-            lock.__enter__()
-
-        cg.id_client.create_operation_id.assert_called_once()
-        assert lock.operation_id == np.uint64(42)
-
-
-class TestRootLockAcquired:
-    def test_rootlock_lock_acquired(self):
-        """When lock_roots returns (True, [...]), lock_acquired should be True."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        locked = [np.uint64(100), np.uint64(101)]
-        cg.client.lock_roots.return_value = (True, locked)
-
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
-            result = lock.__enter__()
-
-        assert lock.lock_acquired is True
-        assert lock.locked_root_ids == locked
-        assert result is lock
-
-
-class TestRootLockFailed:
-    def test_rootlock_lock_failed(self):
-        """When lock_roots returns (False, []), should raise LockingError."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        cg.client.lock_roots.return_value = (False, [])
-
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
-            with pytest.raises(LockingError, match="Could not acquire root lock"):
-                lock.__enter__()
-
-
-class TestRootLockExitUnlocks:
-    def test_rootlock_exit_unlocks(self):
-        """When lock_acquired=True, __exit__ should call unlock_root for each locked_root_id."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        locked = [np.uint64(100), np.uint64(101)]
-        cg.client.lock_roots.return_value = (True, locked)
-
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
-            lock.__enter__()
-
-        lock.__exit__(None, None, None)
-
-        assert cg.client.unlock_root.call_count == 2
-        actual_calls = cg.client.unlock_root.call_args_list
-        called_root_ids = {c[0][0] for c in actual_calls}
-        assert called_root_ids == {np.uint64(100), np.uint64(101)}
-        for c in actual_calls:
-            assert c[0][1] == np.uint64(10)
-
-    def test_rootlock_exit_no_unlock_when_not_acquired(self):
-        """When lock_acquired=False, __exit__ should not call unlock_root."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-
-        lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
-        lock.__exit__(None, None, None)
-
-        cg.client.unlock_root.assert_not_called()
-
-    def test_rootlock_exit_handles_unlock_exception(self):
-        """When unlock_root raises, __exit__ should log warning and not re-raise."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        locked = [np.uint64(100)]
-        cg.client.lock_roots.return_value = (True, locked)
-        cg.client.unlock_root.side_effect = RuntimeError("unlock failed")
-
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            lock = RootLock(cg, root_ids, operation_id=np.uint64(10))
-            lock.__enter__()
-
-        # Should not raise even though unlock_root raises
-        lock.__exit__(None, None, None)
-
-
-class TestIndefiniteRootLockPrivilegedMode:
-    def test_indefiniterootlock_privileged_mode(self):
-        """privileged_mode=True should skip locking and return self."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        op_id = np.uint64(999)
-
-        lock = IndefiniteRootLock(cg, op_id, root_ids, privileged_mode=True)
-        result = lock.__enter__()
-
-        assert result is lock
-        assert lock.acquired is False
-        cg.client.renew_locks.assert_not_called()
+    def test_no_lock_for_good_where_the_other_ran_out(self, cg):
+        cg.client.renew_locks.return_value = False
+        with pytest.raises(exceptions.LockingError, match="Could not renew locks"):
+            with _indefinite_root_lock(cg):
+                raise AssertionError("it is held")
         cg.client.lock_roots_indefinitely.assert_not_called()
 
+    def test_a_lock_for_good_finds_the_successors_it_is_not_given(
+        self, cg, monkeypatch
+    ):
+        later = nx.DiGraph([(_ROOT, np.uint64(200)), (_ROOT, np.uint64(300))])
+        monkeypatch.setattr(locks, "lineage_graph", lambda *_, **__: later)
+        with _indefinite_root_lock(cg, future_root_ids_d=None) as lock:
+            assert lock.future_root_ids_d[_ROOT].tolist() == [200, 300]
 
-class TestIndefiniteRootLockRenewFails:
-    def test_indefiniterootlock_renew_fails(self):
-        """When renew_locks returns False, should raise LockingError."""
-        cg = _make_mock_cg()
-        cg.client.renew_locks.return_value = False
-        root_ids = np.array([np.uint64(100)])
-        op_id = np.uint64(10)
-
-        lock = IndefiniteRootLock(
-            cg, op_id, root_ids, future_root_ids_d=defaultdict(list)
-        )
-        with pytest.raises(LockingError, match="Could not renew locks"):
-            lock.__enter__()
-
-
-class TestIndefiniteRootLockSuccess:
-    def test_indefiniterootlock_lock_success(self):
-        """When lock_roots_indefinitely returns (True, [...], []), acquired should be True."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        locked = [np.uint64(100)]
-        cg.client.lock_roots_indefinitely.return_value = (True, locked, [])
-
-        lock = IndefiniteRootLock(
-            cg,
-            np.uint64(10),
-            root_ids,
-            future_root_ids_d=defaultdict(list),
-        )
-        result = lock.__enter__()
-
-        assert lock.acquired is True
-        assert result is lock
-        assert list(lock.root_ids) == locked
-
-
-class TestIndefiniteRootLockFail:
-    def test_indefiniterootlock_lock_fail(self):
-        """When lock_roots_indefinitely returns (False, [], [...]), should raise LockingError."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        failed = [np.uint64(100)]
-        cg.client.lock_roots_indefinitely.return_value = (False, [], failed)
-
-        lock = IndefiniteRootLock(
-            cg,
-            np.uint64(10),
-            root_ids,
-            future_root_ids_d=defaultdict(list),
-        )
-        with pytest.raises(LockingError, match="have been locked indefinitely"):
-            lock.__enter__()
-
-
-class TestIndefiniteRootLockExitUnlocks:
-    def test_indefiniterootlock_exit_unlocks(self):
-        """When acquired=True, __exit__ should call unlock_indefinitely_locked_root."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100), np.uint64(101)])
-        cg.client.lock_roots_indefinitely.return_value = (
-            True,
-            [np.uint64(100), np.uint64(101)],
-            [],
-        )
-
-        lock = IndefiniteRootLock(
-            cg,
-            np.uint64(10),
-            root_ids,
-            future_root_ids_d=defaultdict(list),
-        )
-        lock.__enter__()
-        lock.__exit__(None, None, None)
-
-        assert cg.client.unlock_indefinitely_locked_root.call_count == 2
-        actual_calls = cg.client.unlock_indefinitely_locked_root.call_args_list
-        called_root_ids = {c[0][0] for c in actual_calls}
-        assert called_root_ids == {np.uint64(100), np.uint64(101)}
-        for c in actual_calls:
-            assert c[0][1] == np.uint64(10)
-
-    def test_indefiniterootlock_exit_no_unlock_when_not_acquired(self):
-        """When acquired=False, __exit__ should not unlock."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        lock = IndefiniteRootLock(cg, np.uint64(10), root_ids)
-        lock.__exit__(None, None, None)
-        cg.client.unlock_indefinitely_locked_root.assert_not_called()
-
-    def test_indefiniterootlock_exit_handles_exception(self):
-        """When unlock_indefinitely_locked_root raises, should not re-raise."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        cg.client.lock_roots_indefinitely.return_value = (
-            True,
-            [np.uint64(100)],
-            [],
-        )
-        cg.client.unlock_indefinitely_locked_root.side_effect = RuntimeError("fail")
-
-        lock = IndefiniteRootLock(
-            cg,
-            np.uint64(10),
-            root_ids,
-            future_root_ids_d=defaultdict(list),
-        )
-        lock.__enter__()
-        # Should not raise
-        lock.__exit__(None, None, None)
-
-    def test_indefiniterootlock_exit_holds_on_exception_path(self):
-        """When `__exit__` is called with a propagating exception, cells
-        stay held — partial bigtable hierarchy writes may have landed
-        and further ops must refuse until operator recovery runs.
-        """
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100), np.uint64(101)])
-        cg.client.lock_roots_indefinitely.return_value = (
-            True,
-            list(root_ids),
-            [],
-        )
-
-        lock = IndefiniteRootLock(
-            cg,
-            np.uint64(10),
-            root_ids,
-            future_root_ids_d=defaultdict(list),
-        )
-        lock.__enter__()
-        lock.__exit__(ValueError, ValueError("boom"), None)
-
+    def test_a_write_that_fails_keeps_its_lock_for_good(self, cg):
+        """Some of its rows may be in, so no edit goes on before one finishes it."""
+        with pytest.raises(ValueError, match="boom"):
+            with _indefinite_root_lock(cg):
+                raise ValueError("boom")
         cg.client.unlock_indefinitely_locked_root.assert_not_called()
 
 
-class TestIndefiniteRootLockComputesFutureRootIds:
-    def test_indefiniterootlock_computes_future_root_ids(self):
-        """When future_root_ids_d is None, should compute from lineage_graph."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        cg.client.lock_roots_indefinitely.return_value = (
-            True,
-            [np.uint64(100)],
-            [],
-        )
-
-        mock_lgraph = nx.DiGraph()
-        mock_lgraph.add_edge(np.uint64(100), np.uint64(200))
-        mock_lgraph.add_edge(np.uint64(100), np.uint64(300))
-
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_lgraph
-        ):
-            lock = IndefiniteRootLock(
-                cg,
-                np.uint64(10),
-                root_ids,
-                future_root_ids_d=None,
-            )
-            lock.__enter__()
-
-        assert lock.future_root_ids_d is not None
-        descendants = lock.future_root_ids_d[np.uint64(100)]
-        assert set(descendants) == {np.uint64(200), np.uint64(300)}
+#: The row locks: their kind, the row's key, its length, and three of what each locks.
+_ROW_LOCKS = {
+    "chunks": (L2ChunkLock, _l2_chunk_lock_row_key, 10, [1, 2, 5]),
+    "blocks": (
+        DownsampleBlockLock,
+        _downsample_block_lock_row_key,
+        26,
+        [(0, 0, 0), (1, 0, 0), (5, 5, 5)],
+    ),
+}
 
 
-class TestRootLockContextManager:
-    def test_rootlock_as_context_manager(self):
-        """Test using RootLock with the `with` statement."""
-        cg = _make_mock_cg()
-        root_ids = np.array([np.uint64(100)])
-        locked = [np.uint64(100)]
-        cg.client.lock_roots.return_value = (True, locked)
+class TestRowLocks:
+    """The chunk lock of a supervoxel split and the block lock of a downsample."""
 
-        mock_graph = nx.DiGraph()
-        mock_graph.add_node(np.uint64(100))
+    @pytest.fixture(params=list(_ROW_LOCKS))
+    def kind(self, request, monkeypatch):
+        kind, *rest = _ROW_LOCKS[request.param]
+        monkeypatch.setattr(kind, "_ACQUIRE_BACKOFF_BASE_SEC", 0.01)
+        return kind, *rest
 
-        with patch(
-            "pychunkedgraph.graph.edits.locks.lineage_graph", return_value=mock_graph
-        ):
-            with RootLock(cg, root_ids, operation_id=np.uint64(10)) as lock:
-                assert lock.lock_acquired is True
+    @pytest.fixture
+    def registry(self) -> RowKeyLockRegistry:
+        return RowKeyLockRegistry()
 
-        cg.client.unlock_root.assert_called_once()
+    @pytest.fixture
+    def cg(self, registry):
+        return make_cg_with_row_key_lock_registry(registry)
 
+    def test_the_keys_of_rows_that_lie_close_scatter(self, kind):
+        """One for each, the same each time, whose first bytes do not cluster."""
+        _, key, length, (one, *_) = kind
+        near = [at if one == 1 else (at, 0, 0) for at in range(256)]
+        keys = [key(one) for one in near]
+        assert keys == [key(one) for one in near] and len(set(keys)) == 256
+        assert {len(one) for one in keys} == {length}
+        assert len({one[0] for one in keys}) > 128
 
-class TestL2ChunkLockRowKey:
-    def test_length(self):
-        assert len(_l2_chunk_lock_row_key(0)) == 10
-
-    def test_deterministic(self):
-        assert _l2_chunk_lock_row_key(0xDEADBEEF) == _l2_chunk_lock_row_key(0xDEADBEEF)
-
-    def test_distinct_chunks_distinct_keys(self):
-        assert _l2_chunk_lock_row_key(42) != _l2_chunk_lock_row_key(43)
-
-    def test_hash_prefix_scatters(self):
-        """Adjacent chunk IDs should not cluster in one first-byte prefix —
-        that's the whole point of the hash prefix."""
-        prefixes = {_l2_chunk_lock_row_key(i)[0] for i in range(256)}
-        # blake2b over 8 bytes of changing input distributes uniformly.
-        assert len(prefixes) > 128
-
-
-class TestL2ChunkLock:
-    def test_acquire_and_release(self):
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        with L2ChunkLock(cg, [np.uint64(1), np.uint64(2)], np.uint64(42)):
-            assert len(registry._held) == 2
+    def test_locks_that_share_no_row_are_held_at_once(self, kind, registry, cg):
+        lock, key, _, (one, two, other) = kind
+        with lock(cg, [two, one], np.uint64(42)):
+            with lock(cg, [other], np.uint64(43)):
+                held = {key(one): 42, key(two): 42, key(other): 43}
+                assert registry._held == held
         assert registry._held == {}
 
-    def test_non_overlapping_concurrent(self):
-        """Disjoint chunk sets can coexist — no shared row keys."""
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        l1 = L2ChunkLock(cg, [np.uint64(1)], np.uint64(1))
-        l2 = L2ChunkLock(cg, [np.uint64(5)], np.uint64(2))
-        l1.__enter__()
-        l2.__enter__()
-        assert len(registry._held) == 2
-        l1.__exit__(None, None, None)
-        l2.__exit__(None, None, None)
-        assert registry._held == {}
+    def test_one_that_shares_a_row_waits_until_it_is_let_go(self, kind, registry, cg):
+        lock, _, _, (one, two, _) = kind
+        entered, let_go = threading.Event(), threading.Event()
 
-    def test_overlapping_contends(self, monkeypatch):
-        """Two overlapping acquisitions serialize: second blocks until first releases."""
-        monkeypatch.setattr(L2ChunkLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0.05)
+        def second() -> None:
+            with lock(cg, [one, two], np.uint64(2)):
+                assert let_go.is_set()
+                entered.set()
 
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
+        waiting = threading.Thread(target=second)
+        with lock(cg, [two], np.uint64(1)):
+            waiting.start()
+            assert not entered.wait(0.05)
+            let_go.set()
+        waiting.join(timeout=5)
+        assert entered.is_set() and registry._held == {}
 
-        l1 = L2ChunkLock(cg, [np.uint64(7)], np.uint64(1))
-        l1.__enter__()
-
-        second_entered = threading.Event()
-        second_failed = threading.Event()
-
-        def second():
-            lock = L2ChunkLock(cg, [np.uint64(7)], np.uint64(2))
-            try:
-                lock.__enter__()
-                second_entered.set()
-                lock.__exit__(None, None, None)
-            except exceptions.LockingError:
-                second_failed.set()
-
-        t = threading.Thread(target=second)
-        t.start()
-        time.sleep(0.2)
-        assert not second_entered.is_set()
-        l1.__exit__(None, None, None)
-        t.join(timeout=2.0)
-        assert second_entered.is_set()
-        assert not second_failed.is_set()
-        assert registry._held == {}
-
-    def test_partial_acquire_released_on_failure(self, monkeypatch):
-        """If any chunk in the set fails to lock, prior ones are released."""
-        monkeypatch.setattr(L2ChunkLock, "_MAX_ACQUIRE_ATTEMPTS", 2)
-        monkeypatch.setattr(L2ChunkLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0.01)
-
-        registry = RowKeyLockRegistry()
-        registry.lock_by_row_key(_l2_chunk_lock_row_key(np.uint64(2)), np.uint64(99))
-
-        cg = make_cg_with_row_key_lock_registry(registry)
-        lock = L2ChunkLock(cg, [np.uint64(1), np.uint64(2)], np.uint64(1))
-        with pytest.raises(exceptions.LockingError):
-            lock.__enter__()
-        # Only chunk 2 remains held, by the pre-existing holder.
-        assert len(registry._held) == 1
-        assert next(iter(registry._held)) == _l2_chunk_lock_row_key(np.uint64(2))
-
-    def test_privileged_mode_skips_acquire(self, monkeypatch):
-        """Replay path: indefinite cells from the crashed op are still
-        set, so a normal temporal acquire would refuse. Privileged mode
-        bypasses the acquire entirely — the indefinite cells are the
-        de-facto lock and the inner `IndefiniteL2ChunkLock(privileged=True)`
-        releases them on exit.
-        """
-        # The contrast `normal` acquire below is expected to fail; shrink its
-        # backoff so the exhausted retry loop doesn't sleep the full schedule.
-        monkeypatch.setattr(L2ChunkLock, "_MAX_ACQUIRE_ATTEMPTS", 3)
-        monkeypatch.setattr(L2ChunkLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0.01)
-
-        registry = RowKeyLockRegistry()
-        # Crashed op's indefinite cells block a normal temporal acquire.
-        crashed_op = np.uint64(42)
-        for c in (np.uint64(1), np.uint64(2)):
-            registry.lock_by_row_key_indefinitely(_l2_chunk_lock_row_key(c), crashed_op)
-
-        cg = make_cg_with_row_key_lock_registry(registry)
-
-        # Normal acquire refuses because indefinite is held.
-        normal = L2ChunkLock(cg, [np.uint64(1), np.uint64(2)], np.uint64(99))
-        with pytest.raises(exceptions.LockingError):
-            normal.__enter__()
-
-        # Privileged acquire — called from replay with the same op_id as
-        # the crashed op — skips the acquire and returns cleanly.
-        priv = L2ChunkLock(
-            cg, [np.uint64(1), np.uint64(2)], crashed_op, privileged_mode=True
-        )
-        priv.__enter__()
-        priv.__exit__(None, None, None)
-        # Indefinite cells still held (privileged-L2ChunkLock doesn't
-        # touch them — that's IndefiniteL2ChunkLock(privileged=True)'s job).
-        assert len(registry._held_indefinite) == 2
+    def test_all_are_held_or_none(self, kind, registry, cg, monkeypatch):
+        lock, key, _, (one, two, _) = kind
+        monkeypatch.setattr(lock, "_MAX_ACQUIRE_ATTEMPTS", 2)
+        registry.lock_by_row_key(key(two), np.uint64(99))
+        with pytest.raises(exceptions.LockingError, match="after 2 attempts"):
+            with lock(cg, [one, two], np.uint64(1)):
+                raise AssertionError("they are held")
+        assert registry._held == {key(two): 99}
 
 
 class TestIndefiniteL2ChunkLock:
-    """`IndefiniteL2ChunkLock` lifecycle: acquire + scope write on enter,
-    release + scope clear on exit; privileged mode releases pre-existing
-    cells left by a crashed op.
-    """
+    """The chunk locks of a supervoxel split's write: held for good and named in the
+    operation's log row, until the write ends or a later run of a dead one ends it."""
 
-    def _scope_mutate_calls(self, cg):
-        """Extract (row_key, scope_value) from cg.client.mutate_row calls
-        that set `L2ChunkLockScope`. Lets tests assert on what was written."""
-        calls = []
-        for call in cg.client.mutate_row.call_args_list:
-            row_key, val_dict = call[0][:2]
-            if attributes.OperationLogs.L2ChunkLockScope in val_dict:
-                calls.append(
-                    (row_key, val_dict[attributes.OperationLogs.L2ChunkLockScope])
-                )
-        return calls
+    _DIED, _CHUNKS = np.uint64(42), [np.uint64(one) for one in (3, 1, 2)]
 
-    def test_enter_writes_scope_and_acquires_cells(self):
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        chunks = [np.uint64(3), np.uint64(1), np.uint64(2)]
-        op_id = np.uint64(42)
+    @pytest.fixture
+    def registry(self) -> RowKeyLockRegistry:
+        return RowKeyLockRegistry()
 
-        lock = IndefiniteL2ChunkLock(cg, chunks, op_id)
-        lock.__enter__()
-        try:
-            # Every chunk now has an indefinite cell.
-            assert len(registry._held_indefinite) == 3
-            # Scope written to op-log row; value is the sorted chunk list.
-            scope_calls = self._scope_mutate_calls(cg)
-            non_empty = [c for c in scope_calls if len(c[1]) > 0]
-            assert len(non_empty) == 1
-            assert list(non_empty[0][1]) == [1, 2, 3]
-        finally:
-            lock.__exit__(None, None, None)
+    @pytest.fixture
+    def cg(self, registry):
+        return make_cg_with_row_key_lock_registry(registry)
 
-    def test_exit_releases_cells_and_clears_scope(self):
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        chunks = [np.uint64(1), np.uint64(2)]
-        with IndefiniteL2ChunkLock(cg, chunks, np.uint64(42)):
-            pass
-        # Cells released.
+    @staticmethod
+    def _scopes(cg) -> list[list[int]]:
+        """The chunks each write of the log row named."""
+        rows = [call.args[1] for call in cg.client.mutate_row.call_args_list]
+        column = attributes.OperationLogs.L2ChunkLockScope
+        return [row[column].tolist() for row in rows if column in row]
+
+    def _held(self) -> dict[bytes, np.uint64]:
+        return {_l2_chunk_lock_row_key(one): self._DIED for one in self._CHUNKS}
+
+    def test_it_is_held_and_logged_until_the_write_ends(self, registry, cg):
+        with IndefiniteL2ChunkLock(cg, self._CHUNKS, self._DIED):
+            assert registry._held_indefinite == self._held()
+            assert self._scopes(cg) == [[1, 2, 3]]
         assert registry._held_indefinite == {}
-        # Scope cleared: one write of an empty array to L2ChunkLockScope.
-        empty_calls = [c for c in self._scope_mutate_calls(cg) if len(c[1]) == 0]
-        assert len(empty_calls) == 1
+        assert self._scopes(cg) == [[1, 2, 3], []]
 
-    def test_privileged_mode_releases_preexisting(self):
-        """Crashed op left indefinite cells under its op_id; the replay
-        re-enters with privileged_mode=True and the `__exit__` is expected
-        to delete those pre-existing cells (value-matched by op_id).
-        """
-        registry = RowKeyLockRegistry()
-        op_id = np.uint64(42)
-        chunks = [np.uint64(10), np.uint64(20)]
-        for c in chunks:
-            assert registry.lock_by_row_key_indefinitely(
-                _l2_chunk_lock_row_key(c), op_id
-            )
-        assert len(registry._held_indefinite) == 2
+    def test_a_write_that_fails_keeps_both(self, registry, cg):
+        """Some of it may be in, so no split goes on there."""
+        with pytest.raises(ValueError, match="boom"):
+            with IndefiniteL2ChunkLock(cg, self._CHUNKS, self._DIED):
+                raise ValueError("boom")
+        assert registry._held_indefinite == self._held()
+        assert self._scopes(cg) == [[1, 2, 3]]
 
-        cg = make_cg_with_row_key_lock_registry(registry)
-        with IndefiniteL2ChunkLock(cg, chunks, op_id, privileged_mode=True):
-            # Privileged enter skips acquire, so pre-existing cells persist.
-            assert len(registry._held_indefinite) == 2
-            # Privileged mode does not re-write the scope either; only the
-            # clear-on-exit writes `L2ChunkLockScope`.
-            assert self._scope_mutate_calls(cg) == []
-        # Exit released the pre-existing cells.
-        assert registry._held_indefinite == {}
+    def test_one_that_shares_a_chunk_is_refused_with_none_held(self, registry, cg):
+        chunk, *_ = self._CHUNKS
+        with IndefiniteL2ChunkLock(cg, [chunk], self._DIED):
+            with pytest.raises(exceptions.LockingError, match="another op holds one"):
+                with IndefiniteL2ChunkLock(cg, self._CHUNKS, np.uint64(2)):
+                    raise AssertionError("it is held")
+            held = {_l2_chunk_lock_row_key(chunk): self._DIED}
+            assert registry._held_indefinite == held
 
-    def test_double_acquire_fails(self):
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        op_a = np.uint64(1)
-        op_b = np.uint64(2)
-        with IndefiniteL2ChunkLock(cg, [np.uint64(5)], op_a):
-            lock_b = IndefiniteL2ChunkLock(cg, [np.uint64(5)], op_b)
-            with pytest.raises(exceptions.LockingError):
-                lock_b.__enter__()
-            # Op A's cell still held.
-            assert len(registry._held_indefinite) == 1
-
-    def test_replay_nested_privileged_clears_crashed_cells(self):
-        """Replay lock-dance against a crashed op's pre-existing cells.
-
-        Simulates what `MulticutOperation._apply` does during replay:
-        `with L2ChunkLock(privileged=True): with IndefiniteL2ChunkLock(
-        privileged=True): ...`. Both locks must succeed despite indefinite
-        cells being pre-held, and the inner `__exit__` must release them.
-
-        This regresses the bug where `L2ChunkLock` lacked a privileged
-        escape hatch — the temporal acquire would refuse because
-        `lock_by_row_key_with_indefinite` sees the crashed op's
-        indefinite cell.
-        """
-        registry = RowKeyLockRegistry()
-        crashed_op = np.uint64(42)
-        chunks = [np.uint64(1), np.uint64(2), np.uint64(3)]
-        # Seed crashed op's indefinite cells.
-        for c in chunks:
-            registry.lock_by_row_key_indefinitely(_l2_chunk_lock_row_key(c), crashed_op)
-        assert len(registry._held_indefinite) == 3
-
-        cg = make_cg_with_row_key_lock_registry(registry)
-
-        # Replay's exact lock-dance from operation.py _apply.
-        with L2ChunkLock(cg, chunks, crashed_op, privileged_mode=True):
-            with IndefiniteL2ChunkLock(cg, chunks, crashed_op, privileged_mode=True):
-                # Simulated replay writes would happen here; we just
-                # assert the locks entered without raising.
-                pass
-        # Crashed op's cells released.
-        assert registry._held_indefinite == {}
-
-    def test_exit_holds_on_exception_path(self):
-        """When `__exit__` is called with a propagating exception, cells
-        stay held and the op-log scope is NOT cleared — partial OCDBT /
-        bigtable writes may exist and subsequent ops must refuse until
-        operator recovery runs.
-        """
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        chunks = [np.uint64(1), np.uint64(2)]
-        op_id = np.uint64(42)
-
-        lock = IndefiniteL2ChunkLock(cg, chunks, op_id)
-        lock.__enter__()
-        # Enter wrote scope + held cells.
-        assert len(registry._held_indefinite) == 2
-        scope_writes = self._scope_mutate_calls(cg)
-        assert any(len(v) > 0 for _, v in scope_writes)
-
-        # Simulate an exception propagating through the `with` block.
-        lock.__exit__(ValueError, ValueError("boom"), None)
-
-        # Cells still held, scope not cleared (no empty-array mutate).
-        assert len(registry._held_indefinite) == 2
-        empty_writes = [(k, v) for k, v in self._scope_mutate_calls(cg) if len(v) == 0]
-        assert empty_writes == []
+    def test_the_run_that_ends_a_dead_write_holds_what_that_left(
+        self, registry, cg, monkeypatch
+    ):
+        """Those locks refuse every other operation the chunks; its own run enters both
+        locks past them, asks for none, logs nothing more and lets go of them."""
+        monkeypatch.setattr(L2ChunkLock, "_MAX_ACQUIRE_ATTEMPTS", 1)
+        monkeypatch.setattr(L2ChunkLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0)
+        registry._held_indefinite = self._held()
+        with pytest.raises(exceptions.LockingError, match="Could not acquire L2 chunk"):
+            with L2ChunkLock(cg, self._CHUNKS, np.uint64(99)):
+                raise AssertionError("they are held")
+        again = dict(operation_id=self._DIED, privileged_mode=True)
+        with L2ChunkLock(cg, self._CHUNKS, **again):
+            assert registry._held == {}
+            with IndefiniteL2ChunkLock(cg, self._CHUNKS, **again):
+                assert registry._held_indefinite == self._held()
+                assert self._scopes(cg) == []
+            assert registry._held_indefinite == {} and self._scopes(cg) == [[]]

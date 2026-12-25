@@ -11,10 +11,10 @@ import pytest
 
 from ...helpers import write_cell
 from ....graph import attributes, basetypes, get_valid_timestamp
-from ....graph.edits import edits, err_dump
+from ....graph.edits import edits
 from ....graph.edits.repair.check import Asked, judge_stored
 from .test_random_edits import _active, _one_of, _random_graph, _show_stored, _two_parts
-from .test_random_edits import from_disk
+from .test_random_edits import _on_disk, from_disk
 
 _CHILD, _PARENT = attributes.Hierarchy.Child, attributes.Hierarchy.Parent
 _CX = attributes.Connectivity.CrossChunkEdge
@@ -152,13 +152,12 @@ def _damage(cg, rng, root) -> bool:
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("seed", [2, 15, 23])
 def test_random_edits_of_damaged_objects_do_what_was_asked(
-    gen_graph, monkeypatch, seed
+    gen_graph, no_dumps, monkeypatch, seed
 ):
     """
     A merge makes one object of its two. A split leaves no object over both of its sides,
     and whole each part of a side the tree joined before the damage.
     """
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
     rng = np.random.default_rng(seed)
     cg, objects = _random_graph(gen_graph, rng)
     files, ids = cg.mock_edges, np.array(sorted(set.union(*objects)), dtype=np.uint64)
@@ -205,16 +204,11 @@ def test_random_edits_of_damaged_objects_do_what_was_asked(
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("seed", [2, 15])
 def test_random_edits_of_damaged_objects_find_their_pairs_in_edge_files(
-    gen_graph, monkeypatch, from_disk, seed
+    gen_graph, no_dumps, monkeypatch, from_disk, seed
 ):
     """The same repairs through the reader production has: the supervoxel pairs that hold a
     rebuilt node together are in no row, only in the files."""
-    grown = _random_graph
-
-    def on_disk(gen_graph, rng):
-        cg, objects = grown(gen_graph, rng)
-        from_disk(cg)
-        return cg, objects
-
-    monkeypatch.setitem(globals(), "_random_graph", on_disk)
-    test_random_edits_of_damaged_objects_do_what_was_asked(gen_graph, monkeypatch, seed)
+    monkeypatch.setitem(globals(), "_random_graph", _on_disk(from_disk))
+    test_random_edits_of_damaged_objects_do_what_was_asked(
+        gen_graph, no_dumps, monkeypatch, seed
+    )

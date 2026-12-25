@@ -314,12 +314,6 @@ def dumps(monkeypatch) -> list[dict[str, object]]:
     return made
 
 
-@pytest.fixture
-def first_run_only(monkeypatch) -> None:
-    """No edit runs again, so the damage its strict first run meets fails it."""
-    monkeypatch.setattr(operation.GraphEditOperation, "_repeatable", lambda self: False)
-
-
 @pytest.mark.timeout(120)
 def test_an_edit_that_meets_no_damage_runs_once(gen_graph, applied, dumps):
     """

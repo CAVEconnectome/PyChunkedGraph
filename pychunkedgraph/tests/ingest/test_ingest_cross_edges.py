@@ -17,7 +17,7 @@ from pychunkedgraph.ingest.create.cross_edges import (
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph.chunks.atomic import get_bounding_atomic_chunks
 
-from ..helpers import SV, label, create_chunk, fake_timestamp
+from ..helpers import SV, build_graph, label, create_chunk, fake_timestamp
 from ...ingest.create.parent_layer import add_parent_chunk
 
 
@@ -30,36 +30,24 @@ def _pair(node_ids, layers):
 
 
 class TestFindMinLayer:
-    """Pure unit tests for _find_min_layer helper."""
-
-    def test_single_batch(self):
-        """One pair of node ids and layers gives each node its layer."""
-        node_layer_d = _find_min_layer([_pair([10, 20, 30], [3, 5, 4])])
-
-        assert node_layer_d == {10: 3, 20: 5, 30: 4}
-
-    def test_multiple_batches_min_wins(self):
-        """Two pairs with the same node_id but different layers; smallest layer wins."""
-        node_layer_d = _find_min_layer(
-            [_pair([10, 20], [5, 7]), _pair([20, 30], [3, 4])]
-        )
-
-        # node 20 appears in both pairs with layers 7 and 3; min is 3
-        assert node_layer_d == {10: 5, 20: 3, 30: 4}
-
-    def test_empty_batches(self):
-        """Empty arrays produce an empty dict."""
-        assert _find_min_layer([_pair([], [])]) == {}
-
-    def test_no_batches(self):
-        """No pair at all produces an empty dict."""
-        assert _find_min_layer([]) == {}
-
-    def test_pairs_in_any_order(self):
-        """A node keeps its own layer whatever order the tasks' pairs arrive in."""
-        pairs = [_pair([1, 2], [5, 6]), _pair([3, 4], [7, 8]), _pair([2, 5], [4, 9])]
-        for order in itertools.permutations(pairs):
-            assert _find_min_layer(list(order)) == {1: 5, 2: 4, 3: 7, 4: 8, 5: 9}
+    @pytest.mark.parametrize(
+        "tasks, lowest",
+        [
+            ([([10, 20, 30], [3, 5, 4])], {10: 3, 20: 5, 30: 4}),
+            ([([10, 20], [5, 7]), ([20, 30], [3, 4])], {10: 5, 20: 3, 30: 4}),
+            (
+                [([1, 2], [5, 6]), ([3], [7]), ([2, 5], [4, 9])],
+                {1: 5, 2: 4, 3: 7, 5: 9},
+            ),
+            ([([100], [8]), ([100], [3]), ([100], [5])], {100: 3}),
+            ([([], [])], {}),
+            ([], {}),
+        ],
+    )
+    def test_a_node_gets_the_lowest_layer_any_task_has_for_it(self, tasks, lowest):
+        """Whatever order the tasks' answers arrive in."""
+        for order in itertools.permutations(tasks):
+            assert _find_min_layer([_pair(*one) for one in order]) == lowest
 
     def test_numpy_id_finds_its_layer(self):
         """The builder looks a node up by its numpy id, and the plain int key answers."""
@@ -69,285 +57,40 @@ class TestFindMinLayer:
         assert all(type(key) is int for key in node_layer_d)
 
 
-class TestGetChildrenChunkCrossEdges:
-    """Integration tests for get_children_chunk_cross_edges using gen_graph."""
-
-    def test_no_cross_edges(self, gen_graph):
-        graph = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        create_chunk(
-            graph,
-            vertices=[label(graph, SV())],
-            edges=[],
-            timestamp=fake_ts,
-        )
-
-        result = get_children_chunk_cross_edges(graph, 3, [0, 0, 0], n_processes=1)
-        # Should return empty or no cross edges
-        assert len(result) == 0 or result.size == 0
-
-    def test_with_cross_edges(self, gen_graph):
-        graph = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        create_chunk(
-            graph,
-            vertices=[label(graph, SV())],
-            edges=[
-                (label(graph, SV()), label(graph, SV(x=1)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        create_chunk(
-            graph,
-            vertices=[label(graph, SV(x=1))],
-            edges=[
-                (label(graph, SV(x=1)), label(graph, SV()), inf),
-            ],
-            timestamp=fake_ts,
-        )
-
-        result = get_children_chunk_cross_edges(graph, 3, [0, 0, 0], n_processes=1)
-        assert len(result) > 0
-
-    @pytest.mark.timeout(30)
-    def test_no_atomic_chunks_returns_empty(self, gen_graph):
-        """When the chunk coordinate is out of bounds, get_touching_atomic_chunks
-        returns empty and the function returns early with an empty list."""
-        cg = gen_graph(n_layers=3, atomic_chunk_bounds=np.array([1, 1, 1]))
-        fake_ts = fake_timestamp()
-
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-
-        # chunk_coord [1,0,0] is out of bounds for atomic_chunk_bounds=[1,1,1]
-        # so get_touching_atomic_chunks returns empty, triggering early return
-        result = get_children_chunk_cross_edges(
-            cg, layer=3, chunk_coord=[1, 0, 0], n_processes=1
-        )
-        assert len(result) == 0
-
-    @pytest.mark.timeout(30)
-    def test_basic_cross_edges(self, gen_graph):
-        """A 4-layer graph with cross-chunk connected SVs returns cross edges
-        when called with n_processes=1."""
-        cg = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        # Chunk A (0,0,0): sv 0 connected cross-chunk to chunk B
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[
-                (label(cg, SV()), label(cg, SV(x=1)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-
-        # Chunk B (1,0,0): sv 0 connected cross-chunk to chunk A
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1))],
-            edges=[
-                (label(cg, SV(x=1)), label(cg, SV()), inf),
-            ],
-            timestamp=fake_ts,
-        )
-
-        # Build parent layer so L3 nodes exist
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-
-        # Layer 3, chunk [0,0,0] should have cross edges connecting children chunks
-        result = get_children_chunk_cross_edges(
-            cg, layer=3, chunk_coord=[0, 0, 0], n_processes=1
-        )
-        result = np.array(result)
-        assert result.size > 0
-        assert result.ndim == 2
-        assert result.shape[1] == 2
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "layer, places, edges, joined",
+    [
+        (3, {"a": SV()}, [], []),
+        (3, {"a": SV(), "b": SV(x=1)}, [("a", "b", inf)], ["ab"]),
+        (
+            3,
+            {"a": SV(), "A": SV(seg=1), "b": SV(x=1), "c": SV(x=1, seg=1)},
+            [("a", "A", 0.5), ("a", "b", inf), ("A", "c", inf)],
+            ["ab", "ac"],
+        ),
+        (4, {"a": SV(x=1), "b": SV(x=2)}, [("a", "b", inf)], ["ab"]),
+    ],
+)
+def test_the_nodes_right_below_a_chunk_are_joined_by_every_edge_between_its_children(
+    gen_graph, layer, places, edges, joined
+):
+    """Whichever of its ends is first: a face is read from one of its sides."""
+    cg, sv = build_graph(gen_graph, n_layers=5, supervoxels=places, edges=edges)
+    found = get_children_chunk_cross_edges(cg, layer, [0, 0, 0])
+    over = {name: cg.get_root(one, stop_layer=layer - 1) for name, one in sv.items()}
+    pairs = {frozenset([over[one], over[other]]) for one, other in joined}
+    assert set(map(frozenset, found)) == pairs
 
 
-class TestGetChildrenChunkCrossEdgesAdditional:
-    """Additional tests for get_children_chunk_cross_edges (serial path)."""
-
-    @pytest.mark.timeout(30)
-    def test_multiple_cross_edges(self, gen_graph):
-        """Multiple SVs with cross-chunk edges should all be found."""
-        cg = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        # Chunk A: two SVs, each cross-chunk connected
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV()), label(cg, SV(seg=1))],
-            edges=[
-                (label(cg, SV()), label(cg, SV(seg=1)), 0.5),
-                (label(cg, SV()), label(cg, SV(x=1)), inf),
-                (label(cg, SV(seg=1)), label(cg, SV(x=1, seg=1)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1)), label(cg, SV(x=1, seg=1))],
-            edges=[
-                (label(cg, SV(x=1)), label(cg, SV()), inf),
-                (label(cg, SV(x=1, seg=1)), label(cg, SV(seg=1)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-
-        result = get_children_chunk_cross_edges(
-            cg, layer=3, chunk_coord=[0, 0, 0], n_processes=1
-        )
-        result = np.array(result)
-        assert result.size > 0
-        assert result.ndim == 2
-
-    @pytest.mark.timeout(30)
-    def test_cross_edges_layer4(self, gen_graph):
-        """Cross edges that span L3 chunk boundaries should appear at layer 4.
-        The SVs must be on the touching face between L3 children:
-        L4 [0,0,0] has L3 children [0,0,0] (x=0,1) and [1,0,0] (x=2,3).
-        Touching face is at L2 x=1 and x=2."""
-        cg = gen_graph(n_layers=5)
-        fake_ts = fake_timestamp()
-
-        # SV at L1 [1,0,0] - on the right boundary of L3 [0,0,0]
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1))],
-            edges=[
-                (label(cg, SV(x=1)), label(cg, SV(x=2)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        # SV at L1 [2,0,0] - on the left boundary of L3 [1,0,0]
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=2))],
-            edges=[
-                (label(cg, SV(x=2)), label(cg, SV(x=1)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-        add_parent_chunk(cg, 3, [1, 0, 0], n_processes=1)
-
-        # At layer 4, chunk [0,0,0] should find cross edges at the L3 boundary
-        result = get_children_chunk_cross_edges(
-            cg, layer=4, chunk_coord=[0, 0, 0], n_processes=1
-        )
-        result = np.array(result)
-        assert result.size > 0
-        assert result.ndim == 2
-
-
-class TestGetChunkNodesCrossEdgeLayer:
-    """Tests for get_chunk_nodes_cross_edge_layer (lines 112-147)."""
-
-    @pytest.mark.timeout(60)
-    def test_no_threads_with_cross_edges(self, gen_graph):
-        """n_processes=1 should return dict mapping node_id to layer.
-        Cross edge between [0,0,0] and [2,0,0] has layer 3.
-        get_bounding_atomic_chunks(meta, 3, [0,0,0]) returns L2 boundary
-        chunks of L3 [0,0,0], which includes L2 at x=0 with AtomicCrossChunkEdge[3].
-        """
-        cg = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        # SV at L1 [0,0,0] with cross edge to [2,0,0] (layer-3 cross edge)
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[
-                (label(cg, SV()), label(cg, SV(x=2)), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        # SV at L1 [2,0,0]
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=2))],
-            edges=[
-                (label(cg, SV(x=2)), label(cg, SV()), inf),
-            ],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-        add_parent_chunk(cg, 3, [1, 0, 0], n_processes=1)
-
-        result = get_chunk_nodes_cross_edge_layer(
-            cg, layer=3, chunk_coord=[0, 0, 0], n_processes=1
-        )
-        assert isinstance(result, dict)
-        assert len(result) > 0
-        for node_id, layer in result.items():
-            assert layer >= 3
-
-    @pytest.mark.timeout(60)
-    def test_no_threads_empty_chunk(self, gen_graph):
-        """n_processes=1 with out-of-bounds chunk should return empty dict."""
-        cg = gen_graph(n_layers=3, atomic_chunk_bounds=np.array([1, 1, 1]))
-        fake_ts = fake_timestamp()
-
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-
-        # Out of bounds chunk coord
-        result = get_chunk_nodes_cross_edge_layer(
-            cg, layer=3, chunk_coord=[1, 0, 0], n_processes=1
-        )
-        assert isinstance(result, dict)
-        assert len(result) == 0
-
-    @pytest.mark.timeout(60)
-    def test_no_cross_edges_returns_empty(self, gen_graph):
-        """When chunks have no cross edges at the relevant layers, result is empty."""
-        cg = gen_graph(n_layers=4)
-        fake_ts = fake_timestamp()
-
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[],
-            timestamp=fake_ts,
-        )
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-
-        result = get_chunk_nodes_cross_edge_layer(
-            cg, layer=3, chunk_coord=[0, 0, 0], n_processes=1
-        )
-        assert isinstance(result, dict)
-        assert len(result) == 0
-
-
-class TestFindMinLayerExtended:
-    """Additional tests for _find_min_layer with edge cases."""
-
-    def test_single_node_multiple_batches(self):
-        """Same node_id across multiple pairs; lowest layer wins."""
-        pairs = [_pair([100], [8]), _pair([100], [3]), _pair([100], [5])]
-
-        assert _find_min_layer(pairs) == {100: 3}
-
-    def test_no_overlap(self):
-        """All unique node_ids across pairs should just pass through."""
-        pairs = [_pair([1, 2], [5, 6]), _pair([3, 4], [7, 8])]
-
-        assert _find_min_layer(pairs) == {1: 5, 2: 6, 3: 7, 4: 8}
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("coord", [[0, 0, 0], [1, 0, 0]])
+def test_a_chunk_of_no_cross_edge_or_outside_the_volume_has_no_node_with_one(
+    gen_graph, coord
+):
+    cg, _ = build_graph(gen_graph, n_layers=4, supervoxels={"a": SV()})
+    assert get_chunk_nodes_cross_edge_layer(cg, 3, coord) == {}
+    assert len(get_children_chunk_cross_edges(cg, 3, coord)) == 0
 
 
 class _InlinePool:

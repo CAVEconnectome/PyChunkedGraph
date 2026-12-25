@@ -8,16 +8,13 @@ import numpy as np
 import pytest
 
 from pychunkedgraph.graph.cache import edit_scope
-from pychunkedgraph.graph.edits import edits, err_dump
+from pychunkedgraph.graph.edits import edits
 from pychunkedgraph.graph.edits.ids import IdMaker
 from pychunkedgraph.graph.edits.utils import flip_ids
 from pychunkedgraph.graph import attributes, basetypes
 
 from ...helpers import SV, above, build_graph, write_cell
-
-
-def _rows(*rows) -> np.ndarray:
-    return np.array(rows, dtype=basetypes.NODE_ID).reshape(-1, 2)
+from ...helpers import edges as edge_rows
 
 
 class TestStitchSanity:
@@ -54,9 +51,9 @@ class TestStaleNameRewrite:
         row once, as every other cx writer writes it.
         """
         node, kept, other, gone = 5, 7, 3, 9
-        stored = {node: {3: _rows([node, kept], [node, gone], [node, other])}}
+        stored = {node: {3: edge_rows([node, kept], [node, gone], [node, other])}}
         # The kept rows, then the replaced one: `gone` became `kept`.
-        joined = {3: _rows([node, kept], [node, other], [node, kept])}
+        joined = {3: edge_rows([node, kept], [node, other], [node, kept])}
         written = {}
         monkeypatch.setattr(
             edits,
@@ -103,11 +100,10 @@ class TestNewIds:
             id_client=SimpleNamespace(create_node_ids=never),
             client=SimpleNamespace(read_nodes=never),
         )
-        build = SimpleNamespace(cg=cg)
         handed = []
         with edit_scope(cg, ids=IdMaker()):
             for count in (1, 2, 5, 40, 700):
-                new_ids = edits.CreateParentNodes._get_new_ids(build, chunk, count)
+                new_ids = edits.new_ids_by_chunk(cg, [chunk] * count)[int(chunk)]
                 assert len(new_ids) == count
                 assert new_ids == sorted(new_ids)
                 assert all(node & chunk == chunk for node in new_ids)
@@ -151,11 +147,10 @@ class TestInitOldHierarchy:
 
 @pytest.mark.timeout(60)
 def test_a_stitch_edit_over_two_nodes_that_list_one_level_2_node_fails(
-    gen_graph, monkeypatch
+    gen_graph, no_dumps
 ):
     """No gate judges it: its own check of each new parent refuses the root over the two,
     and nothing is written."""
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda *args: None)
     cg, sv = build_graph(
         gen_graph,
         n_layers=4,

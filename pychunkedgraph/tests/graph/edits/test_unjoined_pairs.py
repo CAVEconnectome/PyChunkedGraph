@@ -8,10 +8,11 @@ import numpy as np
 import pytest
 
 from ...helpers import SV, build_graph
-from ....graph import basetypes, operation
+from ....graph import basetypes
 from ....graph.edges import Edges
-from ....graph.edits import err_dump
 from .test_random_edits import _breaches, _held_by_one_side, _show_stored
+
+pytestmark = pytest.mark.usefixtures("unrepaired")
 
 
 def _parts(cg, sv: dict[str, int]) -> list[set[str]]:
@@ -25,7 +26,7 @@ def _parts(cg, sv: dict[str, int]) -> list[set[str]]:
 
 
 def _merged_then_cut(
-    gen_graph, monkeypatch, chunks, joined, apart, merged, sources, sinks
+    gen_graph, chunks, joined, apart, merged, sources, sinks
 ) -> list[set[str]]:
     """
     The objects left by a merge and a multicut in a six layer graph: `chunks` gives each
@@ -33,9 +34,6 @@ def _merged_then_cut(
     objects with their affinities, `apart` the one between them that joins nothing. The
     merge of `merged` is at its ends' own coordinates, so it reads no chunk of `apart`.
     """
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
-    # Nothing stored is damaged, so an edit that would be repaired has failed.
-    monkeypatch.setattr(operation.GraphEditOperation, "_repeatable", lambda self: False)
     places = {name: SV(*at) for name, at in chunks.items()}
     cg, sv = build_graph(gen_graph, n_layers=6, supervoxels=places, edges=joined)
     ends = np.array([sv[name] for name in apart], dtype=basetypes.NODE_ID)
@@ -72,7 +70,7 @@ def _merged_then_cut(
 
 
 @pytest.mark.timeout(60)
-def test_the_other_end_gets_the_edge_at_a_layer_it_held_none_at(gen_graph, monkeypatch):
+def test_the_other_end_gets_the_edge_at_a_layer_it_held_none_at(gen_graph):
     """
     a1 ━━ x4 ━━ ...      `p` is cut from `a`, `d` from `f`: `p`'s new node holds `c`
     ┃           ┃        at layer 4 by the edge the merge of `f` and `d` did not
@@ -80,7 +78,6 @@ def test_the_other_end_gets_the_edge_at_a_layer_it_held_none_at(gen_graph, monke
     """
     parts = _merged_then_cut(
         gen_graph,
-        monkeypatch,
         chunks={
             "p": (3, 0),
             "a": (3, 1),
@@ -99,7 +96,7 @@ def test_the_other_end_gets_the_edge_at_a_layer_it_held_none_at(gen_graph, monke
 
 
 @pytest.mark.timeout(60)
-def test_the_nodes_over_the_other_end_get_the_edge_too(gen_graph, monkeypatch):
+def test_the_nodes_over_the_other_end_get_the_edge_too(gen_graph):
     """
     p ┅┅ x       `x` is cut from `y`, `r` from `z`: `x`'s new node holds `p` at
     ┃    ┃       layer 5 and has no node between, so nothing it is a partner of
@@ -109,7 +106,6 @@ def test_the_nodes_over_the_other_end_get_the_edge_too(gen_graph, monkeypatch):
     """
     parts = _merged_then_cut(
         gen_graph,
-        monkeypatch,
         chunks={
             "p": (7, 1),
             "o": (7, 2),
@@ -128,7 +124,7 @@ def test_the_nodes_over_the_other_end_get_the_edge_too(gen_graph, monkeypatch):
 
 
 @pytest.mark.timeout(60)
-def test_a_replaced_partner_gives_no_edge_that_was_never_held(gen_graph, monkeypatch):
+def test_a_replaced_partner_gives_no_edge_that_was_never_held(gen_graph):
     """
     i ━━ k ━━ j ━━ p     `p` holds the one node over the rest. Cut from `k`, `j`
     ┆              ┊     takes its place; `f`, which the pair to `p` leads to too,
@@ -136,7 +132,6 @@ def test_a_replaced_partner_gives_no_edge_that_was_never_held(gen_graph, monkeyp
     """
     parts = _merged_then_cut(
         gen_graph,
-        monkeypatch,
         chunks={
             "p": (8, 1),
             "j": (7, 1),

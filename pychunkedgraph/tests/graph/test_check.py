@@ -21,7 +21,6 @@ from kvdbclient.base import NewestCells
 from ..helpers import SV, StorageReads, above, build_graph, edges, partners, spy
 from ..helpers import while_written, write_cell
 from ...graph import attributes, cache, get_valid_timestamp
-from ...graph.edits import err_dump
 from ...graph.edits import edits
 from ...graph import basetypes, operation, types
 from ...graph.edges import stale
@@ -32,7 +31,7 @@ from ...graph.edits.repair.records import Damage, Finding, Repair
 from ...graph.edits.repair import check, gate, state
 from ...graph.exceptions import LockingError
 from .test_repair import _failure_text, _false_name, _flags, _named
-from .test_repair import _over_a_gap, _retried, first_run_only
+from .test_repair import _over_a_gap, _retried
 from .test_repair import _split, _stored_cells, _two_objects
 from .test_stale_edges import _far_cut, _row_of_chunks
 
@@ -149,12 +148,6 @@ def _marks(monkeypatch) -> list[state.States]:
         lambda cg, roots, held, time: made.append(held),
     )
     return made
-
-
-@pytest.fixture(autouse=True)
-def no_dumps(monkeypatch) -> None:
-    """No error dump an edit makes is written anywhere."""
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
 
 
 @pytest.fixture

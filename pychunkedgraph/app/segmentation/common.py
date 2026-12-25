@@ -507,70 +507,47 @@ def handle_split(table_id):
     return ret
 
 
-### UNDO ----------------------------------------------------------------------
+### UNDO, REDO -----------------------------------------------------------------
+
+
+def _undo_or_redo(table_id: str, named: str):
+    """Undo or redo, as `named`, the operation the request names."""
+    current_app.table_id = table_id
+
+    data = json.loads(request.data)
+    is_priority = request.args.get("priority", True, type=str2bool)
+    remesh = request.args.get("remesh", True, type=str2bool)
+    user_id = str(g.auth_user.get("id", current_app.user_id))
+
+    current_app.logger.debug(data)
+
+    # Call ChunkedGraph
+    cg = _get_edit_cg(table_id)
+    operation_id = np.uint64(data["operation_id"])
+    edit = {"undo": cg.undo_operation, "redo": cg.redo_operation}[named]
+
+    try:
+        ret = edit(user_id=user_id, operation_id=operation_id)
+    except cg_exceptions.LockingError as e:
+        raise cg_exceptions.InternalServerError(e)
+    except (cg_exceptions.PreconditionError, cg_exceptions.PostconditionError) as e:
+        raise cg_exceptions.BadRequest(str(e))
+
+    current_app.logger.debug((f"after {named}:", ret.new_root_ids))
+    current_app.logger.debug(("lvl2_nodes:", ret.new_lvl2_ids))
+
+    if ret.new_lvl2_ids.size > 0:
+        publish_edit(table_id, user_id, ret, is_priority=is_priority, remesh=remesh)
+
+    return ret
 
 
 def handle_undo(table_id):
-    current_app.table_id = table_id
-
-    data = json.loads(request.data)
-    is_priority = request.args.get("priority", True, type=str2bool)
-    remesh = request.args.get("remesh", True, type=str2bool)
-    user_id = str(g.auth_user.get("id", current_app.user_id))
-
-    current_app.logger.debug(data)
-
-    # Call ChunkedGraph
-    cg = _get_edit_cg(table_id)
-    operation_id = np.uint64(data["operation_id"])
-
-    try:
-        ret = cg.undo_operation(user_id=user_id, operation_id=operation_id)
-    except cg_exceptions.LockingError as e:
-        raise cg_exceptions.InternalServerError(e)
-    except (cg_exceptions.PreconditionError, cg_exceptions.PostconditionError) as e:
-        raise cg_exceptions.BadRequest(str(e))
-
-    current_app.logger.debug(("after undo:", ret.new_root_ids))
-    current_app.logger.debug(("lvl2_nodes:", ret.new_lvl2_ids))
-
-    if ret.new_lvl2_ids.size > 0:
-        publish_edit(table_id, user_id, ret, is_priority=is_priority, remesh=remesh)
-
-    return ret
-
-
-### REDO ----------------------------------------------------------------------
+    return _undo_or_redo(table_id, "undo")
 
 
 def handle_redo(table_id):
-    current_app.table_id = table_id
-
-    data = json.loads(request.data)
-    is_priority = request.args.get("priority", True, type=str2bool)
-    remesh = request.args.get("remesh", True, type=str2bool)
-    user_id = str(g.auth_user.get("id", current_app.user_id))
-
-    current_app.logger.debug(data)
-
-    # Call ChunkedGraph
-    cg = _get_edit_cg(table_id)
-    operation_id = np.uint64(data["operation_id"])
-
-    try:
-        ret = cg.redo_operation(user_id=user_id, operation_id=operation_id)
-    except cg_exceptions.LockingError as e:
-        raise cg_exceptions.InternalServerError(e)
-    except (cg_exceptions.PreconditionError, cg_exceptions.PostconditionError) as e:
-        raise cg_exceptions.BadRequest(str(e))
-
-    current_app.logger.debug(("after redo:", ret.new_root_ids))
-    current_app.logger.debug(("lvl2_nodes:", ret.new_lvl2_ids))
-
-    if ret.new_lvl2_ids.size > 0:
-        publish_edit(table_id, user_id, ret, is_priority=is_priority, remesh=remesh)
-
-    return ret
+    return _undo_or_redo(table_id, "redo")
 
 
 ### ROLLBACK USER --------------------------------------------------------------

@@ -38,11 +38,12 @@ from ...chunks.hierarchy import get_chunk_coords_over
 from ...edges.stale import Staleness, Unresolved, get_latest_edges_wrapper
 from ...edges.stale import _holds_none, get_ancestors, get_new_nodes, get_stale_nodes
 from ...edges.stale import resolve_names
-from ...edges.utils import both_ways, cx_columns, cx_rows, in2d
+from ...edges.utils import both_ways, cx_columns, cx_rows, flat, in2d
 from ...exceptions import ListedTwice, LockingError
 from ...utils import find_sorted, flatgraph
 
 from ..edits import EditFacts
+from ..utils import _reaching
 from .exceptions import DamagedHierarchy
 from .proof import Evidence, _unjoined, unbacked
 from .records import UNRESOLVED, Damage, Finding
@@ -74,15 +75,6 @@ class Writes:
     #: One row for each cx partner a written cx edge cell holds: the cell's node, its
     #: layer and the partner.
     cx_named: np.ndarray
-
-
-def flat(lists: list[np.ndarray], owners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    The ids of `lists` laid end to end, and beside each the one of `owners`, in step
-    with `lists`, whose list holds it.
-    """
-    ids = np.concatenate([types.empty_1d, *lists]).astype(NODE_ID)
-    return ids, np.repeat(owners, [len(one) for one in lists])
 
 
 def _unchanged(before: Rows, key: tuple[int, object], column, value) -> bool:
@@ -531,14 +523,11 @@ def _chunk_size(cg, layers: np.ndarray) -> np.ndarray:
     return (fanout ** np.maximum(np.asarray(layers, dtype=np.int64) - 2, 0))[:, None]
 
 
-def _spans(cg, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Each of `nodes`' layer, and the first and the last level 2 chunk its chunk spans,
-    by axis.
-    """
+def _spans(cg, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The first and the last level 2 chunk the chunk of each of `nodes` spans, by axis."""
     layers, coords = cg.get_chunk_layers_and_coordinates(nodes)
     size = _chunk_size(cg, layers)
-    return layers, coords * size, coords * size + size - 1
+    return coords * size, coords * size + size - 1
 
 
 def _chunk_of(
@@ -561,34 +550,9 @@ def _in_shell(cg, nodes: np.ndarray, spread_from: np.ndarray) -> np.ndarray:
     """
     if nodes.size == 0:
         return np.zeros(0, dtype=bool)
-    _, first, last = _spans(cg, nodes)
+    first, last = _spans(cg, nodes)
     low, high = _chunk_of(cg, first, spread_from)
     return ((first - low < SHELL) | (high - last < SHELL)).any(axis=1)
-
-
-#: How many distinct sought chunks `_holding` tests against every shut node at once.
-_HOLDING_BLOCK = 256
-
-
-def _holding(cg, shut: np.ndarray, sought: np.ndarray) -> np.ndarray:
-    """
-    Whether each of `shut`, nodes the walk entered and did not read, holds one of
-    `sought` in its chunk's region: a shut node above that node's layer whose level 2
-    span, by `_spans`, holds the first level 2 chunk of that node's.
-    """
-    holds = np.zeros(shut.size, dtype=bool)
-    if shut.size == 0 or sought.size == 0:
-        return holds
-    shut_layers, low, high = _spans(cg, shut)
-    layers, first, _ = _spans(cg, sought)
-    keys = np.unique(np.column_stack([layers, first]), axis=0)
-    for start in range(0, len(keys), _HOLDING_BLOCK):
-        block = keys[start : start + _HOLDING_BLOCK]
-        # A row for each shut node, a column for each sought chunk of the block.
-        chunk = block[None, :, 1:]
-        inside = ((low[:, None] <= chunk) & (chunk <= high[:, None])).all(axis=2)
-        holds |= (inside & (shut_layers[:, None] > block[None, :, 0])).any(axis=1)
-    return holds
 
 
 class _Walk:
@@ -784,7 +748,7 @@ class _Walk:
     def fill(self) -> _Level:
         """
         The shut nodes the next pass opens, taken from the shut, their Child cell alone
-        read: those holding a node sought, `_holding`, a cx partner a kept row names or
+        read: those holding a node sought, `_reaching`, a cx partner a kept row names or
         a node holding a cell the edit wrote, that the tree does not hold. None with
         `near`.
         """
@@ -793,7 +757,7 @@ class _Walk:
             return _Level.none()
         partners = np.concatenate([rows[2] for rows in self.cx_rows])
         sought = np.setdiff1d(np.union1d(partners, self.writers), self.seen)
-        opened = _holding(self.cg, shut.nodes, sought)
+        opened = _reaching(self.cg, shut.nodes, sought)
         self.shut = shut[~opened]
         return shut[opened]
 
@@ -965,9 +929,7 @@ def _sibling_joins(tree: Tree, up: np.ndarray, parents: np.ndarray) -> np.ndarra
 
 def grouped(joins: np.ndarray, nodes: np.ndarray) -> list[np.ndarray]:
     """The groups `joins`, rows of two indices, make of `nodes`, indices, each in one."""
-    edges = np.concatenate([joins, np.column_stack([nodes, nodes])])
-    graph, _, _, ids = flatgraph.build_gt_graph(edges, make_directed=True)
-    return [ids[one].astype(np.int64) for one in flatgraph.connected_components(graph)]
+    return [one.astype(np.int64) for one in flatgraph.components(joins, nodes)]
 
 
 def own_groups(

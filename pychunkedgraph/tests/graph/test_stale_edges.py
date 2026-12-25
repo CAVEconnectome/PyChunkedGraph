@@ -412,12 +412,12 @@ def _groups_at_layer_4(cg, edited: int, *held: int) -> list[set[int]]:
             time_stamp=datetime.datetime.now(datetime.timezone.utc),
             old_hierarchy_d=edits._init_old_hierarchy(cg, level2),
         )
-        components, ids = build._get_connected_components(
+        groups = build._get_connected_components(
             np.array([above_a], dtype=np.uint64),
             4,
             edges(*[[above_a, one] for one in held]),
         )
-    return [set(ids[one].tolist()) for one in components]
+    return [set(one.tolist()) for one in groups]
 
 
 def _no_chunk_read(*args, **kwargs):
@@ -1083,11 +1083,11 @@ class TestGroupingAndWriteBack:
 
         monkeypatch.setattr(build, "_joining_edges", joining_edges)
         monkeypatch.setattr(build, "_kept_by_another_parent", lambda nodes: nodes[:0])
-        components, ids = build._get_connected_components(
+        groups = build._get_connected_components(
             np.array([first]), 4, edges([first, second])
         )
         assert asked == [[12], [13], [14]]
-        assert [sorted(ids[one].tolist()) for one in components] == [[11, 12, 13, 14]]
+        assert [sorted(one.tolist()) for one in groups] == [[11, 12, 13, 14]]
 
     def test_a_joining_node_s_cell_goes_through_the_stale_step(
         self, gen_graph, monkeypatch

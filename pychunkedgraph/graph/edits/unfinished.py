@@ -7,6 +7,7 @@ alone do not: whether a tree is whole, and which edit left it half-written.
 """
 
 from datetime import datetime, timedelta, timezone
+from typing import Sequence
 
 import numpy as np
 
@@ -32,6 +33,13 @@ def _read(cg, nodes: np.ndarray, properties) -> dict:
 def _together(cells) -> np.ndarray:
     """The IDs that `cells` hold, each once."""
     return np.unique(np.concatenate([empty_1d, *(cell.value for cell in cells)]))
+
+
+def just_before(times: Sequence) -> datetime:
+    """Just before the edit whose log row holds `times`, its `OperationTimeStamp` cells,
+    newest first: one finished after its process died logged a later time beside its own.
+    """
+    return times[-1].value - timedelta(milliseconds=1)
 
 
 def have_rows(cg, roots: np.ndarray) -> np.ndarray:

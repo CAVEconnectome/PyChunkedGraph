@@ -15,6 +15,7 @@ from pychunkedgraph.graph.utils import (
     compute_bitmasks,
     find_sorted,
     get_bounding_box,
+    get_local_segmentation,
     filter_failed_node_ids,
     mask_nodes_by_bounding_box,
     get_parents_at_timestamp,
@@ -22,6 +23,7 @@ from pychunkedgraph.graph.utils import (
     unique,
 )
 from pychunkedgraph.graph.utils import generic
+from pychunkedgraph.tests.helpers import SegmentationVolume
 
 
 class TestReadThroughUtils:
@@ -268,34 +270,22 @@ class TestGetParentsAtTimestamp:
         assert len(parents) == 1
 
 
-class TestGetLocalSegmentation:
-    def test_ocdbt_path(self):
-        from unittest.mock import MagicMock
-        from pychunkedgraph.graph.utils import get_local_segmentation
-
-        meta = MagicMock()
-        meta.ocdbt_seg = True
-        expected = np.ones((10, 10, 10), dtype=np.uint64)
-        mock_slice = MagicMock()
-        mock_slice.read.return_value.result.return_value = expected
-        meta.ws_ocdbt.__getitem__ = MagicMock(return_value=mock_slice)
-
-        result = get_local_segmentation(meta, [0, 0, 0], [10, 10, 10])
-        np.testing.assert_array_equal(result, expected)
-
-    def test_watershed_path(self):
-        from unittest.mock import MagicMock
-        from pychunkedgraph.graph.utils import get_local_segmentation
-
-        meta = MagicMock()
-        meta.ocdbt_seg = False
-        expected = np.ones((10, 10, 10), dtype=np.uint64)
-        mock_slice = MagicMock()
-        mock_slice.read.return_value.result.return_value = expected
-        meta.ws_ts_scale.return_value.__getitem__ = MagicMock(return_value=mock_slice)
-
-        result = get_local_segmentation(meta, [0, 0, 0], [10, 10, 10])
-        np.testing.assert_array_equal(result, expected)
+@pytest.mark.parametrize("ocdbt", [True, False])
+def test_a_box_is_read_from_the_store_the_graph_s_segmentation_is_in(ocdbt):
+    volume = SegmentationVolume(
+        np.arange(64, dtype=np.uint64).reshape(4, 4, 4), [4] * 3
+    )
+    other = SegmentationVolume(np.zeros((4, 4, 4), dtype=np.uint64), [4] * 3)
+    stores = (volume, other) if ocdbt else (other, volume)
+    meta = SimpleNamespace(
+        ocdbt_seg=ocdbt,
+        ws_ocdbt=stores[0],
+        ws_ocdbt_scales=[stores[0]],
+        ws_ts_scale=lambda mip: stores[1],
+    )
+    read = get_local_segmentation(meta, [1, 0, 2], [3, 4, 4])
+    assert np.array_equal(read[..., 0], volume.seg[1:3, 0:4, 2:4])
+    assert volume.boxes == [((1, 3), (0, 4), (2, 4))] and not other.boxes
 
 
 class TestComputeIndicesPandas:

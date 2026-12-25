@@ -2,25 +2,6 @@
 
 import pytest
 
-from ...helpers import SV, build_graph
-
-
-@pytest.fixture()
-def connected_pair(gen_graph):
-    """Two supervoxels joined by an edge across neighboring chunks (3 layers).
-
-    ┌─────┬─────┐
-    │  A¹ │  B¹ │
-    │  a━━┿━━b  │
-    └─────┴─────┘
-    """
-    return build_graph(
-        gen_graph,
-        n_layers=3,
-        supervoxels={"a": SV(), "b": SV(x=1)},
-        edges=[("a", "b", 0.5)],
-    )
-
 
 @pytest.fixture()
 def split_then_merge_ops(connected_pair):

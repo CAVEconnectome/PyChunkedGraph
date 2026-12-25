@@ -1,432 +1,102 @@
+"""What a build stores: each tree asked, its nodes, its edges across chunks, no more."""
+
 from math import inf
 
 import numpy as np
 import pytest
 
-from ..helpers import SV, label, create_chunk, fake_timestamp
-from ...graph import attributes, basetypes, serializers
+from ..helpers import SV, build_graph, create_chunk, fake_timestamp, label
+from ...graph import serializers
 from ...ingest.create.parent_layer import add_parent_chunk
 
 
-class TestGraphBuild:
-    @pytest.mark.timeout(30)
-    def test_build_single_node(self, gen_graph):
-        """
-        Create graph with single RG node 1 in chunk A
-        ┌─────┐
-        │  A¹ │
-        │  1  │
-        │     │
-        └─────┘
-        """
-
-        cg = gen_graph(n_layers=2)
-        # Add Chunk A
-        create_chunk(cg, vertices=[label(cg, SV())])
-
-        res = cg.client.read_all_rows()
-        res.consume_all()
-
-        assert serializers.serialize_uint64(label(cg, SV())) in res.rows
-        parent = cg.get_parent(label(cg, SV()))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        # Check for the one Level 2 node that should have been created.
-        assert serializers.serialize_uint64(label(cg, SV(seg=1), layer=2)) in res.rows
-        atomic_cross_edge_d = cg.get_atomic_cross_edges(
-            np.array([label(cg, SV(seg=1), layer=2)], dtype=basetypes.NODE_ID)
-        )
-        attr = attributes.Hierarchy.Child
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(seg=1), layer=2))
-        ].cells["0"]
-        children = attr.deserialize(row[attr.key][0].value)
-
-        for aces in atomic_cross_edge_d.values():
-            assert len(aces) == 0
-
-        assert len(children) == 1 and children[0] == label(cg, SV())
-        # Make sure there are not any more entries in the table
-        # include counters, meta and version rows
-        assert len(res.rows) == 1 + 1 + 2 + 1 + 1
-
-    @pytest.mark.timeout(30)
-    def test_build_single_edge(self, gen_graph):
-        """
-        Create graph with edge between RG supervoxels 1 and 2 (same chunk)
-        ┌─────┐
-        │  A¹ │
-        │ 1━2 │
-        │     │
-        └─────┘
-        """
-
-        cg = gen_graph(n_layers=2)
-
-        # Add Chunk A
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV()), label(cg, SV(seg=1))],
-            edges=[(label(cg, SV()), label(cg, SV(seg=1)), 0.5)],
-        )
-
-        res = cg.client.read_all_rows()
-        res.consume_all()
-
-        assert serializers.serialize_uint64(label(cg, SV())) in res.rows
-        parent = cg.get_parent(label(cg, SV()))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        assert serializers.serialize_uint64(label(cg, SV(seg=1))) in res.rows
-        parent = cg.get_parent(label(cg, SV(seg=1)))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        # Check for the one Level 2 node that should have been created.
-        assert serializers.serialize_uint64(label(cg, SV(seg=1), layer=2)) in res.rows
-
-        atomic_cross_edge_d = cg.get_atomic_cross_edges(
-            np.array([label(cg, SV(seg=1), layer=2)], dtype=basetypes.NODE_ID)
-        )
-        attr = attributes.Hierarchy.Child
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(seg=1), layer=2))
-        ].cells["0"]
-        children = attr.deserialize(row[attr.key][0].value)
-
-        for aces in atomic_cross_edge_d.values():
-            assert len(aces) == 0
-        assert (
-            len(children) == 2
-            and label(cg, SV()) in children
-            and label(cg, SV(seg=1)) in children
-        )
-
-        # Make sure there are not any more entries in the table
-        # include counters, meta and version rows
-        assert len(res.rows) == 2 + 1 + 2 + 1 + 1
-
-    @pytest.mark.timeout(30)
-    def test_build_single_across_edge(self, gen_graph):
-        """
-        Create graph with edge between RG supervoxels 1 and 2 (neighboring chunks)
-        ┌─────┌─────┐
-        │  A¹ │  B¹ │
-        │  1━━┿━━2  │
-        │     │     │
-        └─────┴─────┘
-        """
-
-        atomic_chunk_bounds = np.array([2, 1, 1])
-        cg = gen_graph(n_layers=3, atomic_chunk_bounds=atomic_chunk_bounds)
-
-        # Chunk A
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV())],
-            edges=[(label(cg, SV()), label(cg, SV(x=1)), inf)],
-        )
-
-        # Chunk B
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1))],
-            edges=[(label(cg, SV(x=1)), label(cg, SV()), inf)],
-        )
-
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-        res = cg.client.read_all_rows()
-        res.consume_all()
-
-        assert serializers.serialize_uint64(label(cg, SV())) in res.rows
-        parent = cg.get_parent(label(cg, SV()))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        assert serializers.serialize_uint64(label(cg, SV(x=1))) in res.rows
-        parent = cg.get_parent(label(cg, SV(x=1)))
-        assert parent == label(cg, SV(x=1, seg=1), layer=2)
-
-        # Check for the two Level 2 nodes that should have been created. Since Level 2 has the same
-        # dimensions as Level 1, we also expect them to be in different chunks
-        # label(cg, SV(seg=1), layer=2)
-        assert serializers.serialize_uint64(label(cg, SV(seg=1), layer=2)) in res.rows
-        atomic_cross_edge_d = cg.get_atomic_cross_edges(
-            np.array([label(cg, SV(seg=1), layer=2)], dtype=basetypes.NODE_ID)
-        )
-        atomic_cross_edge_d = atomic_cross_edge_d[
-            np.uint64(label(cg, SV(seg=1), layer=2))
-        ]
-
-        attr = attributes.Hierarchy.Child
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(seg=1), layer=2))
-        ].cells["0"]
-        children = attr.deserialize(row[attr.key][0].value)
-
-        test_ace = np.array(
-            [label(cg, SV()), label(cg, SV(x=1))],
-            dtype=np.uint64,
-        )
-        assert len(atomic_cross_edge_d[2]) == 1
-        assert test_ace in atomic_cross_edge_d[2]
-        assert len(children) == 1 and label(cg, SV()) in children
-
-        # label(cg, SV(x=1, seg=1), layer=2)
-        assert (
-            serializers.serialize_uint64(label(cg, SV(x=1, seg=1), layer=2)) in res.rows
-        )
-        atomic_cross_edge_d = cg.get_atomic_cross_edges(
-            np.array([label(cg, SV(x=1, seg=1), layer=2)], dtype=basetypes.NODE_ID)
-        )
-        atomic_cross_edge_d = atomic_cross_edge_d[
-            np.uint64(label(cg, SV(x=1, seg=1), layer=2))
-        ]
-
-        attr = attributes.Hierarchy.Child
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(x=1, seg=1), layer=2))
-        ].cells["0"]
-        children = attr.deserialize(row[attr.key][0].value)
-
-        test_ace = np.array(
-            [label(cg, SV(x=1)), label(cg, SV())],
-            dtype=np.uint64,
-        )
-        assert len(atomic_cross_edge_d[2]) == 1
-        assert test_ace in atomic_cross_edge_d[2]
-        assert len(children) == 1 and label(cg, SV(x=1)) in children
-
-        # The one Level 3 node combines the two connected components of Level 2
-        root = cg.get_root(label(cg, SV()))
-        assert root == cg.get_root(label(cg, SV(x=1)))
-        assert cg.get_chunk_layer(root) == 3
-        assert serializers.serialize_uint64(root) in res.rows
-
-        children = cg.get_children(root)
-        assert len(children) == 2 and set(children) == {
-            label(cg, SV(seg=1), layer=2),
-            label(cg, SV(x=1, seg=1), layer=2),
-        }
-
-        # Make sure there are not any more entries in the table
-        # include counters, meta and version rows
-        assert len(res.rows) == 2 + 2 + 1 + 5 + 1 + 1
-
-    @pytest.mark.timeout(30)
-    def test_build_single_edge_and_single_across_edge(self, gen_graph):
-        """
-        Create graph with edge between RG supervoxels 1 and 2 (same chunk)
-        and edge between RG supervoxels 1 and 3 (neighboring chunks)
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │ 2━1━┿━━3  │
-        │     │     │
-        └─────┴─────┘
-        """
-
-        cg = gen_graph(n_layers=3)
-
-        # Chunk A
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV()), label(cg, SV(seg=1))],
-            edges=[
-                (label(cg, SV()), label(cg, SV(seg=1)), 0.5),
-                (label(cg, SV()), label(cg, SV(x=1)), inf),
-            ],
-        )
-
-        # Chunk B
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1))],
-            edges=[(label(cg, SV(x=1)), label(cg, SV()), inf)],
-        )
-
-        add_parent_chunk(cg, 3, np.array([0, 0, 0]), n_processes=1)
-        res = cg.client.read_all_rows()
-        res.consume_all()
-
-        assert serializers.serialize_uint64(label(cg, SV())) in res.rows
-        parent = cg.get_parent(label(cg, SV()))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        # label(cg, SV(seg=1))
-        assert serializers.serialize_uint64(label(cg, SV(seg=1))) in res.rows
-        parent = cg.get_parent(label(cg, SV(seg=1)))
-        assert parent == label(cg, SV(seg=1), layer=2)
-
-        # label(cg, SV(x=1))
-        assert serializers.serialize_uint64(label(cg, SV(x=1))) in res.rows
-        parent = cg.get_parent(label(cg, SV(x=1)))
-        assert parent == label(cg, SV(x=1, seg=1), layer=2)
-
-        # Check for the two Level 2 nodes that should have been created. Since Level 2 has the same
-        # dimensions as Level 1, we also expect them to be in different chunks
-        # label(cg, SV(seg=1), layer=2)
-        assert serializers.serialize_uint64(label(cg, SV(seg=1), layer=2)) in res.rows
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(seg=1), layer=2))
-        ].cells["0"]
-        atomic_cross_edge_d = cg.get_atomic_cross_edges([label(cg, SV(seg=1), layer=2)])
-        atomic_cross_edge_d = atomic_cross_edge_d[
-            np.uint64(label(cg, SV(seg=1), layer=2))
-        ]
-        column = attributes.Hierarchy.Child
-        children = column.deserialize(row[column.key][0].value)
-
-        test_ace = np.array(
-            [label(cg, SV()), label(cg, SV(x=1))],
-            dtype=np.uint64,
-        )
-        assert len(atomic_cross_edge_d[2]) == 1
-        assert test_ace in atomic_cross_edge_d[2]
-        assert (
-            len(children) == 2
-            and label(cg, SV()) in children
-            and label(cg, SV(seg=1)) in children
-        )
-
-        # label(cg, SV(x=1, seg=1), layer=2)
-        assert (
-            serializers.serialize_uint64(label(cg, SV(x=1, seg=1), layer=2)) in res.rows
-        )
-        row = res.rows[
-            serializers.serialize_uint64(label(cg, SV(x=1, seg=1), layer=2))
-        ].cells["0"]
-        atomic_cross_edge_d = cg.get_atomic_cross_edges(
-            [label(cg, SV(x=1, seg=1), layer=2)]
-        )
-        atomic_cross_edge_d = atomic_cross_edge_d[
-            np.uint64(label(cg, SV(x=1, seg=1), layer=2))
-        ]
-        children = column.deserialize(row[column.key][0].value)
-
-        test_ace = np.array(
-            [label(cg, SV(x=1)), label(cg, SV())],
-            dtype=np.uint64,
-        )
-        assert len(atomic_cross_edge_d[2]) == 1
-        assert test_ace in atomic_cross_edge_d[2]
-        assert len(children) == 1 and label(cg, SV(x=1)) in children
-
-        # The one Level 3 node combines the two connected components of Level 2
-        root = cg.get_root(label(cg, SV()))
-        assert root == cg.get_root(label(cg, SV(seg=1)))
-        assert root == cg.get_root(label(cg, SV(x=1)))
-        assert cg.get_chunk_layer(root) == 3
-        assert serializers.serialize_uint64(root) in res.rows
-
-        children = cg.get_children(root)
-        assert len(children) == 2 and set(children) == {
-            label(cg, SV(seg=1), layer=2),
-            label(cg, SV(x=1, seg=1), layer=2),
-        }
-
-        # Make sure there are not any more entries in the table
-        # include counters, meta and version rows
-        assert len(res.rows) == 3 + 2 + 1 + 5 + 1 + 1
-
-    @pytest.mark.timeout(120)
-    def test_build_big_graph(self, gen_graph):
-        """
-        Create graph with RG nodes 1 and 2 in opposite corners of the largest possible dataset
-        ┌─────┐     ┌─────┐
-        │  A¹ │ ... │  Z¹ │
-        │  1  │     │  2  │
-        │     │     │     │
-        └─────┘     └─────┘
-        """
-
-        atomic_chunk_bounds = np.array([8, 8, 8])
-        cg = gen_graph(n_layers=5, atomic_chunk_bounds=atomic_chunk_bounds)
-
-        # Preparation: Build Chunk A
-        create_chunk(cg, vertices=[label(cg, SV())], edges=[])
-
-        # Preparation: Build Chunk Z
-        create_chunk(cg, vertices=[label(cg, SV(x=7, y=7, z=7))], edges=[])
-
-        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=1)
-        add_parent_chunk(cg, 3, [3, 3, 3], n_processes=1)
-        add_parent_chunk(cg, 4, [0, 0, 0], n_processes=1)
-        add_parent_chunk(cg, 5, [0, 0, 0], n_processes=1)
-
-        res = cg.client.read_all_rows()
-        res.consume_all()
-
-        assert serializers.serialize_uint64(label(cg, SV())) in res.rows
-        assert serializers.serialize_uint64(label(cg, SV(x=7, y=7, z=7))) in res.rows
-        root_a = cg.get_root(label(cg, SV()))
-        root_z = cg.get_root(label(cg, SV(x=7, y=7, z=7)))
-        assert root_a != root_z
-        assert cg.get_chunk_layer(root_a) == cg.get_chunk_layer(root_z) == 5
-        assert serializers.serialize_uint64(root_a) in res.rows
-        assert serializers.serialize_uint64(root_z) in res.rows
-
-    @pytest.mark.timeout(30)
-    def test_double_chunk_creation(self, gen_graph):
-        """
-        No connection between 1, 2 and 3
-        ┌─────┬─────┐
-        │  A¹ │  B¹ │
-        │  1  │  3  │
-        │  2  │     │
-        └─────┴─────┘
-        """
-
-        atomic_chunk_bounds = np.array([4, 4, 4])
-        cg = gen_graph(n_layers=4, atomic_chunk_bounds=atomic_chunk_bounds)
-
-        # Preparation: Build Chunk A
-        fake_ts = fake_timestamp()
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(seg=1)), label(cg, SV(seg=2))],
-            edges=[],
-            timestamp=fake_ts,
-        )
-
-        # Preparation: Build Chunk B
-        create_chunk(
-            cg,
-            vertices=[label(cg, SV(x=1, seg=1))],
-            edges=[],
-            timestamp=fake_ts,
-        )
-
-        add_parent_chunk(
-            cg,
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "n_layers, places, edges, level_2, others",
+    [
+        # ┌─────┐
+        # │  a  │
+        # └─────┘
+        (2, {"a": SV()}, [], ["a"], 4),
+        # ┌─────┐
+        # │ a━A │
+        # └─────┘
+        (2, {"a": SV(), "A": SV(seg=1)}, [("a", "A", 0.5)], ["aA"], 4),
+        # ┌─────┬─────┐
+        # │  a━━┿━━b  │
+        # └─────┴─────┘
+        (3, {"a": SV(), "b": SV(x=1)}, [("a", "b", inf)], ["a", "b"], 7),
+        # ┌─────┬─────┐
+        # │ A━a━┿━━b  │
+        # └─────┴─────┘
+        (
             3,
-            [0, 0, 0],
-            time_stamp=fake_ts,
-            n_processes=1,
-        )
-        add_parent_chunk(
-            cg,
-            3,
-            [0, 0, 0],
-            time_stamp=fake_ts,
-            n_processes=1,
-        )
-        add_parent_chunk(
-            cg,
-            4,
-            [0, 0, 0],
-            time_stamp=fake_ts,
-            n_processes=1,
-        )
+            {"a": SV(), "A": SV(seg=1), "b": SV(x=1)},
+            [("a", "A", 0.5), ("a", "b", inf)],
+            ["aA", "b"],
+            7,
+        ),
+    ],
+)
+def test_one_object_is_one_tree_and_nothing_else_is_stored(
+    gen_graph, n_layers, places, edges, level_2, others
+):
+    """But `others`, the rows of counters, of the meta and of the version."""
+    cg, sv = build_graph(gen_graph, n_layers, places, edges)
+    crossing = [(sv[a], sv[b]) for a, b, affinity in edges if affinity == inf]
+    crossing += [pair[::-1] for pair in crossing]
+    nodes = [label(cg, SV(x=x, seg=1), layer=2) for x in range(len(level_2))]
+    for node, names in zip(nodes, level_2):
+        own = [sv[name] for name in names]
+        assert cg.get_parents(own).tolist() == [node] * len(own)
+        assert sorted(cg.get_children(node)) == sorted(own)
+        held = cg.get_atomic_cross_edges([node])[node]
+        stored = [tuple(pair) for pairs in held.values() for pair in pairs]
+        assert stored == [pair for pair in crossing if pair[0] in own]
+        assert set(held) <= {2}
 
-        assert len(cg.range_read_chunk(cg.get_chunk_id(layer=2, x=0, y=0, z=0))) == 2
-        assert len(cg.range_read_chunk(cg.get_chunk_id(layer=2, x=1, y=0, z=0))) == 1
-        assert len(cg.range_read_chunk(cg.get_chunk_id(layer=3, x=0, y=0, z=0))) == 0
-        assert len(cg.range_read_chunk(cg.get_chunk_id(layer=4, x=0, y=0, z=0))) == 6
+    (root,) = set(cg.get_roots(list(sv.values())))
+    assert cg.get_chunk_layer(root) == n_layers
+    assert root in nodes or sorted(cg.get_children(root)) == nodes
 
-        assert cg.get_chunk_layer(cg.get_root(label(cg, SV(seg=1)))) == 4
-        assert cg.get_chunk_layer(cg.get_root(label(cg, SV(seg=2)))) == 4
-        assert cg.get_chunk_layer(cg.get_root(label(cg, SV(x=1, seg=1)))) == 4
+    rows = cg.client.read_all_rows()
+    rows.consume_all()
+    stored = {key for key in rows.rows if key.isdigit()}
+    every = {*sv.values(), *nodes, root}
+    assert stored == {serializers.serialize_uint64(node) for node in every}
+    assert len(rows.rows) == len(every) + others
 
-        svs = [label(cg, SV(seg=1)), label(cg, SV(seg=2)), label(cg, SV(x=1, seg=1))]
-        roots = [cg.get_root(sv) for sv in svs]
-        assert len(set(roots)) == 3
-        for sv, root in zip(svs, roots):
-            assert cg.get_parent(sv) in cg.get_children(root)
+
+@pytest.mark.timeout(120)
+def test_two_far_ends_of_a_volume_are_two_roots_at_the_top(gen_graph):
+    places = {"a": SV(), "z": SV(x=7, y=7, z=7)}
+    cg, sv = build_graph(gen_graph, 5, places)
+    roots = cg.get_roots(list(sv.values()))
+    assert len(set(roots)) == 2 and cg.get_chunk_layers(roots).tolist() == [5, 5]
+
+
+@pytest.mark.timeout(30)
+def test_a_parent_chunk_built_twice_leaves_one_tree_over_each_supervoxel(gen_graph):
+    """
+    None of the three is joined, so each has its root right over level 2, and the parent
+    its level 2 node names is of the last build.
+
+    ┌─────┬─────┐
+    │ a A │  b  │
+    └─────┴─────┘
+    """
+    cg = gen_graph(n_layers=4, atomic_chunk_bounds=np.array([4, 4, 4]))
+    ts = fake_timestamp()
+    a, other, b = (label(cg, one) for one in (SV(seg=1), SV(seg=2), SV(x=1, seg=1)))
+    create_chunk(cg, vertices=[a, other], timestamp=ts)
+    create_chunk(cg, vertices=[b], timestamp=ts)
+    for layer in (3, 3, 4):
+        add_parent_chunk(cg, layer, [0, 0, 0], time_stamp=ts, n_processes=1)
+
+    chunks = [(2, 0), (2, 1), (3, 0), (4, 0)]
+    chunks = [cg.get_chunk_id(layer=layer, x=x, y=0, z=0) for layer, x in chunks]
+    assert [len(cg.range_read_chunk(chunk)) for chunk in chunks] == [2, 1, 0, 6]
+    roots = cg.get_roots([a, other, b])
+    assert len(set(roots)) == 3 and cg.get_chunk_layers(roots).tolist() == [4] * 3
+    for sv, root in zip((a, other, b), roots):
+        assert cg.get_children(root).tolist() == [cg.get_parent(sv)]

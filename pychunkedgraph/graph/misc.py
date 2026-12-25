@@ -201,49 +201,31 @@ def get_agglomerations(
     return l2id_agglomeration_d
 
 
-def get_activated_edges(
-    cg: ChunkedGraph, operation_id: int, delta: Optional[int] = 100
-) -> np.ndarray:
+def get_activated_edges(cg: ChunkedGraph, operation_id: int) -> np.ndarray:
     """
     Returns edges that were made active by a merge operation.
     """
-    from datetime import timedelta
     from .edits.edits import merge_preprocess
+    from .edits.unfinished import just_before
     from .operation import GraphEditOperation
     from .operation import MergeOperation
-    from .utils import get_bounding_box as get_bbox
 
     log, _ = cg.client.read_log_entry(operation_id)
     assert (
         GraphEditOperation.get_log_record_type(log) == MergeOperation
     ), "Must be a merge operation."
 
-    # Finished after its process died, it logged a later time beside its own.
     times = cg.client.read_node(
         operation_id, properties=attributes.OperationLogs.OperationTimeStamp
     )
-    time_stamp = times[-1].value - timedelta(milliseconds=delta)
+    time_stamp = just_before(times)
     operation = GraphEditOperation.from_log_record(cg, log)
-    bbox = get_bbox(
-        operation.source_coords, operation.sink_coords, operation.bbox_offset
-    )
-
-    root_ids = set(
-        cg.get_roots(
-            operation.added_edges.ravel(), assert_roots=True, time_stamp=time_stamp
-        )
-    )
+    supervoxels = operation.added_edges.ravel()
+    root_ids = set(cg.get_roots(supervoxels, assert_roots=True, time_stamp=time_stamp))
     assert len(root_ids) > 1, "More than one segment is required for merge."
-    edges = operation.cg.get_subgraph(
-        root_ids,
-        bbox=bbox,
-        bbox_is_coordinate=True,
-        edges_only=True,
-        time_stamp=time_stamp,
-    )
     return merge_preprocess(
         cg,
-        subgraph_edges=edges,
-        supervoxels=operation.added_edges.ravel(),
+        subgraph_edges=operation.edges_near(root_ids, time_stamp),
+        supervoxels=supervoxels,
         parent_ts=time_stamp,
     )

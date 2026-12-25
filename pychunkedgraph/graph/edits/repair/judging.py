@@ -13,8 +13,9 @@ import numpy as np
 from ... import basetypes
 from ... import types
 from ...edges.stale import get_ancestors
+from ...edges.utils import flat
 from ..utils import _reaching
-from .check import PATH, Asked, Tree, flat, judge_stored, live, own_groups
+from .check import PATH, Asked, Tree, judge_stored, live, own_groups
 from .check import partners_apart, roots_of
 from .exceptions import DamagedHierarchy
 from .proof import _apart, _unjoined

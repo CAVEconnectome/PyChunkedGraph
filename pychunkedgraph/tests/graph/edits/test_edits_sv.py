@@ -25,34 +25,17 @@ from ...helpers import Cell
 # ============================================================
 # Tests: _voxel_crop
 # ============================================================
-class TestVoxelCrop:
-    def test_no_overlap(self):
-        bbs = np.array([10, 20, 30])
-        bbe = np.array([20, 30, 40])
-        bbs_ = np.array([10, 20, 30])
-        bbe_ = np.array([20, 30, 40])
-        crop = _voxel_crop(bbs, bbe, bbs_, bbe_)
-        # No offset and no clipping
-        assert crop == np.s_[0:None, 0:None, 0:None]
-
-    def test_with_padding(self):
-        bbs = np.array([10, 20, 30])
-        bbe = np.array([20, 30, 40])
-        bbs_ = np.array([9, 19, 29])
-        bbe_ = np.array([21, 31, 41])
-        crop = _voxel_crop(bbs, bbe, bbs_, bbe_)
-        # Start offset = bbs - bbs_ = (1, 1, 1)
-        # End offset: bbe_ - bbe = (1,1,1) != 0, so end = -1
-        assert crop == np.s_[1:-1, 1:-1, 1:-1]
-
-    def test_partial_padding(self):
-        bbs = np.array([10, 20, 30])
-        bbe = np.array([20, 30, 40])
-        bbs_ = np.array([9, 20, 30])
-        bbe_ = np.array([21, 30, 40])
-        crop = _voxel_crop(bbs, bbe, bbs_, bbe_)
-        # Only x has offset
-        assert crop == np.s_[1:-1, 0:None, 0:None]
+@pytest.mark.parametrize(
+    "start, end, crop",
+    [
+        ([10, 20, 30], [20, 30, 40], np.s_[0:None, 0:None, 0:None]),
+        ([9, 19, 29], [21, 31, 41], np.s_[1:-1, 1:-1, 1:-1]),
+        ([9, 20, 30], [21, 30, 40], np.s_[1:-1, 0:None, 0:None]),
+    ],
+)
+def test_a_block_read_wider_than_its_box_is_cropped_to_it(start, end, crop):
+    box = np.array([10, 20, 30]), np.array([20, 30, 40])
+    assert _voxel_crop(*box, np.array(start), np.array(end)) == crop
 
 
 # ============================================================
@@ -470,3 +453,39 @@ def test_a_parent_every_cell_of_which_is_later_is_none():
     assert sv_edits._parent_at(cells) == 2
     assert sv_edits._parent_at(cells, between) == 1
     assert sv_edits._parent_at(cells, early - timedelta(days=1)) is None
+
+
+@pytest.mark.parametrize(
+    "resolution, shape, strides",
+    [
+        ((8, 8, 40), (987, 658, 144), (1, 3, 3)),
+        ((8, 8, 40), (800, 800, 20), (1, 3, 3)),
+        ((4, 4, 40), (20, 20, 800), (1, 1, 1)),
+        ((8, 8, 8), (500, 50, 30), (1, 1, 1)),
+    ],
+    ids=["long along each axis", "thin in z", "thin in x and y", "as fine along each"],
+)
+def test_a_cut_s_grid_is_coarser_along_fine_axes_long_enough_for_it(
+    monkeypatch, resolution, shape, strides
+):
+    """`strides` along z, y and x: each is bounded by the extent along its own axis."""
+    asked = {}
+
+    def splitter(**options):
+        asked.update(options)
+        cut = SimpleNamespace(labels="labels", diagnostics=None)
+        return SimpleNamespace(split=lambda *_, **__: cut)
+
+    monkeypatch.setattr(sv_edits, "get_splitter", splitter)
+    point = np.zeros((1, 3))
+    ctx = SimpleNamespace(
+        cg=SimpleNamespace(meta=SimpleNamespace(resolution=resolution)),
+        source_coords=point,
+        sink_coords=point,
+        bbs=np.zeros(3),
+        operation_id=1,
+        sv_id=2,
+    )
+    whole = np.broadcast_to(True, shape)
+    assert sv_edits.split_supervoxel_helper(ctx, whole) == "labels"
+    assert asked["downsample_geodesic"] == strides

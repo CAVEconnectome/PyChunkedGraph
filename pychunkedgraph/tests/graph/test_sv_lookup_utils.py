@@ -1,7 +1,6 @@
 """Tests for pychunkedgraph.graph.sv_lookup.utils"""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -9,19 +8,6 @@ import pytest
 from pychunkedgraph.graph.sv_lookup import utils as sv_lookup_utils
 
 from ..helpers import SegmentationVolume, parent_of, segmentation_meta
-
-
-def _ws_ts(arr):
-    """A ws_ts handle mock whose ``[slice].read().result()`` returns ``arr``, in one
-    chunk of a volume wide enough that no read is clipped."""
-    handle = MagicMock()
-    sliced = MagicMock()
-    sliced.read.return_value.result.return_value = arr
-    handle.__getitem__ = MagicMock(return_value=sliced)
-    handle.chunk_layout.read_chunk.shape = (1024, 1024, 1024, 1)
-    handle.domain.inclusive_min = (-(10**6),) * 3 + (0,)
-    handle.domain.exclusive_max = (10**6,) * 3 + (1,)
-    return handle
 
 
 class TestReadsAroundPoints:
@@ -135,213 +121,56 @@ class TestReadsAroundPoints:
         assert all(0 <= lo and hi <= 8 for box in volume.boxes for lo, hi in box)
 
 
-class TestGetAtomicIdFromCoord:
-    def test_exact_hit(self):
-        """When the voxel at (x, y, z) contains an atomic ID whose root matches, return it."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.ws_ts = _ws_ts(np.array([[[42]]]))
-
-        root_id = np.uint64(100)
-
-        def fake_get_root(node_id, time_stamp=None):
-            if node_id == 42:
-                return root_id
-            return root_id
-
-        result = sv_lookup_utils.get_atomic_id_from_coord(
-            meta, fake_get_root, 0, 0, 0, np.uint64(42), n_tries=1
-        )
-        assert result == np.uint64(42)
-
-    def test_returns_none_when_no_match(self):
-        """When no candidate atomic ID shares the same root, return None."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.ws_ts = _ws_ts(np.array([[[0]]]))
-
-        root_id = np.uint64(100)
-
-        def fake_get_root(node_id, time_stamp=None):
-            return root_id
-
-        result = sv_lookup_utils.get_atomic_id_from_coord(
-            meta, fake_get_root, 5, 5, 5, np.uint64(999), n_tries=1
-        )
-        assert result is None
-
-    def test_mip_scaling(self):
-        """Coordinates should be scaled by CV_MIP for x and y but not z."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 2
-
-        call_args = []
-
-        def capture_getitem(self_mock, key):
-            call_args.append(key)
-            sliced = MagicMock()
-            sliced.read.return_value.result.return_value = np.array([[[7]]])
-            return sliced
-
-        meta.ws_ts.__getitem__ = capture_getitem
-
-        root_id = np.uint64(200)
-
-        def fake_get_root(node_id, time_stamp=None):
-            return root_id
-
-        result = sv_lookup_utils.get_atomic_id_from_coord(
-            meta, fake_get_root, 8, 12, 3, np.uint64(7), n_tries=1
-        )
-        assert result == np.uint64(7)
-        assert len(call_args) >= 1
-
-    def test_retry_expands_search(self):
-        """With multiple tries, the search area should expand to find a matching ID."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-
-        target_root = np.uint64(500)
-        wrong_root = np.uint64(999)
-        call_count = [0]
-
-        def expanding_getitem(self_mock, key):
-            call_count[0] += 1
-            arr = (
-                np.array([[[10]]])
-                if call_count[0] == 1
-                else np.array([[[10, 42]], [[10, 42]]])
-            )
-            sliced = MagicMock()
-            sliced.read.return_value.result.return_value = arr
-            return sliced
-
-        meta.ws_ts.__getitem__ = expanding_getitem
-
-        def fake_get_root(node_id, time_stamp=None):
-            if node_id == 42:
-                return target_root
-            return wrong_root
-
-        result = sv_lookup_utils.get_atomic_id_from_coord(
-            meta, fake_get_root, 5, 5, 5, np.uint64(42), n_tries=3
-        )
-        assert result == np.uint64(42)
-        assert call_count[0] >= 2
+@pytest.mark.parametrize(
+    "mip, point, tries, found",
+    [
+        (0, (4, 4, 4), 1, 42),
+        (2, (16, 16, 4), 1, 42),
+        (0, (7, 4, 4), 1, None),
+        (0, (7, 4, 4), 4, 42),
+    ],
+    ids=["on it", "in finer x and y", "out of the first reach", "in a later one"],
+)
+def test_a_supervoxel_of_the_object_is_looked_for_ever_farther(
+    mip, point, tries, found
+):
+    """Past those of other objects, of which one is met first."""
+    seg = np.zeros((12, 12, 12), dtype=np.uint64)
+    seg[4, 4, 3:5], seg[5, 4, 4] = 42, 10
+    meta = SimpleNamespace(
+        ws_ts=SegmentationVolume(seg, chunk=(12, 12, 12)),
+        data_source=SimpleNamespace(CV_MIP=mip),
+    )
+    get_root = lambda node, time_stamp: 100 if node in (42, 100) else 7
+    got = sv_lookup_utils.get_atomic_id_from_coord(meta, get_root, *point, 100, tries)
+    assert got == found
 
 
-class TestGetAtomicIdsFromCoords:
-    def test_layer1_returns_parent_id(self):
-        """When parent_id is already layer 1, return parent_id for all coordinates."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.resolution = np.array([1, 1, 1])
-        meta.ocdbt_seg = False
+def test_a_supervoxel_is_its_own_at_any_point():
+    """No voxel is read for it."""
+    points = np.array([[10, 20, 30], [40, 50, 60]])
+    got = sv_lookup_utils.get_atomic_ids_from_coords(None, points, 42, 1, None, None)
+    assert got.tolist() == [42, 42]
 
-        parent_id = np.uint64(42)
-        coordinates = np.array([[10, 20, 30], [40, 50, 60]])
 
-        def fake_get_roots(
-            node_ids, time_stamp=None, stop_layer=None, fail_to_zero=False
-        ):
-            return np.array([parent_id] * len(node_ids), dtype=np.uint64)
-
-        result = sv_lookup_utils.get_atomic_ids_from_coords(
-            meta,
-            coordinates=coordinates,
-            parent_id=parent_id,
-            parent_id_layer=1,
-            parent_ts=None,
-            get_roots=fake_get_roots,
-        )
-
-        np.testing.assert_array_equal(result, [parent_id, parent_id])
-
-    def test_higher_layer_with_mock_cv(self):
-        """Test with a mocked CloudVolume that returns a known segmentation block."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.resolution = np.array([8, 8, 40])
-        meta.ocdbt_seg = False
-
-        parent_id = np.uint64(100)
-        sv1 = np.uint64(10)
-        sv2 = np.uint64(20)
-
-        coordinates = np.array([[5, 5, 5], [6, 5, 5]])
-        max_dist_nm = 150
-        max_dist_vx = np.ceil(max_dist_nm / np.array([8, 8, 40])).astype(np.int32)
-
-        bbox_min = np.min(coordinates, axis=0) - max_dist_vx
-        bbox_max = np.max(coordinates, axis=0) + max_dist_vx + 1
-        shape = bbox_max - bbox_min
-
-        seg_block = np.zeros(tuple(shape), dtype=np.uint64)
-        rel1 = coordinates[0] - bbox_min
-        seg_block[rel1[0], rel1[1], rel1[2]] = sv1
-        rel2 = coordinates[1] - bbox_min
-        seg_block[rel2[0], rel2[1], rel2[2]] = sv2
-
-        meta.ws_ts_scale.return_value = _ws_ts(seg_block[..., np.newaxis])
-
-        def fake_get_roots(
-            node_ids, time_stamp=None, stop_layer=None, fail_to_zero=False
-        ):
-            result = []
-            for nid in node_ids:
-                if nid == sv1 or nid == sv2:
-                    result.append(parent_id)
-                else:
-                    result.append(np.uint64(0))
-            return np.array(result, dtype=np.uint64)
-
-        result = sv_lookup_utils.get_atomic_ids_from_coords(
-            meta,
-            coordinates=coordinates,
-            parent_id=parent_id,
-            parent_id_layer=2,
-            parent_ts=None,
-            get_roots=fake_get_roots,
-        )
-
-        assert result is not None
-        assert len(result) == 2
-        assert np.uint64(result[0]) == sv1
-        assert np.uint64(result[1]) == sv2
-
-    def test_a_point_no_voxel_of_the_parent_is_near_gives_none(self):
-        """A block around a point that holds other nodes' supervoxels alone."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.resolution = np.array([8, 8, 40])
-        meta.ocdbt_seg = False
-        meta.ws_ts_scale.return_value = _ws_ts(np.full((40, 40, 9, 1), 7, np.uint64))
-        found = sv_lookup_utils.get_atomic_ids_from_coords(
-            meta,
-            coordinates=np.array([[19, 19, 4]]),
-            parent_id=np.uint64(100),
-            parent_id_layer=2,
-            parent_ts=None,
-            get_roots=lambda ids, **named: np.zeros(len(ids), dtype=np.uint64),
-        )
-        assert found is None
-
-    def test_a_voxel_of_the_parent_in_a_corner_past_the_distance_gives_none(self):
-        """The box round a point reaches the distance along each axis, so its corners lie
-        past it."""
-        meta = MagicMock()
-        meta.data_source.CV_MIP = 0
-        meta.resolution = np.array([8, 8, 40])
-        meta.ocdbt_seg = False
-        seg = np.full((40, 40, 9, 1), 7, np.uint64)
-        seg[2, 2, 4] = 8
-        meta.ws_ts_scale.return_value = _ws_ts(seg)
-        found = sv_lookup_utils.get_atomic_ids_from_coords(
-            meta,
-            coordinates=np.array([[19, 19, 4]]),
-            parent_id=np.uint64(100),
-            parent_id_layer=2,
-            parent_ts=None,
-            get_roots=lambda ids, **named: np.where(np.asarray(ids) == 8, 100, 0),
-        )
-        assert found is None
+@pytest.mark.parametrize(
+    "voxels, points, found",
+    [
+        ({(22, 22, 5): 10, (23, 22, 5): 20}, [[22, 22, 5], [23, 22, 5]], [10, 20]),
+        ({(24, 22, 5): 10, (22, 22, 6): 20}, [[22, 22, 5]], [10]),
+        ({}, [[22, 22, 5]], None),
+        ({(5, 5, 5): 10}, [[22, 22, 5]], None),
+    ],
+    ids=["on them", "nearest in nm", "none near", "in a corner past the distance"],
+)
+def test_each_point_gets_the_nearest_supervoxel_of_the_object(voxels, points, found):
+    """Of the box round a point, which reaches 150 nm along each axis, no voxel farther."""
+    seg = np.full((48, 48, 12), 7, dtype=np.uint64)
+    for at, sv in voxels.items():
+        seg[at] = sv
+    meta = segmentation_meta(SegmentationVolume(seg, seg.shape), (8, 8, 40))
+    get_roots = parent_of(np.uint64(100), {10, 20})
+    got = sv_lookup_utils.get_atomic_ids_from_coords(
+        meta, np.array(points), np.uint64(100), 2, None, get_roots
+    )
+    assert (got and [int(sv) for sv in got]) == found

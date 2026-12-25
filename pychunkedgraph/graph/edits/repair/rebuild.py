@@ -25,7 +25,8 @@ from ...edges import Edges
 from ...edges.stale import left_out
 from ...edges.utils import active_pairs, both_ways, concatenate_edges
 from ...edges.utils import in2d, in2d_either_way, listed_by, listing_index
-from ..edits import CreateParentNodes, components, new_ids_by_chunk
+from ...utils.flatgraph import components
+from ..edits import CreateParentNodes, new_ids_by_chunk
 from ..utils import _init_old_hierarchy
 from .check import PATH, Tree, findings_of, live, roots_of, settled
 from .exceptions import DamagedHierarchy

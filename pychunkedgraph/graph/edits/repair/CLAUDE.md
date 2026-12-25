@@ -21,8 +21,8 @@
 | the proof `_unjoined` and `_apart`, the false-edge test `unbacked` and the supervoxel edges it counts, `Evidence`, the edit's `unresolved` for stale resolution, `unresolved_damage`, and `refuse_left_out` | `proof.py` |
 | the resolution of stale cx edges | `../../edges/stale.py` |
 | the layer test `active_pairs` | `../../edges/utils.py` |
-| the rebuild's grouping, its layer 2 pass's `_refuse_unbacked`, `_checked`, `CreateParentNodes.facts`, and what a repair has of the rebuild: `held`, `dropped`, the kept children `_left_children` brings in, and `_repaired_lineage_rows`; a split's check of the cx edges it would drop, `_refuse_dropped` | `../edits.py` |
-| the strict first run, the judging and the retry: `execute`, `_repeatable`, `_apply_scoped`, `_rerun`, `_judge_held`, `_rebuilt`, `_fail_damaged`; the log row's times, `_timing_row`; the `gate` and `ahead` it hands the edit functions, and `check_edit` a repair's run | `../../operation.py` |
+| the rebuild's grouping, its layer 2 pass's `_refuse_unbacked`, `_checked`, `CreateParentNodes.facts`, and what a repair has of the rebuild: `held`, `dropped`, the kept children `_left_children` brings in, and `_repaired_lineage`; a split's check of the cx edges it would drop, `_refuse_dropped` | `../edits.py` |
+| the strict first run, the judging and the retry: `execute`, `_repeatable`, `_apply_scoped`, `_rerun`, `_judge_held`, `_build`, `_fail_damaged`; the log row's times, `_timing_row`; the `gate` and `ahead` it hands the edit functions, and `check_edit` a repair's run | `../../operation.py` |
 | the pairs the open edit adds: `state_added`, `added_pairs`; a repair's corrections of storage, which every read of the edit answers at the edit's read time or later, `correct_parent` and `correct_children`; `Rows` | `../../cache.py` |
 | `Damage`, `Finding`, `Repair` | `records.py` |
 | `DamagedHierarchy` | `exceptions.py` |
@@ -43,8 +43,8 @@
 5. Otherwise `_rerun` renews the locks, or when it finishes a dead edit, `privileged_mode`, asks `RootLock.hold` whether its operation's write left the roots locked for good, drops every row the request kept, `forget`, and repairs in rounds, `_REPAIR_ROUNDS`, 6, at most. Each round's judging is `_judge_held`: its `judge_involved` judges every tree under the roots judged so far, at first the locked roots, along a path: the level 2 nodes the edit replaces, the nodes of what the runs met, `Met`, and each node these lead to, a finding's, a lister of one or a stale node, with the live root of each finding's node, until none is new; a later round goes on from where the last one's judging ended. Damage off it is left to the edit that meets it.
 6. `sort_findings` splits the findings into sure and unsure; any unsure one, or no sure one, fails the edit with no further repair, in any round.
 7. `RootLock.hold` locks the roots involved it does not hold in one `lock_roots` call; one refused raises `LockingError`. With any newly held, `_judge_held` drops the kept rows and what `Met.asked` holds, and judges and sorts again, until none is left. A path node, `Scope.path`, whose newest children cell is of the edit's time or later then raises `LockingError`. The roots newly held join those of earlier rounds.
-8. The round runs `_apply_scoped` with `Repair(retry=True)` holding the scope, its findings the sure ones, and in `beside` every root locked beyond the edit's own so far; each operation's `_apply` then calls `_rebuilt`, which runs `repair_edit` in place of `add_edges` or `remove_edges`.
-9. A round's run the gate passes is written: its log row holds `repair_text`, and `_repaired_lineage_rows` marks each root it replaced `REPAIRED`.
+8. The round runs `_apply_scoped` with `Repair(retry=True)` holding the scope, its findings the sure ones, and in `beside` every root locked beyond the edit's own so far; each operation's `_apply` then calls `_build`, which runs `repair_edit` in place of `add_edges` or `remove_edges`.
+9. A round's run the gate passes is written: its log row holds `repair_text`, and `_repaired_lineage` marks each root it replaced `REPAIRED`.
 10. A round's run raising `DamagedHierarchy` starts the next round when `records.unmet` keeps a finding of it, one holding a node outside the run's new IDs that no met finding of its kind and layer holds, and each kept finding is of a kind in `judging.PROVABLE`; the kept findings join those met, whole. A new finding of any other kind, such as `DETACHED`, ends the rounds on that raise, since no sort proves it. `_apply_scoped` lets that raise out undumped; a round another follows dumps nothing, and `_rerun` dumps and logs the ending round's raise once, an operation having one dump object.
 11. Each failure from step 4 on goes to `_fail_damaged`: a raise with no finding not met before, any other raise, and the last round's among them. The log row holds `failure_text` of the last round's `Repair`, and the edit's own roots read `REPAIR_ATTEMPTED` once a round's `Repair` exists.
 
@@ -231,7 +231,7 @@
   - A new node over kept children alone carries the old identity of the node they were under, for the lineage.
   - Its siblings are each old parent's children as `_correct` corrected them, by `correct_children`, so a child a listing parent drops is no sibling.
   - `_kept_by_another_parent` reads a moved child's parent as corrected, its live listing parent, an old ID the edit replaces, so the sibling check does not count the child kept by another parent.
-  - `_repaired_lineage_rows` lets several new roots replace several old ones: each new root's lineage holds the roots above its old nodes as former.
+  - `_repaired_lineage` lets several new roots replace several old ones: each new root's lineage holds the roots above its old nodes as former.
 - `_checked` then runs the gate on the result; the rows are built only after it returns, so a retry that fails writes nothing.
 - `repair_edit` gives the new root over the edit's added pairs first: a merge answers with all its new roots, and a viewer takes the first for the merged object.
 - The retry refuses, nothing written:

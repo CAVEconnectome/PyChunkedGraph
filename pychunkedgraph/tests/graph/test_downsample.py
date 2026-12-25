@@ -1,63 +1,11 @@
 """Tests for pychunkedgraph.graph.ocdbt.downsample."""
 
-import shutil
-import tempfile
-import threading
-import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import tensorstore as ts
 
 from pychunkedgraph.graph.ocdbt import downsample as ds
-from pychunkedgraph.graph.edits.locks import (
-    DownsampleBlockLock,
-    _downsample_block_lock_row_key,
-)
-from pychunkedgraph.graph import exceptions
-from pychunkedgraph.tests.helpers import (
-    RowKeyLockRegistry,
-    make_cg_with_row_key_lock_registry,
-)
-
-
-@pytest.fixture
-def local_ocdbt():
-    """3-scale file-backed OCDBT store with factor (2,2,1) between scales.
-
-    Matches the fixture in test_ocdbt.py so downsample behaviour can be
-    exercised end-to-end against real tensorstore handles.
-    """
-    tmpdir = tempfile.mkdtemp()
-    base = f"file://{tmpdir}/ocdbt/base"
-    mm = {"type": "segmentation", "data_type": "uint64", "num_channels": 1}
-
-    def mk(size, resolution, extra_mm=None):
-        spec = {
-            "driver": "neuroglancer_precomputed",
-            "kvstore": {"driver": "ocdbt", "base": base},
-            "scale_metadata": {
-                "size": size,
-                "resolution": resolution,
-                "encoding": "compressed_segmentation",
-                "compressed_segmentation_block_size": [8, 8, 8],
-                "chunk_size": [32, 32, 32],
-            },
-        }
-        if extra_mm:
-            spec["multiscale_metadata"] = extra_mm
-        return ts.open(spec, create=True).result()
-
-    scales = [
-        mk([64, 64, 32], [4, 4, 40], extra_mm=mm),
-        mk([32, 32, 32], [8, 8, 40]),
-        mk([16, 16, 32], [16, 16, 40]),
-    ]
-    resolutions = [[4, 4, 40], [8, 8, 40], [16, 16, 40]]
-
-    yield {"scales": scales, "resolutions": resolutions}
-    shutil.rmtree(tmpdir)
 
 
 def _make_meta(local_ocdbt_, voxel_bounds=None):
@@ -166,144 +114,19 @@ class TestProcessBlockInMemory:
         assert (mip1_outside == 0).all()
 
 
-class TestProcessBlockDispatcher:
-    def test_selects_in_memory_when_under_budget(self, local_ocdbt, monkeypatch):
-        """Typical small affected region → in-memory path."""
-        calls = {"in_memory": 0, "per_mip": 0}
-        monkeypatch.setattr(
-            ds,
-            "_process_block_in_memory",
-            lambda *a, **kw: calls.__setitem__("in_memory", calls["in_memory"] + 1),
-        )
-        monkeypatch.setattr(
-            ds,
-            "_process_block_per_mip",
-            lambda *a, **kw: calls.__setitem__("per_mip", calls["per_mip"] + 1),
-        )
-        meta = _make_meta(local_ocdbt)
-        ds.process_block(
-            meta, (0, 0, 0), [(np.array([0, 0, 0]), np.array([16, 16, 16]))]
-        )
-        assert calls == {"in_memory": 1, "per_mip": 0}
-
-    def test_selects_per_mip_when_over_budget(self, local_ocdbt, monkeypatch):
-        """When the base read would exceed budget, the per-mip path runs."""
-        calls = {"in_memory": 0, "per_mip": 0}
-        monkeypatch.setattr(
-            ds,
-            "_process_block_in_memory",
-            lambda *a, **kw: calls.__setitem__("in_memory", calls["in_memory"] + 1),
-        )
-        monkeypatch.setattr(
-            ds,
-            "_process_block_per_mip",
-            lambda *a, **kw: calls.__setitem__("per_mip", calls["per_mip"] + 1),
-        )
-        meta = _make_meta(local_ocdbt)
-        ds.process_block(
-            meta,
-            (0, 0, 0),
-            [(np.array([0, 0, 0]), np.array([128, 128, 32]))],
-            memory_budget_bytes=1,  # force the fallback
-        )
-        assert calls == {"in_memory": 0, "per_mip": 1}
-
-
-class TestDownsampleBlockRowKey:
-    def test_length(self):
-        assert len(_downsample_block_lock_row_key((0, 0, 0))) == 26
-
-    def test_deterministic(self):
-        assert _downsample_block_lock_row_key(
-            (7, 8, 9)
-        ) == _downsample_block_lock_row_key((7, 8, 9))
-
-    def test_distinct_coords_distinct_keys(self):
-        a = _downsample_block_lock_row_key((1, 0, 0))
-        b = _downsample_block_lock_row_key((0, 1, 0))
-        assert a != b
-
-    def test_hash_prefix_scatters(self):
-        """Adjacent block coords should not produce adjacent row keys (the whole
-        point of the hash prefix)."""
-        # Gather hash prefixes for a line of adjacent coords; they should span
-        # many distinct first-bytes, not cluster in one byte.
-        prefixes = {_downsample_block_lock_row_key((i, 0, 0))[0] for i in range(128)}
-        assert len(prefixes) > 32
-
-
-class TestDownsampleBlockLock:
-    def test_acquire_and_release(self):
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        with DownsampleBlockLock(cg, [(0, 0, 0), (1, 0, 0)], np.uint64(42)):
-            assert len(registry._held) == 2
-        assert registry._held == {}
-
-    def test_non_overlapping_concurrent(self):
-        """Two locks on disjoint block sets can coexist."""
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-        l1 = DownsampleBlockLock(cg, [(0, 0, 0)], np.uint64(1))
-        l2 = DownsampleBlockLock(cg, [(5, 5, 5)], np.uint64(2))
-        l1.__enter__()
-        l2.__enter__()
-        assert len(registry._held) == 2
-        l1.__exit__(None, None, None)
-        l2.__exit__(None, None, None)
-        assert registry._held == {}
-
-    def test_overlapping_contends(self, monkeypatch):
-        """Two overlapping acquisitions serialize: second blocks until first releases."""
-        # Short backoff so the waiting thread retries quickly after release.
-        monkeypatch.setattr(DownsampleBlockLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0.05)
-
-        registry = RowKeyLockRegistry()
-        cg = make_cg_with_row_key_lock_registry(registry)
-
-        l1 = DownsampleBlockLock(cg, [(0, 0, 0)], np.uint64(1))
-        l1.__enter__()
-
-        second_entered = threading.Event()
-        second_failed = threading.Event()
-
-        def second():
-            lock = DownsampleBlockLock(cg, [(0, 0, 0)], np.uint64(2))
-            try:
-                lock.__enter__()
-                second_entered.set()
-                lock.__exit__(None, None, None)
-            except exceptions.LockingError:
-                second_failed.set()
-
-        t = threading.Thread(target=second)
-        t.start()
-        time.sleep(0.2)
-        # l1 is still holding; second should not have entered.
-        assert not second_entered.is_set()
-        # Now release; second should succeed on its next retry.
-        l1.__exit__(None, None, None)
-        t.join(timeout=2.0)
-        assert second_entered.is_set()
-        assert not second_failed.is_set()
-        assert registry._held == {}
-
-    def test_partial_acquire_released_on_failure(self, monkeypatch):
-        """If any coord in the set fails to lock, prior ones are released."""
-        monkeypatch.setattr(DownsampleBlockLock, "_MAX_ACQUIRE_ATTEMPTS", 2)
-        monkeypatch.setattr(DownsampleBlockLock, "_ACQUIRE_BACKOFF_BASE_SEC", 0.01)
-
-        registry = RowKeyLockRegistry()
-        # Pre-hold (1,0,0) so the second coord always fails.
-        registry.lock_by_row_key(
-            _downsample_block_lock_row_key((1, 0, 0)), np.uint64(99)
-        )
-
-        cg = make_cg_with_row_key_lock_registry(registry)
-        lock = DownsampleBlockLock(cg, [(0, 0, 0), (1, 0, 0)], np.uint64(1))
-        with pytest.raises(exceptions.LockingError):
-            lock.__enter__()
-        # Only (1,0,0) should remain held, by the pre-existing holder.
-        assert len(registry._held) == 1
-        only_key = next(iter(registry._held))
-        assert only_key == _downsample_block_lock_row_key((1, 0, 0))
+@pytest.mark.parametrize(
+    "size, budget, path",
+    [
+        ([16, 16, 16], {}, "_process_block_in_memory"),
+        ([128, 128, 32], {"memory_budget_bytes": 1}, "_process_block_per_mip"),
+    ],
+)
+def test_a_block_past_its_memory_budget_is_read_a_mip_at_a_time(
+    local_ocdbt, monkeypatch, size, budget, path
+):
+    taken = []
+    for name in ("_process_block_in_memory", "_process_block_per_mip"):
+        monkeypatch.setattr(ds, name, lambda *_, name=name, **__: taken.append(name))
+    box = np.zeros(3, dtype=int), np.array(size)
+    ds.process_block(_make_meta(local_ocdbt), (0, 0, 0), [box], **budget)
+    assert taken == [path]

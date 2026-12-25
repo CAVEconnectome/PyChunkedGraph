@@ -1,10 +1,12 @@
 """Tests for pychunkedgraph.ingest.utils"""
 
-import io
-import sys
+from itertools import product
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import numpy as np
 import pytest
-from unittest.mock import MagicMock, patch
+from pytest import approx
 
 from pychunkedgraph.ingest.utils import (
     bootstrap,
@@ -53,391 +55,93 @@ class TestBootstrap:
         assert isinstance(ocdbt_config_dict, dict)
 
 
+def _manager(version: int):
+    """An ingest manager's stand-in, of a dataset of `version`."""
+    source = SimpleNamespace(DATA_VERSION=version)
+    meta = SimpleNamespace(data_source=source, resolution=np.array([4, 4, 40]))
+    return SimpleNamespace(cg_meta=meta)
+
+
 class TestPostprocessEdgeData:
-    def test_v2_passthrough(self):
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 2
+    def test_version_2_is_left_as_it_is(self):
+        edges = {"test": {"sv1": [1], "sv2": [2], "aff": [0.5], "area": [10]}}
+        assert postprocess_edge_data(_manager(2), edges) is edges
 
-            resolution = np.array([1, 1, 1])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {"test": {"sv1": [1], "sv2": [2], "aff": [0.5], "area": [10]}}
-        result = postprocess_edge_data(FakeIM(), edge_dict)
-        assert result == edge_dict
-
-    def test_v3(self):
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 3
-
-            resolution = np.array([4, 4, 40])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {
-            "test": {
-                "sv1": np.array([1]),
-                "sv2": np.array([2]),
-                "aff_x": np.array([0.1]),
-                "aff_y": np.array([0.2]),
-                "aff_z": np.array([0.3]),
-                "area_x": np.array([10]),
-                "area_y": np.array([20]),
-                "area_z": np.array([30]),
-            }
+    @pytest.mark.parametrize("version", [3, 4])
+    def test_the_axes_of_later_ones_are_summed_by_resolution(self, version):
+        """A file with nothing in it stays so."""
+        axes = {
+            **dict(aff_x=0.1, aff_y=0.2, aff_z=0.3, area_x=10, area_y=20, area_z=30),
+            **dict(sv1=1, sv2=2),
         }
-        result = postprocess_edge_data(FakeIM(), edge_dict)
-        assert "aff" in result["test"]
-        assert "area" in result["test"]
-        # aff = 0.1*4 + 0.2*4 + 0.3*40 = 0.4 + 0.8 + 12 = 13.2
-        np.testing.assert_almost_equal(result["test"]["aff"][0], 13.2)
+        held = {name: np.array([value]) for name, value in axes.items()}
+        edges = {"whole": held, "none": None, "empty": {}}
+        found = postprocess_edge_data(_manager(version), edges)
+        whole = {name: value.tolist() for name, value in found.pop("whole").items()}
+        area = [10 * 4 + 20 * 4 + 30 * 40]
+        assert whole == {"sv1": [1], "sv2": [2], "area": area, "aff": [approx(13.2)]}
+        assert found == {"none": {}, "empty": {}}
 
-    def test_empty_data(self):
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 3
-
-            resolution = np.array([1, 1, 1])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {"test": {}}
-        result = postprocess_edge_data(FakeIM(), edge_dict)
-        assert result["test"] == {}
-
-
-class TestRandomizeGridPoints:
-    def test_basic(self):
-        points = list(randomize_grid_points(2, 2, 2))
-        assert len(points) == 8
-        # All coordinates should be valid
-        for x, y, z in points:
-            assert 0 <= x < 2
-            assert 0 <= y < 2
-            assert 0 <= z < 2
-
-    def test_covers_all(self):
-        points = list(randomize_grid_points(3, 2, 1))
-        assert len(points) == 6
-        coords = {(x, y, z) for x, y, z in points}
-        assert len(coords) == 6
-
-
-class TestPostprocessEdgeDataUnknownVersion:
-    def test_version5_raises(self):
-        """Version 5 is not supported and should raise ValueError."""
-
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 5
-
-            resolution = np.array([1, 1, 1])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {"test": {"sv1": [1], "sv2": [2]}}
+    def test_a_version_nobody_knows_raises(self):
         with pytest.raises(ValueError, match="Unknown data_version"):
-            postprocess_edge_data(FakeIM(), edge_dict)
+            postprocess_edge_data(_manager(5), {"test": {"sv1": [1], "sv2": [2]}})
 
 
-class TestPostprocessEdgeDataV4SameAsV3:
-    def test_v4_same_code_path(self):
-        """Version 4 should use the same processing logic as v3 (combine xyz components)."""
-
-        class FakeMetaV3:
-            class data_source:
-                DATA_VERSION = 3
-
-            resolution = np.array([2, 2, 20])
-
-        class FakeMetaV4:
-            class data_source:
-                DATA_VERSION = 4
-
-            resolution = np.array([2, 2, 20])
-
-        class FakeIMv3:
-            cg_meta = FakeMetaV3()
-
-        class FakeIMv4:
-            cg_meta = FakeMetaV4()
-
-        edge_dict_v3 = {
-            "test": {
-                "sv1": np.array([10]),
-                "sv2": np.array([20]),
-                "aff_x": np.array([0.1]),
-                "aff_y": np.array([0.2]),
-                "aff_z": np.array([0.3]),
-                "area_x": np.array([5]),
-                "area_y": np.array([6]),
-                "area_z": np.array([7]),
-            }
-        }
-        edge_dict_v4 = {
-            "test": {
-                "sv1": np.array([10]),
-                "sv2": np.array([20]),
-                "aff_x": np.array([0.1]),
-                "aff_y": np.array([0.2]),
-                "aff_z": np.array([0.3]),
-                "area_x": np.array([5]),
-                "area_y": np.array([6]),
-                "area_z": np.array([7]),
-            }
-        }
-
-        result_v3 = postprocess_edge_data(FakeIMv3(), edge_dict_v3)
-        result_v4 = postprocess_edge_data(FakeIMv4(), edge_dict_v4)
-
-        # Both versions should produce the same combined aff and area values
-        np.testing.assert_array_almost_equal(
-            result_v3["test"]["aff"], result_v4["test"]["aff"]
-        )
-        np.testing.assert_array_almost_equal(
-            result_v3["test"]["area"], result_v4["test"]["area"]
-        )
-        np.testing.assert_array_equal(
-            result_v3["test"]["sv1"], result_v4["test"]["sv1"]
-        )
-        np.testing.assert_array_equal(
-            result_v3["test"]["sv2"], result_v4["test"]["sv2"]
-        )
+def test_random_grid_points_are_each_point_once():
+    points = [tuple(map(int, point)) for point in randomize_grid_points(3, 2, 2)]
+    assert sorted(points) == list(product(range(3), range(2), range(2)))
 
 
-class TestChunkIdStr:
-    def test_basic(self):
-        result = chunk_id_str(3, [1, 2, 3])
-        assert result == "3_1_2_3"
-
-    def test_layer_zero(self):
-        result = chunk_id_str(0, [0, 0, 0])
-        assert result == "0_0_0_0"
-
-    def test_tuple_coords(self):
-        result = chunk_id_str(5, (10, 20, 30))
-        assert result == "5_10_20_30"
-
-    def test_single_coord(self):
-        result = chunk_id_str(2, [7])
-        assert result == "2_7"
+@pytest.mark.parametrize("coords", [[1, 2, 3], (1, 2, 3), np.array([1, 2, 3])])
+def test_a_chunk_s_name_is_its_layer_and_its_coordinates(coords):
+    assert chunk_id_str(3, coords) == "3_1_2_3"
 
 
-class TestMoveUp:
-    def test_writes_escape_code_to_stdout(self):
-        """move_up() writes the ANSI escape code for cursor-up to stdout."""
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            move_up(3)
-        finally:
-            sys.stdout = old_stdout
-        assert captured.getvalue() == "\033[3A"
-
-    def test_default_one_line(self):
-        """move_up() with no argument moves up 1 line."""
-        captured = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = captured
-        try:
-            move_up()
-        finally:
-            sys.stdout = old_stdout
-        assert captured.getvalue() == "\033[1A"
+@pytest.mark.parametrize("lines, code", [((), "\033[1A"), ((3,), "\033[3A")])
+def test_moving_up_writes_the_escape_code(capsys, lines, code):
+    move_up(*lines)
+    assert capsys.readouterr().out == code
 
 
 class TestGetChunksNotDone:
-    def _make_mock_imanager(self):
+    """The chunks, or the splits of each, that Redis does not hold as done."""
+
+    _COORDS = [[0, 0, 0], [1, 0, 0]]
+    _SPLITS = [([0, 0, 0], 0), ([0, 0, 0], 1), ([1, 0, 0], 0), ([1, 0, 0], 1)]
+
+    @pytest.mark.parametrize(
+        "splits, every, names",
+        [
+            (0, _COORDS, ["0_0_0", "1_0_0"]),
+            (2, _SPLITS, ["0_0_0_0", "0_0_0_1", "1_0_0_0", "1_0_0_1"]),
+        ],
+    )
+    def test_those_left(self, splits, every, names):
+        """All of them where Redis does not answer."""
         imanager = MagicMock()
-        imanager.redis = MagicMock()
-        return imanager
-
-    def test_all_completed_returns_empty(self):
-        """When all coords are completed in redis, returns empty list."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
-        # All marked as completed (1 = member of the set)
-        imanager.redis.smismember.return_value = [1, 1, 1]
-        result = get_chunks_not_done(imanager, layer=2, coords=coords)
-        assert result == []
-
-    def test_some_not_completed_returns_those(self):
-        """When some coords are not completed, returns those coords."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
-        # First is completed, second and third are not
-        imanager.redis.smismember.return_value = [1, 0, 0]
-        result = get_chunks_not_done(imanager, layer=2, coords=coords)
-        assert result == [[1, 0, 0], [0, 1, 0]]
-
-    def test_redis_exception_returns_all_coords(self):
-        """When redis raises an exception, returns all coords as fallback."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0], [1, 0, 0]]
-        imanager.redis.smismember.side_effect = Exception("Redis down")
-        result = get_chunks_not_done(imanager, layer=2, coords=coords)
-        assert result == coords
+        asked = imanager.redis.smismember
+        ask = lambda: get_chunks_not_done(imanager, 3, self._COORDS, splits=splits)
+        for done in ([1] * len(every), [1, 0] * (len(every) // 2)):
+            asked.return_value = done
+            assert ask() == [one for one, held in zip(every, done) if not held]
+        asked.assert_called_with("3c", names)
+        asked.side_effect = Exception("Redis down")
+        assert ask() == every
 
 
-class TestJobTypeGuard:
-    @patch("pychunkedgraph.ingest.utils.get_redis_connection")
-    def test_same_job_type_runs_normally(self, mock_get_redis):
-        """When current job_type matches, decorated function runs normally."""
-        mock_redis = MagicMock()
-        mock_redis.get.return_value = b"ingest"
-        mock_get_redis.return_value = mock_redis
-
-        @job_type_guard("ingest")
-        def my_func():
-            return "success"
-
-        assert my_func() == "success"
-
-    @patch("pychunkedgraph.ingest.utils.get_redis_connection")
-    def test_different_job_type_calls_exit(self, mock_get_redis):
-        """When current job_type differs, exit(1) is called."""
-        mock_redis = MagicMock()
-        mock_redis.get.return_value = b"upgrade"
-        mock_get_redis.return_value = mock_redis
-
-        @job_type_guard("ingest")
-        def my_func():
-            return "success"
-
-        with pytest.raises(SystemExit) as exc_info:
-            my_func()
-        assert exc_info.value.code == 1
-
-    @patch("pychunkedgraph.ingest.utils.get_redis_connection")
-    def test_no_current_type_runs_normally(self, mock_get_redis):
-        """When no current job_type is set in redis, decorated function runs normally."""
-        mock_redis = MagicMock()
-        mock_redis.get.return_value = None
-        mock_get_redis.return_value = mock_redis
-
-        @job_type_guard("ingest")
-        def my_func():
-            return "success"
-
-        assert my_func() == "success"
-
-
-# =====================================================================
-# Additional pure unit tests
-# =====================================================================
-
-
-class TestGetChunksNotDoneWithSplits:
-    """Test get_chunks_not_done with splits > 0."""
-
-    def _make_mock_imanager(self):
-        imanager = MagicMock()
-        imanager.redis = MagicMock()
-        return imanager
-
-    def test_get_chunks_not_done_with_splits(self):
-        """When splits > 0, should expand coords with split indices."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0], [1, 0, 0]]
-        splits = 2
-        # With 2 coords and 2 splits, we get 4 entries:
-        # (0,0,0) split 0, (0,0,0) split 1, (1,0,0) split 0, (1,0,0) split 1
-        # All completed
-        imanager.redis.smismember.return_value = [1, 1, 1, 1]
-        result = get_chunks_not_done(imanager, layer=2, coords=coords, splits=splits)
-        assert result == []
-
-    def test_get_chunks_not_done_with_splits_some_incomplete(self):
-        """When splits > 0 and some are not done, return the incomplete (coord, split) tuples."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0], [1, 0, 0]]
-        splits = 2
-        # 4 entries, only first is completed
-        imanager.redis.smismember.return_value = [1, 0, 1, 0]
-        result = get_chunks_not_done(imanager, layer=2, coords=coords, splits=splits)
-        # Should return the (coord, split) tuples that are not done
-        assert len(result) == 2
-        assert result[0] == ([0, 0, 0], 1)
-        assert result[1] == ([1, 0, 0], 1)
-
-    def test_get_chunks_not_done_splits_redis_error(self):
-        """When redis raises with splits > 0, should return split_coords as fallback."""
-        imanager = self._make_mock_imanager()
-        coords = [[0, 0, 0]]
-        splits = 2
-        imanager.redis.smismember.side_effect = Exception("Redis down")
-        result = get_chunks_not_done(imanager, layer=2, coords=coords, splits=splits)
-        # Should return all (coord, split) tuples
-        assert len(result) == 2
-        assert result[0] == ([0, 0, 0], 0)
-        assert result[1] == ([0, 0, 0], 1)
-
-    def test_get_chunks_not_done_splits_coord_str_format(self):
-        """With splits, redis keys should include the split index."""
-        imanager = self._make_mock_imanager()
-        coords = [[2, 3, 4]]
-        splits = 1
-        imanager.redis.smismember.return_value = [0]
-        get_chunks_not_done(imanager, layer=3, coords=coords, splits=splits)
-        # Check the coords_strs passed to smismember
-        call_args = imanager.redis.smismember.call_args
-        assert call_args[0][0] == "3c"
-        assert call_args[0][1] == ["2_3_4_0"]
-
-
-class TestPostprocessEdgeDataNoneValues:
-    """Test postprocess_edge_data when edge_dict values are None."""
-
-    def test_postprocess_edge_data_none_values(self):
-        """When edge_dict[k] is None, the key should be in result with empty dict."""
-
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 3
-
-            resolution = np.array([4, 4, 40])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {"test_key": None}
-        result = postprocess_edge_data(FakeIM(), edge_dict)
-        assert "test_key" in result
-        assert result["test_key"] == {}
-
-    def test_postprocess_edge_data_v4_none_values(self):
-        """Version 4 with None values should also produce empty dict."""
-
-        class FakeMeta:
-            class data_source:
-                DATA_VERSION = 4
-
-            resolution = np.array([4, 4, 40])
-
-        class FakeIM:
-            cg_meta = FakeMeta()
-
-        edge_dict = {
-            "a": None,
-            "b": {
-                "sv1": np.array([1]),
-                "sv2": np.array([2]),
-                "aff_x": np.array([0.1]),
-                "aff_y": np.array([0.2]),
-                "aff_z": np.array([0.3]),
-                "area_x": np.array([10]),
-                "area_y": np.array([20]),
-                "area_z": np.array([30]),
-            },
-        }
-        result = postprocess_edge_data(FakeIM(), edge_dict)
-        assert result["a"] == {}
-        assert "aff" in result["b"]
-        assert "area" in result["b"]
+@pytest.mark.parametrize(
+    "current, runs", [(b"ingest", True), (None, True), (b"upgrade", False)]
+)
+def test_a_command_runs_unless_a_job_of_another_type_does(monkeypatch, current, runs):
+    redis = MagicMock()
+    redis.get.return_value = current
+    monkeypatch.setattr(
+        "pychunkedgraph.ingest.utils.get_redis_connection", lambda: redis
+    )
+    command = job_type_guard("ingest")(lambda: "ran")
+    if runs:
+        assert command() == "ran"
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            command()
+        assert stopped.value.code == 1

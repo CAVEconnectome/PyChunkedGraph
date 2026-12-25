@@ -48,12 +48,17 @@ def roots_in_state(cg, state: States) -> np.ndarray:
     return cg.client.read_node_ids_holding(first, last, INTEGRITY, state.value)
 
 
-def repair_text(found: DamagedHierarchy, repair: Repair) -> str:
+def repair_text(found: DamagedHierarchy, repair: Repair | None) -> str:
     """
-    What an edit's first run met and what the retry's `repair` rebuilt, for the edit's
-    log row: the row of an edit a retry let through holds this text alone.
+    For the edit's log row: what its first run met, the findings `found` holds or else its
+    message; then what the retry's `repair` rebuilt, "repair not run" when no retry ran.
+    The row of an edit a retry let through holds this text alone.
     """
-    return _text(found, repair)
+    done = "repair not run"
+    if repair is not None:
+        done = f"retry's repair {_did(repair)}"
+    met = _stated(found.findings) if found.findings else str(found)
+    return f"damaged hierarchy, {met}\n{done}"
 
 
 def failure_text(
@@ -69,24 +74,12 @@ def failure_text(
     of the edit is written. Each part lists ten ids at most beside their
     count, so it is bounded.
     """
-    lines = [_text(found, repair)]
+    lines = [repair_text(found, repair)]
     lines.append(f"failed on {type(last).__name__}: {str(last)[:_MESSAGE_SHOWN]}")
     for finding in getattr(last, "findings", ()):
         lines.append(_stated([finding]))
         lines.extend(_under_other_roots(cg, finding.nodes[:_IDS_SHOWN], roots))
     return "\n".join(lines)
-
-
-def _text(found: DamagedHierarchy, repair: Repair | None) -> str:
-    """
-    What the first run met: the findings `found` holds, or else its message; then what
-    the retry's `repair` did, and "repair not run" when no retry ran.
-    """
-    done = "repair not run"
-    if repair is not None:
-        done = f"retry's repair {_did(repair)}"
-    met = _stated(found.findings) if found.findings else str(found)
-    return f"damaged hierarchy, {met}\n{done}"
 
 
 def _did(repair: Repair) -> str:
