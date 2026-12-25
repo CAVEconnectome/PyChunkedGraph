@@ -84,6 +84,34 @@ class TestRootLock:
         with RootLock(cg, np.array([new_root])) as lock:
             assert lock.lock_acquired
 
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("lets_go", [False, True])
+    def test_a_write_does_not_begin_once_another_took_the_root(
+        self, simple_graph, monkeypatch, lets_go
+    ):
+        """Its process stood still, between the renewal of its lock and its lock for good,
+        for longer than the first holds."""
+        cg, _, root_id = simple_graph
+        kind, mine = type(cg.client), cg.id_client.create_operation_id()
+        renew = kind.renew_locks
+
+        def stands_still_then(self, root_ids, operation_id):
+            renewed = renew(self, root_ids, operation_id)
+            time.sleep(cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds() + 0.1)
+            assert self.lock_root(root_id, _ANOTHER_EDIT)
+            if lets_go:
+                self.unlock_root(root_id, _ANOTHER_EDIT)
+            return renewed
+
+        monkeypatch.setattr(kind, "renew_locks", stands_still_then)
+        with RootLock(cg, root_id, operation_id=mine) as lock:
+            with pytest.raises(exceptions.LockingError, match="or by another since"):
+                with locks.IndefiniteRootLock(
+                    cg, mine, root_id, future_root_ids_d=lock.future_root_ids_d
+                ):
+                    raise AssertionError("the write began")
+        assert cg.client.lock_root_indefinitely(root_id, _ANOTHER_EDIT)
+
 
 class TestWhatALockReads:
     """The roots that replaced the asked ones are followed, those before them never."""

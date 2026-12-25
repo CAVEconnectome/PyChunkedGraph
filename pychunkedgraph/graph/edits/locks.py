@@ -185,7 +185,8 @@ class IndefiniteRootLock:
     Attempts to lock the requested root IDs using a unique operation ID.
     Assumes the root IDs have already been locked temporally.
     Also renews temporal lock before creating locking indefinitely,
-    fails to lock indefinitely if the temporal lock cannot be re-acquired.
+    fails to lock indefinitely if the temporal lock cannot be re-acquired,
+    or if another operation took a root since, for however short.
 
     :raises exceptions.LockingError:
     when a root ID lock cannot be renewed
@@ -234,9 +235,12 @@ class IndefiniteRootLock:
             root_ids=self.root_ids,
             operation_id=self.operation_id,
             future_root_ids_d=self.future_root_ids_d,
+            leased=True,
         )
         if not self.acquired:
-            raise exceptions.LockingError(f"{failed} have been locked indefinitely.")
+            raise exceptions.LockingError(
+                f"{failed} have been locked indefinitely, or by another since."
+            )
         return self
 
     def __exit__(self, exception_type, exception_value, traceback):
