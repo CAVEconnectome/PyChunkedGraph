@@ -1081,6 +1081,9 @@ class TestUndoEdgeValidation:
         # The inverse of a merge is a split, so removed_edges should be set
         assert hasattr(undo_op, "removed_edges")
         assert undo_op.removed_edges.shape[1] == 2
+        # The edge the merge stored is there one way round, as its ends share a chunk.
+        undo_op.execute()
+        assert cg.get_root(sv0) != cg.get_root(sv1)
 
     @pytest.mark.timeout(60)
     def test_undo_noop_when_split_already_undone(self, gen_graph):
