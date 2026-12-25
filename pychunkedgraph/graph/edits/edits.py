@@ -14,6 +14,7 @@ from collections import defaultdict
 
 import fastremap
 import numpy as np
+from kvdbclient.base import SharedCell
 from kvdbclient.overlap import Begun
 
 from ... import get_logger
@@ -138,40 +139,29 @@ def check_fake_edges(
         )
         return inactive_edges, []
 
-    rows = []
     supervoxels = atomic_edges.ravel()
     # fake edges are stored with l2 chunks
     chunk_ids = cg.get_chunk_ids_from_node_ids(
         cg.get_parents(supervoxels, time_stamp=parent_ts)
     )
     sv_l2chunk_id_d = dict(zip(supervoxels.tolist(), chunk_ids))
+    # Those of a chunk are one cell, with those of any other merge there of this time.
+    stored = defaultdict(list)
     for edge in atomic_edges:
         id1, id2 = sv_l2chunk_id_d[edge[0]], sv_l2chunk_id_d[edge[1]]
-        val_dict = {}
-        val_dict[attributes.Connectivity.FakeEdges] = np.array(
-            [[edge]], dtype=basetypes.NODE_ID
+        if id1 != id2:
+            stored[id1].append(edge)
+        stored[id2].append(edge[::-1])
+    column = attributes.Connectivity.FakeEdges
+    return atomic_edges, [
+        SharedCell(
+            serializers.serialize_uint64(chunk_id, fake_edges=True),
+            column,
+            np.array(edges, dtype=basetypes.NODE_ID),
+            time_stamp,
         )
-        id1 = serializers.serialize_uint64(id1, fake_edges=True)
-        rows.append(
-            cg.client.mutate_row(
-                id1,
-                val_dict,
-                time_stamp=time_stamp,
-            )
-        )
-        val_dict = {}
-        val_dict[attributes.Connectivity.FakeEdges] = np.array(
-            [edge[::-1]], dtype=basetypes.NODE_ID
-        )
-        id2 = serializers.serialize_uint64(id2, fake_edges=True)
-        rows.append(
-            cg.client.mutate_row(
-                id2,
-                val_dict,
-                time_stamp=time_stamp,
-            )
-        )
-    return atomic_edges, rows
+        for chunk_id, edges in stored.items()
+    ]
 
 
 def components(pairs: Iterable, ids: np.ndarray) -> list[np.ndarray]:
