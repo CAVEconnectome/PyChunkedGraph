@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from ..helpers import SV, build_graph
+from ...graph import attributes, serializers
 from ...graph.operation import GraphEditOperation, MergeOperation, SplitOperation
 from ...graph.exceptions import PreconditionError
 
@@ -1199,6 +1200,14 @@ class TestEarliestTimestamp:
         ts = cg.get_earliest_timestamp()
         assert ts is not None
         assert isinstance(ts, datetime)
+        logs = attributes.OperationLogs
+        first = cg.client.read_log_entry(1)[0][logs.OperationTimeStamp]
+        assert ts == first - timedelta(milliseconds=500)
+        # An edit asked before it that was made after it leaves the answer as it is.
+        later = {logs.OperationTimeStamp: first + timedelta(seconds=8), logs.UserID: ""}
+        row = cg.client.mutate_row(serializers.serialize_uint64(np.uint64(0)), later)
+        cg.client.write([row])
+        assert cg.get_earliest_timestamp() == ts
 
     @pytest.mark.timeout(30)
     def test_get_earliest_timestamp_stamped_by_root_build(self, gen_graph):
