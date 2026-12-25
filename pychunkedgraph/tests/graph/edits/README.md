@@ -22,6 +22,7 @@ the `assert_graph_unchanged` context manager.
 | multicut | path-augmented cut over real supervoxel data | multi-source / multi-sink cut | supervoxel-split-required is signalled |
 | undo / redo | split ↔ merge inversion | state restoration; chain resolution; subgraph leaves preserved; edge re-validation on undo | — |
 | supervoxel split | supervoxel-level split over real watershed data | split applied | — |
+| merges made as one edit, `../waiting_edits/test_combined.py` | random graphs; a row of touching objects; one chunk | each activates what it does made after those before it; each keeps its log row, its place in the history and its undo; undone and redone whole; finished whole after its process died | damage met; its locks lost before its write |
 | any, its process dying in its write | an object over four chunks; random graphs, sound and damaged | finished by the next edit after any number of its rows landed, also after a try at it that died too | while its process may live; with the gate off; one that ever split supervoxels; once an edit changed a half that opened alone |
 
 Per-operation **atomicity** (graph unchanged after a rejected edit) is asserted for

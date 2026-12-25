@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import Dict
@@ -77,6 +78,7 @@ class GraphEditOperation(ABC):
         "sink_coords",
         "parent_ts",
         "privileged_mode",
+        "root_lock",
         "_repaired",
         "_ids",
         "_log_created",
@@ -93,6 +95,9 @@ class GraphEditOperation(ABC):
         ["operation_id", "new_root_ids", "new_lvl2_ids", "old_root_ids", "seg_bbox"],
         defaults=(None,),
     )
+    #: The kinds of edits that modules of their own hold, by a column that is empty in the
+    #: log row of any other kind. Such a module enters its own as it is imported.
+    by_column: Dict[attributes._Attribute, Type["GraphEditOperation"]] = {}
 
     def __init__(
         self,
@@ -116,6 +121,9 @@ class GraphEditOperation(ABC):
         # This is intended to be used in extremely rare cases to fix errors
         # caused by failed writes.
         self.privileged_mode = False
+        # What a run locks its roots with: called with them, the operation ID and
+        # `privileged_mode`, it gives the lock to enter.
+        self.root_lock: Callable[..., Any] = partial(locks.RootLock, cg)
         # What the first run met and the retry left out, once the retry let this edit
         # through: the text of its log row's exception column, empty for an edit that
         # met no damage.
@@ -201,6 +209,9 @@ class GraphEditOperation(ABC):
             return UndoOperation
         if attributes.OperationLogs.RedoOperationID in log_record:
             return RedoOperation
+        for column, kind in GraphEditOperation.by_column.items():
+            if np.any(log_record.get(column, 0)):
+                return kind
         if attributes.OperationLogs.AddedEdge in log_record:
             return MergeOperation
         if attributes.OperationLogs.RemovedEdge in log_record:
@@ -244,6 +255,8 @@ class GraphEditOperation(ABC):
         log_record_type = cls.get_log_record_type(
             log_record, multicut_as_split=multicut_as_split
         )
+        if log_record_type in cls.by_column.values():
+            return log_record_type.from_log(cg, log_record)
         user_id = log_record[attributes.OperationLogs.UserID]
 
         if log_record_type is UndoOperation:
@@ -923,8 +936,7 @@ class GraphEditOperation(ABC):
             # The lock judges its roots from storage, so a root another edit replaced
             # since this request read it leads the lock to its successors.
             forget(self.cg, root_ids)
-            with locks.RootLock(
-                self.cg,
+            with self.root_lock(
                 root_ids,
                 operation_id=operation_id,
                 privileged_mode=self.privileged_mode,
@@ -1046,6 +1058,7 @@ class GraphEditOperation(ABC):
             roots = {serializers.serialize_uint64(root) for root in roots}
             last = [row for row in affected_records if row.row_key in roots]
             rest = [row for row in affected_records if row.row_key not in roots]
+            rest += self._ending(lock.operation_id, timestamp)
             if self._finishing is not None:
                 last += self._replace_landed(lock.operation_id, new_root_ids, timestamp)
             self.cg.client.write(
@@ -1067,6 +1080,11 @@ class GraphEditOperation(ABC):
                 self.cg.client.write([log_row(statuses.WRITE_STARTED)])
                 raise
         return result
+
+    def _ending(self, operation_id: np.uint64, timestamp: datetime) -> List[Any]:
+        """Rows, beside its own and its trees', that are in once its log row says that it
+        succeeded."""
+        return []
 
     def _replace_landed(self, operation_id, new_root_ids, timestamp) -> List[Any]:
         """Lock for good the new roots an earlier try landed; the rows that give each the

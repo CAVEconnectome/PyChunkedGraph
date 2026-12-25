@@ -51,6 +51,7 @@ _HANDLERS = "pychunkedgraph.app.segmentation.common"
 _UTILS = "pychunkedgraph.app.app_utils"
 _CG = "pychunkedgraph.graph.chunkedgraph:ChunkedGraph"
 _OP = "pychunkedgraph.graph.operation"
+_WAITING = "pychunkedgraph.graph.waiting_edits"
 _LOCKS = "pychunkedgraph.graph.edits.locks"
 _EDITS = "pychunkedgraph.graph.edits.edits"
 _PARENTS = "pychunkedgraph.graph.edits.edits:CreateParentNodes"
@@ -80,11 +81,19 @@ SPANS: tuple[Span, ...] = (
     Span("finish_dead", f"{_OP}:GraphEditOperation._finish_dead", memory=True),
     Span("execute", f"{_OP}:GraphEditOperation.execute", memory=True),
     Span("execute", f"{_OP}:_Superseding.execute", memory=True),
+    # What an edit does that meets a busy object: its wait, the lead it takes at its turn,
+    # and the merges it takes along.
+    Span("wait", f"{_WAITING}.waiting:_Waiting.until_made", memory=True),
+    Span("combine", f"{_WAITING}.waiting:_Waiting._lead", memory=True),
+    Span("take_along", f"{_WAITING}.waiting:_Waiting._take_along"),
     Span("root_ids", f"{_OP}:MergeOperation._update_root_ids"),
     Span("root_ids", f"{_OP}:SplitOperation._update_root_ids"),
     Span("root_ids", f"{_OP}:MulticutOperation._update_root_ids"),
     Span("root_ids", f"{_OP}:_Superseding._update_root_ids"),
     Span("lock", f"{_LOCKS}:RootLock.__enter__", memory=True, then=_note_operation),
+    Span(
+        "lock", f"{_WAITING}.locked:Taken.__enter__", memory=True, then=_note_operation
+    ),
     Span("unlock", f"{_LOCKS}:RootLock.__exit__"),
     Span("lock_indefinite", f"{_LOCKS}:IndefiniteRootLock.__enter__"),
     Span("unlock_indefinite", f"{_LOCKS}:IndefiniteRootLock.__exit__"),
@@ -99,6 +108,7 @@ SPANS: tuple[Span, ...] = (
     Span("apply", f"{_OP}:UndoOperation._apply", memory=True),
     Span("merge_preprocess", f"{_EDITS}:merge_preprocess"),
     Span("check_fake_edges", f"{_EDITS}:check_fake_edges"),
+    Span("activated_in_order", f"{_WAITING}.activated:activated_in_order"),
     Span("activated_edges", "pychunkedgraph.graph.misc:get_activated_edges"),
     Span("edges_status", "pychunkedgraph.graph.edges.utils:get_edges_status"),
     Span("multicut", f"{_CUT}:run_multicut", memory=True),

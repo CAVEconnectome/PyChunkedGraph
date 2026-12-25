@@ -8,6 +8,7 @@ from networkx.algorithms.dag import ancestors as nx_ancestors
 
 from pychunkedgraph.graph import attributes
 from pychunkedgraph.graph import basetypes
+from pychunkedgraph.graph.waiting_edits.log import by_merge, individual
 
 
 class SegmentHistory:
@@ -68,12 +69,23 @@ class SegmentHistory:
             )
         return self._root_id_timestamp_dict
 
+    def _read_operations(self) -> None:
+        """Read the log rows of the operations in the lineage, and tell which roots each
+        replaced: merges made as one edit each for itself."""
+        replaced = collections.defaultdict(list)
+        for root_id, operation_id in self.root_id_operation_id_dict.items():
+            replaced[operation_id].append(root_id)
+        rows = self.cg.client.read_log_entries(
+            np.array(list(replaced), dtype=basetypes.OPERATION_ID)
+        )
+        self._log_rows_cache, self._operation_id_root_id_dict = by_merge(
+            self.cg, rows, replaced
+        )
+
     @property
     def operation_id_root_id_dict(self):
         if self._operation_id_root_id_dict is None:
-            self._operation_id_root_id_dict = collections.defaultdict(list)
-            for root_id, operation_id in self.root_id_operation_id_dict.items():
-                self._operation_id_root_id_dict[operation_id].append(root_id)
+            self._read_operations()
         return self._operation_id_root_id_dict
 
     @property
@@ -85,7 +97,7 @@ class SegmentHistory:
     @property
     def _log_rows(self):
         if self._log_rows_cache is None:
-            self._log_rows_cache = self.cg.client.read_log_entries(self.operation_ids)
+            self._read_operations()
         return self._log_rows_cache
 
     @property
@@ -155,6 +167,7 @@ class SegmentHistory:
             user_list = []
             before_root_ids_list = []
             after_root_ids_list = []
+            combined_list = []
 
             operation_ids = self.past_operation_ids(root_id=root_id)
             sorted_operation_ids = np.sort(operation_ids)
@@ -163,6 +176,7 @@ class SegmentHistory:
                 is_merge_list.append(entry.is_merge)
                 timestamp_list.append(entry.timestamp)
                 user_list.append(entry.user_id)
+                combined_list.append(entry.combined_operation_id)
 
                 sv_ids_original_root = original_root_id_lookup_vec(entry.edges_failsafe)
                 sv_ids_current_root = current_root_id_lookup_vec(entry.edges_failsafe)
@@ -189,6 +203,7 @@ class SegmentHistory:
                     "is_merge": is_merge_list,
                     "in_neuron": is_in_neuron_list,
                     "is_relevant": is_relevant_list,
+                    "combined_operation_id": combined_list,
                 }
             )
         return tabular_changelogs
@@ -230,7 +245,10 @@ class SegmentHistory:
             if len(before_col) == 0:
                 past_ids = np.empty((0), dtype=basetypes.NODE_ID)
             else:
+                # Merges made as one edit can have joined the same object.
                 past_ids = np.concatenate(before_col, dtype=basetypes.NODE_ID)
+                _, first = np.unique(past_ids, return_index=True)
+                past_ids = past_ids[np.sort(first)]
 
             operation_ids = np.array(
                 tabular_changelog["operation_id"], dtype=basetypes.NODE_ID
@@ -283,15 +301,13 @@ class SegmentHistory:
         if len(ancs) == 0:
             return np.array([], dtype=int)
 
-        ancs = fastremap.unique(np.array(ancs, dtype=np.uint64))
-        operation_ids = []
-        for anc in ancs:
-            operation_ids.append(self.root_id_operation_id_dict.get(anc, 0))
-
-        operation_ids = np.array(operation_ids)
-        operation_ids = fastremap.unique(operation_ids)
-        operation_ids = operation_ids[operation_ids != 0]
-        return operation_ids
+        ancs = set(ancs)
+        operation_ids = [
+            operation_id
+            for operation_id, replaced in self.operation_id_root_id_dict.items()
+            if operation_id != 0 and not ancs.isdisjoint(replaced)
+        ]
+        return np.sort(np.array(operation_ids, dtype=basetypes.OPERATION_ID))
 
     def tabular_changelog(self, root_id=None, filtered=False):
         if len(self.root_ids) == 1:
@@ -390,6 +406,11 @@ class LogEntry:
         return "merge" if self.is_merge else "split"
 
     @property
+    def combined_operation_id(self):
+        """The operation that made this merge with others as one edit; 0 for none."""
+        return self.row.get(attributes.OperationLogs.CombinedOperationID, 0)
+
+    @property
     def root_ids(self):
         return self.row[attributes.OperationLogs.RootID]
 
@@ -442,7 +463,7 @@ class LogEntry:
 
 def get_all_log_entries(cg):
     log_entries = []
-    log_rows = cg.client.read_log_entries()
+    log_rows = individual(cg.client.read_log_entries())
     for operation_id in range(cg.client.get_max_operation_id()):
         try:
             log_entries.append(

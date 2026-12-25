@@ -51,7 +51,8 @@ def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
 
 
 class RootLock:
-    """Attempts to lock the requested root IDs using a unique operation ID.
+    """Attempts to lock the requested root IDs using a unique operation ID, asking for
+    them `tries` times, `_ROOT_TRIES` unless given.
     The tree under a root it locks is whole, `are_whole`.
     :raises exceptions.LockingError: throws when one or more root ID locks could not be
         acquired.
@@ -65,6 +66,7 @@ class RootLock:
         "operation_id",
         "privileged_mode",
         "future_root_ids_d",
+        "tries",
     ]
     # FIXME: `locked_root_ids` is only required and exposed because `cg.client.lock_roots`
     #        currently might lock different (more recent) root IDs than requested.
@@ -76,8 +78,10 @@ class RootLock:
         *,
         operation_id: np.uint64 = None,
         privileged_mode: bool = False,
+        tries: int | None = None,
     ) -> None:
         self.cg = cg
+        self.tries = tries or _ROOT_TRIES
         self.root_ids = np.atleast_1d(root_ids)
         self.locked_root_ids = []
         self.lock_acquired = False
@@ -108,8 +112,9 @@ class RootLock:
             root_ids=self.root_ids,
             operation_id=self.operation_id,
             future_root_ids_d=self.future_root_ids_d,
-            max_tries=_ROOT_TRIES,
-            waittime_s=_ROOT_WAIT_S,
+            max_tries=self.tries,
+            # The client waits after its last try too.
+            waittime_s=_ROOT_WAIT_S if self.tries > 1 else 0,
         )
         if not self.lock_acquired:
             raise exceptions.LockingError("Could not acquire root lock")
@@ -125,7 +130,7 @@ class RootLock:
         waited for as one held is: that edit still writes the tree, or its process died.
         What was read before it ended is dropped.
         """
-        for left in range(_ROOT_TRIES - 1, -1, -1):
+        for left in range(self.tries - 1, -1, -1):
             whole = are_whole(self.cg, self.root_ids)
             if whole.all():
                 return

@@ -1,7 +1,8 @@
 """
 Which module may import which: the edit code takes from the repair package only its three
 leaves, the records, the exception and the proof; `operation.py` alone wires in the gate;
-and the edges package knows nothing of the edits package.
+the edges package knows nothing of the edits package; and no edit code knows of the edits
+that wait or of the combined operation.
 """
 
 import ast
@@ -16,6 +17,7 @@ _GRAPH = Path(edits.__file__).resolve().parent.parent
 _EDITS = "pychunkedgraph.graph.edits"
 _REPAIR = f"{_EDITS}.repair"
 _LEAVES = tuple(f"{_REPAIR}.{leaf}" for leaf in ("exceptions", "records", "proof"))
+_WAITING = "pychunkedgraph.graph.waiting_edits"
 
 
 def _module(path: Path) -> str:
@@ -75,6 +77,27 @@ def test_no_graph_module_outside_the_edits_package_but_operation_imports_repair(
         if any(_under(n, (_REPAIR,)) for n in _imported(path)):
             found.append(module)
     assert found == []
+
+
+def test_the_edit_code_knows_nothing_of_edits_that_wait_or_are_combined():
+    """An edit runs without either as it is: only the graph object, which starts each
+    edit, and the reader of an object's history name the package."""
+    found = {
+        _module(path)
+        for path in _GRAPH.rglob("*.py")
+        if any(_under(name, (_WAITING,)) for name in _imported(path))
+    }
+    outside = {module for module in found if not _under(module, (_WAITING,))}
+    graph = "pychunkedgraph.graph"
+    assert outside == {f"{graph}.chunkedgraph", f"{graph}.segmenthistory"}
+
+
+def test_the_combined_operation_and_its_log_know_nothing_of_a_wait():
+    """Whoever puts merges together can have them made as one edit."""
+    waits = tuple(f"{_WAITING}.{one}" for one in ("waiting", "locked"))
+    for one in ("combined", "activated", "log"):
+        taken = _imported(_GRAPH / "waiting_edits" / f"{one}.py")
+        assert not any(_under(name, waits) for name in taken)
 
 
 def test_the_reader_of_imports_sees_operation_import_the_repair_package():

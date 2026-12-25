@@ -28,6 +28,7 @@ from pychunkedgraph.graph.analysis import pathing
 from pychunkedgraph.graph.cache import request_scope
 from pychunkedgraph.graph.misc import get_contact_sites
 from pychunkedgraph.graph.operation import GraphEditOperation
+from pychunkedgraph.graph.waiting_edits import log as operation_log
 from pychunkedgraph.graph import basetypes
 
 __api_versions__ = [0, 1]
@@ -415,6 +416,9 @@ def handle_merge(table_id, allow_same_segment_merge=False):
                 source_coords=coords[:1],
                 sink_coords=coords[1:],
                 allow_same_segment_merge=allow_same_segment_merge,
+                # Merges made as one edit send one message, which asks one thing of the
+                # mesh workers for them all.
+                alone=not (remesh and is_priority),
             )
 
         except cg_exceptions.LockingError as e:
@@ -851,10 +855,12 @@ def tabular_change_log_recent(table_id):
     cg = app_utils.get_cg(table_id)
 
     log_rows = cg.client.read_log_entries(start_time=start_time, end_time=end_time)
+    log_rows = operation_log.individual(log_rows)
 
     timestamp_list = []
     user_list = []
     is_merge_list = []
+    combined_list = []
 
     operation_ids = np.sort(list(log_rows.keys()))
     for operation_id in operation_ids:
@@ -869,12 +875,16 @@ def tabular_change_log_recent(table_id):
         is_merge = attributes.OperationLogs.AddedEdge in operation
         is_merge_list.append(is_merge)
 
+        combined = operation.get(attributes.OperationLogs.CombinedOperationID, 0)
+        combined_list.append(combined)
+
     return pd.DataFrame.from_dict(
         {
             "operation_id": operation_ids,
             "timestamp": timestamp_list,
             "user_id": user_list,
             "is_merge": is_merge_list,
+            "combined_operation_id": combined_list,
         }
     )
 
@@ -1254,6 +1264,7 @@ def operation_details(table_id):
 
     cg = app_utils.get_cg(table_id)
     log_rows = cg.client.read_log_entries(operation_ids)
+    log_rows = operation_log.with_roots(cg, log_rows)
 
     result = {}
     for k, v in log_rows.items():

@@ -13,6 +13,10 @@ from pychunkedgraph import switches
 SETTINGS = {
     "PCG_PROFILER_ENABLED": ("pychunkedgraph.profiler.main", "TIMELINES"),
     "PCG_EDIT_GATE_ENABLED": ("pychunkedgraph.graph.edits.repair.gate", "GATED"),
+    "PCG_WAITING_EDITS_ENABLED": (
+        "pychunkedgraph.graph.waiting_edits.waiting",
+        "WAITS",
+    ),
 }
 
 
