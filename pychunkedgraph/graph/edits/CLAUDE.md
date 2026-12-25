@@ -25,6 +25,7 @@
 | `execute`, `_rerun` and the write | `../operation.py` |
 
 ### What must a change here keep
+- Merges and splits drive the design: what an undo or a redo needs is built in it alone, and never changes how they work.
 - Each definition lives with the concept it models: damage and repair records in `repair/`, the edit's own record in `edits.py`, shared functions in `utils.py`, never a class.
 - Imports within `pychunkedgraph` are relative: `.utils` is `edits/utils.py`, `..utils` the graph's own utils; `__init__.py` imports nothing.
 - Edit code imports from `repair/` only `records.py`, `exceptions.py` and `proof.py`, and `edges/` nothing from here; `test_imports.py` fails on either.

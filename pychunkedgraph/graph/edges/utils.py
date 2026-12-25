@@ -272,9 +272,10 @@ def edge_file_pairs(
 
 def get_edges_status(cg, edges: Iterable, time_stamp: Optional[float] = None):
     """
-    Whether each of `edges`, supervoxel pairs, is among its roots' edges, in the edges'
-    order; and whether it is active, by `active_pairs`, grouped by cx edge layer as the
-    per-layer loop gave it: the lowest layer first, each layer's edges in their order.
+    Whether each of `edges`, supervoxel pairs, is among its roots' edges, either way
+    round, in the edges' order; and whether it is active, by `active_pairs`, grouped by cx
+    edge layer as the per-layer loop gave it: the lowest layer first, each layer's edges
+    in their order.
     """
     coords0 = chunk_utils.get_chunk_coordinates_multiple(cg.meta, edges[:, 0])
     coords1 = chunk_utils.get_chunk_coordinates_multiple(cg.meta, edges[:, 1])
@@ -293,7 +294,7 @@ def get_edges_status(cg, edges: Iterable, time_stamp: Optional[float] = None):
         edges_only=True,
         time_stamp=time_stamp,
     )
-    existence_status = in2d(edges, sg_edges)
+    existence_status = in2d_either_way(edges, sg_edges)
     layers = cg.get_cross_chunk_edges_layer(edges)
     active = active_pairs(cg, edges, time_stamp)
     active_status = active[np.argsort(layers, kind="stable")]
