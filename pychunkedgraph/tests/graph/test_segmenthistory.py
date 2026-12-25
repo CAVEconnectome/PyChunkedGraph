@@ -79,6 +79,7 @@ def test_the_table_of_a_merged_root(merged):
         "is_merge": True,
         "in_neuron": True,
         "is_relevant": True,
+        "combined_operation_id": 0,
     }
     for table in (
         history.tabular_changelogs[root],
@@ -162,7 +163,7 @@ def test_a_log_entry_is_of_added_or_of_removed_edges(merges):
         _LOGS.SinkCoordinate: np.array([1, 1, 1]),
     }
     entry = LogEntry(row, timestamp=datetime.now(UTC))
-    assert entry.is_merge is merges
+    assert entry.is_merge is merges and entry.combined_operation_id == 0
     assert entry.edges_failsafe.tolist() == [4, 3]
     assert entry.coordinates.tolist() == [[0, 0, 0], [1, 1, 1]]
     if merges:

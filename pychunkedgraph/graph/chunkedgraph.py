@@ -9,6 +9,7 @@ from pychunkedgraph import __version__
 
 from . import types
 from . import operation
+from . import waiting_edits
 from pychunkedgraph.graph import attributes
 from . import exceptions
 from pychunkedgraph.graph import client_base as base
@@ -946,15 +947,17 @@ class ChunkedGraph:
         sink_coords: typing.Sequence[int] = None,
         allow_same_segment_merge: typing.Optional[bool] = False,
         stitch_mode: typing.Optional[bool] = False,
+        alone: bool = False,
     ) -> operation.GraphEditOperation.Result:
         """
         Adds an edge to the chunkedgraph
         Multi-user safe through locking of the root node
         This function acquires a lock and ensures that it still owns the
         lock before executing the write.
+        :param alone: never made as one edit with merges that wait for the same objects
         :return: GraphEditOperation.Result
         """
-        return operation.MergeOperation(
+        edit = operation.MergeOperation(
             self,
             user_id=user_id,
             added_edges=atomic_edges,
@@ -963,7 +966,8 @@ class ChunkedGraph:
             sink_coords=sink_coords,
             allow_same_segment_merge=allow_same_segment_merge,
             stitch_mode=stitch_mode,
-        ).execute_past_dead()
+        )
+        return waiting_edits.execute(edit, alone)
 
     def remove_edges(
         self,
@@ -992,7 +996,7 @@ class ChunkedGraph:
         source_ids = [source_ids] if np.isscalar(source_ids) else source_ids
         sink_ids = [sink_ids] if np.isscalar(sink_ids) else sink_ids
         if mincut:
-            return operation.MulticutOperation(
+            edit = operation.MulticutOperation(
                 self,
                 user_id=user_id,
                 source_ids=source_ids,
@@ -1002,7 +1006,8 @@ class ChunkedGraph:
                 bbox_offset=bb_offset,
                 path_augment=path_augment,
                 disallow_isolating_cut=disallow_isolating_cut,
-            ).execute_past_dead()
+            )
+            return waiting_edits.execute(edit)
 
         if not atomic_edges:
             # Shim - can remove this check once all functions call the split properly/directly
@@ -1013,13 +1018,14 @@ class ChunkedGraph:
             atomic_edges = np.array(
                 [source_ids, sink_ids], dtype=basetypes.NODE_ID
             ).transpose()
-        return operation.SplitOperation(
+        edit = operation.SplitOperation(
             self,
             user_id=user_id,
             removed_edges=atomic_edges,
             source_coords=source_coords,
             sink_coords=sink_coords,
-        ).execute_past_dead()
+        )
+        return waiting_edits.execute(edit)
 
     def undo_operation(
         self, user_id: str, operation_id: np.uint64
@@ -1029,12 +1035,13 @@ class ChunkedGraph:
         :param operation_id: operation_id to be inverted
         :return: GraphEditOperation.Result
         """
-        return operation.GraphEditOperation.undo_operation(
+        edit = operation.GraphEditOperation.undo_operation(
             self,
             user_id=user_id,
             operation_id=operation_id,
             multicut_as_split=True,
-        ).execute_past_dead()
+        )
+        return waiting_edits.execute(edit)
 
     def redo_operation(
         self, user_id: str, operation_id: np.uint64
@@ -1044,12 +1051,13 @@ class ChunkedGraph:
         :param operation_id: operation_id to be repeated
         :return: GraphEditOperation.Result
         """
-        return operation.GraphEditOperation.redo_operation(
+        edit = operation.GraphEditOperation.redo_operation(
             self,
             user_id=user_id,
             operation_id=operation_id,
             multicut_as_split=True,
-        ).execute_past_dead()
+        )
+        return waiting_edits.execute(edit)
 
     # HELPERS / WRAPPERS
     def is_root(self, node_id: basetypes.NODE_ID) -> bool:

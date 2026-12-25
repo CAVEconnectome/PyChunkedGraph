@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from ..helpers import SV, StorageReads, build_graph, spy, while_written
-from ...graph import attributes, exceptions, serializers
+from ...graph import attributes, exceptions, serializers, waiting_edits
 from ...graph.cache import request_scope
 from ...graph.edits import locks
 from ...graph.edits.locks import RootLock
@@ -196,6 +196,10 @@ class TestWhatALockReads:
 class TestATreeHalfWritten:
     """A new root has a row once its whole tree has landed, and no edit locks one before,
     as many times as its lock asks."""
+
+    @pytest.fixture(autouse=True)
+    def _by_its_lock(self, monkeypatch):
+        monkeypatch.setattr(waiting_edits.waiting, "WAITS", False)
 
     @pytest.fixture()
     def graph(self, gen_graph):

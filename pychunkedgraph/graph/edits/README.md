@@ -1,6 +1,6 @@
 # Edits
 
-[What lives here](#what-lives-here) · [How does an edit run](#how-does-an-edit-run) · [What becomes of an edit whose process dies in its write](#what-becomes-of-an-edit-whose-process-dies-in-its-write) · [What keeps the graph valid](#what-keeps-the-graph-valid) · [Which module may import which](#which-module-may-import-which) · [What lives elsewhere](#what-lives-elsewhere) · [Where are the tests](#where-are-the-tests)
+[What lives here](#what-lives-here) · [How does an edit run](#how-does-an-edit-run) · [What does an edit do that meets a busy object](#what-does-an-edit-do-that-meets-a-busy-object) · [What becomes of an edit whose process dies in its write](#what-becomes-of-an-edit-whose-process-dies-in-its-write) · [What keeps the graph valid](#what-keeps-the-graph-valid) · [Which module may import which](#which-module-may-import-which) · [What lives elsewhere](#what-lives-elsewhere) · [Where are the tests](#where-are-the-tests)
 
 ### What lives here
 | module | holds |
@@ -25,6 +25,11 @@
 6. An edit whose run met damage, when it can run again, is retried in rounds that repair it; the first one the gate passes is written.
 7. `operation.py` writes the rows under an indefinite root lock: first every row but the roots' own, then those with the last log row, which ends the edit. No edit locks a new root before that.
 
+### What does an edit do that meets a busy object
+- An object is busy while another edit holds its root locked, or has not ended writing it.
+- [`waiting_edits/`](../waiting_edits/README.md) has the edit wait for its turn, and makes merges that wait for objects that link up as one edit, a combined operation. No code here knows of either, and an edit that meets nobody runs nothing of them.
+- With `PCG_WAITING_EDITS_ENABLED` off no edit waits so: its lock asks seven times, half a second apart, and it is refused.
+
 ### What becomes of an edit whose process dies in its write
 - Its objects stay locked for good under its operation ID, with some of its rows in, in any order when an earlier version made it.
 - A lookup of a supervoxel's root gives that of the last whole tree over it, `ChunkedGraph.get_whole_roots`: the object as it was before that edit.
@@ -32,6 +37,7 @@
   1. The lock must be older than `unfinished.DEAD_AFTER`, the longest the server lets a request run, or its process may live.
   2. `unfinished.claim` locks the dead edit's log row for good, so one process tries it at a time.
   3. `GraphEditOperation.finish` runs it again as of just before it, through the gate and the repair, writes at the present time, and sends its message before the log row that opens its objects.
+- A combined operation is finished as one edit, with every merge its log row lists.
 - When that try fails or dies too, an edit on the objects is refused with `unfinished.told`, and the first one `DEAD_AFTER` later tries again. What failed is in the server's log alone.
 
 | never finished by the next edit | why |
@@ -50,6 +56,7 @@
 ### Which module may import which
 - Outside `repair/`, a module here imports from it only its leaves: `records.py`, `exceptions.py` and `proof.py`, which import nothing else of repair.
   - In the rest of the graph package only `operation.py` imports repair, handing `gate` to `add_edges` and `remove_edges` as their required `check`, and `check_edit` to the repair's own run.
+- Nothing here, nor `operation.py`, imports `waiting_edits/`.
 - `edges/` imports nothing from this package: stale resolution calls back the `unresolved` function its caller passes, and `proof.unresolved_damage` builds the edit's.
 - A module here imports within `pychunkedgraph` by relative path: its neighbours as `.utils`, the rest of the graph as `..cache`.
 - `tests/graph/test_imports.py` holds these rules.
@@ -58,6 +65,7 @@
 | what | where | why |
 |---|---|---|
 | the operations, their write and the finishing of a dead one | `pychunkedgraph/graph/operation.py` | every caller's entry point |
+| the wait of an edit that meets a busy object, and merges made as one edit, their log rows, undo and history | `pychunkedgraph/graph/waiting_edits/` | it can be switched off, and no edit depends on it |
 | the resolution of stale cx edges | `pychunkedgraph/graph/edges/stale.py` | it is about edges |
 | the layer test `active_pairs` that resolution runs on | `pychunkedgraph/graph/edges/utils.py` | it is about edges |
 | the open edit's cells | `pychunkedgraph/graph/cache.py` | reads consult it too |

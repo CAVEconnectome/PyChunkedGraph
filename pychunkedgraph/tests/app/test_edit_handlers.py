@@ -8,6 +8,8 @@ import json
 import logging
 import pickle
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import numpy as np
@@ -19,10 +21,11 @@ from ... import get_logger
 from ...app import app_utils, configure_app
 from ...app import common as app_common
 from ...app.segmentation import common
-from ...graph import ChunkedGraph, exceptions
+from ...graph import ChunkedGraph, attributes, exceptions, waiting_edits
 from ...graph.edits import locks, unfinished
 from ...graph.operation import MergeOperation
 from ...graph.sv_lookup import main as sv_lookup
+from ..graph.waiting_edits.helpers import AskedTogether
 from ..helpers import SV, SegmentationVolume, StorageReads, build_graph, spy
 from ..helpers import while_written
 
@@ -130,6 +133,110 @@ def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch)
     assert log["operation_status"] == 0
     assert log["roots"] == made.new_root_ids.tolist()
     assert log["added_edges"] == [svs.tolist()]
+
+
+@pytest.mark.timeout(60)
+def test_merges_that_wait_are_answered_each_and_meshed_together(
+    app, gen_graph, monkeypatch
+):
+    """Each request gets its own operation and the one root, and one message goes out, for
+    the operation that made them. One that asks for no meshes sends a message of its own.
+    """
+    places = {name: SV(x=at) for at, name in enumerate("abcde")}
+    cg, sv = build_graph(gen_graph, n_layers=5, supervoxels=places)
+    svs, sent = np.array(list(sv.values()), dtype=np.uint64), []
+
+    class _Client:
+        def publish(self, exchange, payload, attributes):
+            sent.append((pickle.loads(payload), attributes))
+
+    # A click at x lands on the supervoxel of that number.
+    looked_up = lambda meta, coords: svs[np.asarray(coords)[:, 0].astype(int)]
+    monkeypatch.setattr(sv_lookup, "lookup_svs_from_seg", looked_up)
+    monkeypatch.setattr(app_utils, "get_edit_cg", lambda table_id: copy.copy(cg))
+    monkeypatch.setattr(common, "MessagingClient", _Client)
+    monkeypatch.setattr(waiting_edits.waiting, "LOOK_S", 0.01)
+    waiting, look = waiting_edits.waiting._Waiting, waiting_edits.waiting._Waiting._look
+
+    def led_by_the_first(self):
+        """The second merge's own process looks once the first has taken it along."""
+        own, _ = self._seen()
+        followed = self.edit.user_id != "user 1" or own.claimed_by is not None
+        return look(self) if followed else None
+
+    monkeypatch.setattr(waiting, "_look", led_by_the_first)
+
+    def merge(one: int, query: dict[str, str]):
+        nodes = [[int(cg.get_root(svs[at])), at, 0, 0] for at in (one, one + 1)]
+        with app.test_request_context(data=json.dumps(nodes), query_string=query):
+            g.auth_user = {"id": f"user {one}"}
+            return common.handle_merge("test")
+
+    def waits() -> int:
+        log = dict(start_id=np.uint64(0), end_id=np.uint64(10**6))
+        return len(cg.client.read_nodes(**log, properties=attributes.Concurrency.Lock))
+
+    old, another = cg.get_roots(svs), np.uint64(10**9)
+    for root in old:
+        assert cg.client.lock_root_indefinitely(root, another)
+    with ThreadPoolExecutor() as requests:
+        both = [requests.submit(merge, one, {}) for one in (0, 1)]
+        apart = requests.submit(merge, 3, {"remesh": "false"})
+        while waits() < 2:
+            time.sleep(0.01)
+        for root in old:
+            cg.client.unlock_indefinitely_locked_root(root, another)
+        (first, second), apart = [one.result() for one in both], apart.result()
+    root, _, _, other, _ = cg.get_roots(svs)
+    logs = cg.client.read_log_entries([first.operation_id, second.operation_id])
+    (combined,) = {
+        log[attributes.OperationLogs.CombinedOperationID] for log in logs.values()
+    }
+    assert first.operation_id != second.operation_id
+    for made in (first, second):
+        assert made.new_root_ids.tolist() == [root] and not made.new_lvl2_ids.size
+    assert apart.new_root_ids.tolist() == [other]
+    told = {payload["operation_id"]: (payload, asked) for payload, asked in sent}
+    assert len(sent) == 2 and set(told) == {int(combined), int(apart.operation_id)}
+    payload, asked = told[int(combined)]
+    assert asked["remesh"] == "true" and asked["user_id"] == "user 0"
+    assert payload["new_root_ids"] == [root] and payload["new_lvl2_ids"]
+    assert sorted(payload["old_root_ids"]) == sorted(old[:3].tolist())
+    assert told[int(apart.operation_id)][1]["remesh"] == "false"
+
+
+@pytest.mark.timeout(60)
+def test_merges_made_as_one_edit_are_told_one_by_one(app, gen_graph, monkeypatch):
+    """By their details, each with the root that came of them all; in the log of late,
+    beside the operation they were made in, which has no line there; and for a rollback,
+    each as its own person's, that operation being nobody's."""
+    places = {name: SV(x=at) for at, name in enumerate("abc")}
+    cg, sv = build_graph(gen_graph, n_layers=4, supervoxels=places)
+    asked = AskedTogether(cg, [[sv["a"], sv["b"]], [sv["b"], sv["c"]]])
+    (root,) = asked.make().new_root_ids
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    combined, ids = int(asked.combined_id), list(map(int, asked.ids))
+    details = {"operation_ids": json.dumps([combined, *ids])}
+    with app.test_request_context(query_string=details):
+        g.auth_user = {"id": "anyone"}
+        told = common.operation_details("test")
+    assert told[combined]["individual_operation_ids"] == ids
+    assert told[combined]["roots"] == [root] and told[combined]["user"] == ""
+    for number, one in enumerate(ids):
+        assert told[one]["combined_operation_id"] == combined
+        assert told[one]["roots"] == [root] and told[one]["user"] == f"user {number}"
+    with app.test_request_context():
+        g.auth_user = {"id": "anyone"}
+        late = common.tabular_change_log_recent("test")
+    assert late["operation_id"].tolist() == ids and late["is_merge"].all()
+    assert late["combined_operation_id"].tolist() == [combined] * 2
+    assert late["user_id"].tolist() == ["user 0", "user 1"]
+    until = time.time() + 60
+    for number, one in enumerate(ids):
+        whose = {"user_id": f"user {number}", "end_time": until}
+        with app.test_request_context(query_string=whose):
+            g.auth_user = {"id": "anyone"}
+            assert common.all_user_operations("test")["operation_id"] == [one]
 
 
 @pytest.fixture
@@ -249,7 +356,7 @@ def test_the_log_alone_says_what_failed_in_finishing_a_dead_edit(
     app, printed = server
     cg, svs, died = dead
     monkeypatch.setattr(common, "MessagingClient", lambda: 1 / 0)
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 0)
     monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
     nodes = _clicks(monkeypatch, app, cg, svs)
     printed.truncate(0)
@@ -341,7 +448,7 @@ def test_a_merge_of_half_written_objects_goes_through(app, dead, monkeypatch):
             sent.append((pickle.loads(payload), attributes))
 
     monkeypatch.setattr(common, "MessagingClient", _Client)
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 0)
     nodes = _clicks(monkeypatch, app, cg, svs)
 
     def merge():

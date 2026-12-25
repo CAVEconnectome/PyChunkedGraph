@@ -12,9 +12,9 @@ import pytest
 
 from ..helpers import StorageReads, above, fake_timestamp, spy, while_written
 from ..helpers import write_cell
-from ...graph import attributes, operation
+from ...graph import attributes, operation, waiting_edits
 from ...graph.edges import Edges
-from ...graph.edits import locks, unfinished
+from ...graph.edits import unfinished
 from ...graph.edits.repair import judging, rebuild
 from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.records import Damage, Finding
@@ -399,7 +399,7 @@ def test_the_next_edit_finishes_a_repaired_one_whose_write_died(
     landed = [own, other] if replaced else []
     died = _dies(monkeypatch, cg, lambda: _split(cg, sv["b"], sv["b1"]), landed)
     assert cg.is_latest_roots(np.array([own, other])).any() != replaced
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 0)
     for one, two in (("a", "b"), ("c", "c1")):
         with pytest.raises(LockingError):
             _split(cg, sv[one], sv[two])

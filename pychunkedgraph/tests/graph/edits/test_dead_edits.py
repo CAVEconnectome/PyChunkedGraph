@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from ...helpers import SV, build_graph
-from ....graph import attributes, basetypes, operation, serializers
+from ....graph import attributes, basetypes, operation, serializers, waiting_edits
 from ....graph.edits import locks, unfinished
 from ....graph.edits.repair import gate
 from ....graph.exceptions import LockingError
@@ -37,7 +37,7 @@ class Gone(BaseException):
 def _at_once(monkeypatch, no_dumps):
     """A process counts as dead at once, no lock is waited for, and nothing is dumped."""
     monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
+    monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 0)
 
 
 @contextmanager

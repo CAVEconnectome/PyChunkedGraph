@@ -13,8 +13,7 @@ import pytest
 from flask import Flask, current_app
 
 from pychunkedgraph.app.segmentation.v1 import routes as v1_routes
-from pychunkedgraph.graph import types
-from pychunkedgraph.graph.edits import locks
+from pychunkedgraph.graph import types, waiting_edits
 from pychunkedgraph.profiler import main, spans, timeline
 from pychunkedgraph.profiler.store import put_json
 
@@ -192,8 +191,7 @@ def test_an_edit_refused_its_root_lock_leaves_no_timeline(
     )
     monkeypatch.setattr(main, "TIMELINES", True)
     monkeypatch.setattr(timeline, "SLOW_S", 0.0)
-    monkeypatch.setattr(locks, "_ROOT_TRIES", 1)
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0.0)
+    monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 0.0)
     app = Flask(__name__)
 
     @app.route("/merge")
@@ -219,10 +217,11 @@ def test_an_edit_refused_its_root_lock_leaves_no_timeline(
 @pytest.mark.parametrize(
     "stages, out", [(["lock"], True), (["lock", "apply"], False), (["get_cg"], False)]
 )
-def test_an_edit_is_locked_out_when_it_fails_before_its_work(stages, out):
+def test_an_edit_is_locked_out_when_it_never_comes_to_its_work(stages, out):
+    """Whether refused or, as a merge that another made with its own, answered."""
     blocks = [timeline.Block(f"request.{one}", 1.0, 1, 1.0, 0, 0) for one in stages]
-    assert _timeline(status=500, blocks=tuple(blocks)).locked_out is out
-    assert not _timeline(status=200, blocks=tuple(blocks)).locked_out
+    for status in (200, 500):
+        assert _timeline(status=status, blocks=tuple(blocks)).locked_out is out
 
 
 @pytest.mark.parametrize("route", ["/merge/g1", "/split/g1"])

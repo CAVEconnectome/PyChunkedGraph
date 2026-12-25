@@ -4,8 +4,9 @@
 `main.TIMELINES`, is on unless set to `0` or `false`, and off installs nothing. On, it
 wraps the functions `spans.SPANS` lists, opens a profiler scope around each edit request,
 and queues the blocks of one slower than `SLOW_S` for the one thread that writes them,
-gzipped, to the diagnostics store, so no answer waits on the bucket. An edit refused its
-root locks leaves none: it only waited, and a timeline is there to find what is slow.
+gzipped, to the diagnostics store, so no answer waits on the bucket. An edit that only
+waited at its root locks leaves none, refused them or made by another's process: a
+timeline is there to find what is slow.
 
 All of it is light by construction: a scope never traces allocations, starts one RSS
 sampler thread per request and none per span, and outside an edit request a wrapped
@@ -147,9 +148,9 @@ class Timeline(NamedTuple):
 
     @property
     def locked_out(self) -> bool:
-        """Whether its edit failed at its root locks, with none of its work begun."""
+        """Whether its edit got no further than its root locks, none of its work begun."""
         met = {block.path.rpartition(".")[2] for block in self.blocks}
-        return self.status != 200 and "lock" in met and "apply" not in met
+        return "lock" in met and "apply" not in met
 
     def payload(self) -> dict[str, object]:
         """The record as JSON-ready values."""
