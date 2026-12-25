@@ -21,6 +21,7 @@ from ....graph.edits import err_dump, locks, unfinished
 from ....graph.edits.repair import gate
 from ....graph.exceptions import LockingError
 from ....graph.operation import GraphEditOperation
+from ....graph.segmenthistory import SegmentHistory
 from . import test_random_edits, test_random_repairs
 from .test_random_edits import _breaches, _show_stored
 
@@ -191,6 +192,15 @@ class _Graph:
         gone = np.setdiff1d(gone, roots)
         assert not self.cg.is_latest_roots(gone).any()
 
+    def assert_in_history(self, operation_id, old) -> None:
+        """The history of an object it made lists it once, with what it replaced: `old`,
+        or what a try at it landed."""
+        made = self.cg.client.read_log_entry(operation_id)[0][_LOGS.RootID]
+        history = SegmentHistory(self.cg, made[0]).tabular_changelog()
+        listed = history[history["operation_id"] == operation_id]
+        replaced = old | self.landed(operation_id)
+        assert len(listed) == 1 and set(*listed["before_root_ids"]) <= replaced
+
 
 @pytest.fixture
 def graph(gen_graph, monkeypatch) -> _Graph:
@@ -294,6 +304,7 @@ def test_the_next_edit_finishes_one_that_died_after_any_number_of_rows(
             assert made.operation_id == died
             assert set(made.new_root_ids.tolist()) == now
         graph.assert_finished(died, old)
+        graph.assert_in_history(died, old)
         finished += 1
     assert finished > 12
 
@@ -324,6 +335,7 @@ def test_the_next_edit_finishes_one_whose_try_died_after_any_number_of_rows(
         assert sent.operation_id == made.operation_id == died
         assert set(sent.new_root_ids.tolist()) == set(graph.roots().values())
         graph.assert_finished(died, old)
+        graph.assert_in_history(died, old)
         finished += 1
     assert finished > 12
 
