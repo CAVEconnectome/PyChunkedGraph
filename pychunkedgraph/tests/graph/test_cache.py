@@ -42,7 +42,7 @@ from pychunkedgraph.graph.cache import (
 )
 from pychunkedgraph.graph.edits import locks
 from kvdbclient import read_scope
-from kvdbclient.base import SimpleClient, WholeRow
+from kvdbclient.base import SharedCell, SimpleClient, WholeRow
 
 from ..helpers import SV, Cell, StorageReads, build_graph, edges
 
@@ -827,6 +827,11 @@ class TestOnGraph:
         ):
             result = cg.add_edges("Jane Doe", [sv["a"], sv["b"]], affinities=0.3)
         assert len(result.new_root_ids) == 1
+        for record in batch:
+            if isinstance(record, SharedCell):
+                row_key, column, _, time_stamp = record
+                cell = (row_key, column.family_id, column.key, time_stamp)
+                stated[id(record)] = [cell]
         cells = [cell for record in batch for cell in stated[id(record)]]
         assert len(cells) > len(batch) > 0
         assert len(cells) == len(set(cells))

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from math import inf
 from warnings import warn
 
@@ -5,6 +6,7 @@ import numpy as np
 import pytest
 
 from ...helpers import SV, build_graph, assert_graph_unchanged
+from ....graph import attributes
 
 
 class TestGraphMerge:
@@ -44,6 +46,67 @@ class TestGraphMerge:
         assert len(leaves) == 2
         assert sv["a0"] in leaves
         assert sv["a1"] in leaves
+
+    @pytest.mark.timeout(30)
+    def test_two_pairs_of_one_chunk_are_both_kept_as_fake_edges(self, gen_graph):
+        """A chunk keeps its fake edges in one cell, and an edit writes at one time: one
+        of the two still joins the objects once the other is cut."""
+        names = ("a0", "a1", "b0", "b1")
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={name: SV(seg=at) for at, name in enumerate(names)},
+            edges=[("a0", "a1", 0.5), ("b0", "b1", 0.5)],
+        )
+        pairs = [[int(sv["a0"]), int(sv["b0"])], [int(sv["a1"]), int(sv["b1"])]]
+        (root,) = cg.add_edges("Jane Doe", pairs, affinities=[0.3, 0.3]).new_root_ids
+        stored = cg.client.read_nodes(
+            node_ids=cg.get_chunk_ids_from_node_ids([cg.get_parent(sv["a0"])]),
+            properties=attributes.Connectivity.FakeEdges,
+            fake_edges=True,
+        )
+        ((newest, *_),) = stored.values()
+        assert sorted(map(sorted, newest.value.tolist())) == sorted(map(sorted, pairs))
+        assert set(cg.get_roots(list(sv.values()))) == {root}
+
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("far", ["a3", "b1"])
+    def test_two_merges_of_one_time_both_keep_their_edge(
+        self, gen_graph, monkeypatch, far
+    ):
+        """Edits of different objects can lock them in one millisecond, and storage keeps
+        one cell a time: with its edge lost, a merge comes apart at the next cut there.
+        """
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={
+                **{f"a{at}": SV(seg=at) for at in range(4)},
+                **{f"b{at}": SV(x=1, seg=at) for at in range(2)},
+            },
+            edges=[("a0", "b0", 0.5)],
+        )
+        when = datetime.now(timezone.utc).replace(microsecond=0)
+        with monkeypatch.context() as patch:
+            asked = "get_consolidated_lock_timestamp"
+            patch.setattr(type(cg.client), asked, lambda *_: when)
+            for pair in (["a1", "a0"], ["a2", far]):
+                cg.add_edges("Jane Doe", [sv[name] for name in pair], affinities=[0.3])
+        stored = cg.get_edges_from_edits(
+            np.unique(cg.get_chunk_ids_from_node_ids(cg.get_parents(list(sv.values()))))
+        )
+        held = [
+            set(map(frozenset, edges.get_pairs().tolist())) for edges in stored.values()
+        ]
+        first, second = (
+            frozenset([int(sv[a]), int(sv[b])]) for a, b in (("a0", "a1"), ("a2", far))
+        )
+        assert held == [{first, second}] + ([{second}] if far == "b1" else [])
+        cg.remove_edges(
+            "Jane Doe", source_ids=sv["a0"], sink_ids=sv["b0"], mincut=False
+        )
+        roots = cg.get_roots([sv[name] for name in ("a0", "a1", "b0")]).tolist()
+        assert roots[0] == roots[1] != roots[2]
 
     @pytest.mark.timeout(30)
     def test_merge_pair_neighboring_chunks(self, gen_graph):
