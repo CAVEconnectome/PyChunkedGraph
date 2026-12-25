@@ -153,9 +153,11 @@ def _get_node_properties(node_entry: dict) -> dict:
         0
     ].timestamp.timestamp()
     if attributes.OperationLogs.OperationID in node_entry:
-        if len(node_entry[attributes.OperationLogs.OperationID]) == 2 or (
-            len(node_entry[attributes.OperationLogs.OperationID]) == 1
-            and attributes.Hierarchy.NewParent in node_entry
+        # A cell of the edit that made it, then of the one that replaced it, one more for
+        # each time that one was run again after its process died.
+        if (
+            len(node_entry[attributes.OperationLogs.OperationID]) == 2
+            or attributes.Hierarchy.NewParent in node_entry
         ):
             node_d["operation_id"] = node_entry[attributes.OperationLogs.OperationID][
                 0
