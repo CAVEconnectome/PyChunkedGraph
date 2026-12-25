@@ -9,7 +9,7 @@
 ### Where does each part live
 | part | where |
 |---|---|
-| `add_edges`, `remove_edges`, `merge_preprocess`, `check_fake_edges`, `CreateParentNodes`, `_checked` | `edits.py` |
+| `add_edges`, `remove_edges`, `merge_preprocess`, `inactive_between`, `check_fake_edges`, `CreateParentNodes`, `_checked` | `edits.py` |
 | `local_graph`, `run_multicut`, `Cut`, `SvSplitRequired`, `LocalMincutGraph` | `cutting.py` |
 | the supervoxel split's plan and writes | `sv_split/edits.py`, `sv_split/edges.py` |
 | the gate's entry `gate`, its switch `GATED`, the checks, the root flag and the log texts | `repair/gate.py`, `repair/check.py`, `repair/writes.py`, `repair/state.py` |

@@ -4,10 +4,11 @@ import time
 from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import Dict
+from typing import Iterable
 from typing import List
 from typing import NamedTuple
 from typing import Type
@@ -66,15 +67,6 @@ class _Finishing(NamedTuple):
 
     publish: Callable
     landed: np.ndarray
-
-
-def _log_edit_done(edit: "GraphEditOperation", result, elapsed: float) -> None:
-    """One line: the edit's table, ID and type, its roots before and after, its time."""
-    kind = type(edit).__name__.removesuffix("Operation").lower()
-    old = ",".join(map(str, result.old_root_ids))
-    new = ",".join(map(str, result.new_root_ids))
-    named = f"{edit.cg.graph_id} {result.operation_id} {kind}"
-    logger.note(f"{named} {old} -> {new} {elapsed:.2f}s")
 
 
 class GraphEditOperation(ABC):
@@ -633,26 +625,40 @@ class GraphEditOperation(ABC):
             self._fail_damaged(lock, roots, timestamp, found, repair, err)
             raise
 
-    def _rebuilt(
+    def _build(
         self,
         operation_id,
         timestamp: datetime,
-        repair: Repair,
+        repair: Repair | None,
         *,
         added: np.ndarray = types.empty_2d,
         removed: np.ndarray = types.empty_2d,
+        **how: bool,
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-        """The retry's repair of the damaged nodes, the edit's pairs `added` or `removed`."""
-        return repair_edit(
+        """The trees with the edit's pairs `added` or `removed`: by the retry's `repair` of
+        the damaged nodes, else by the edit itself, as `how` tells `add_edges`."""
+        if repair is not None and repair.retry:
+            return repair_edit(
+                self.cg,
+                scope=repair.scope,
+                added=added,
+                removed=removed,
+                operation_id=operation_id,
+                time_stamp=timestamp,
+                parent_ts=self.parent_ts,
+                repair=repair,
+                check=gate.check_edit,
+            )
+        adds = len(added) > 0
+        return (edits.add_edges if adds else edits.remove_edges)(
             self.cg,
-            scope=repair.scope,
-            added=added,
-            removed=removed,
+            atomic_edges=added if adds else removed,
             operation_id=operation_id,
             time_stamp=timestamp,
             parent_ts=self.parent_ts,
-            repair=repair,
-            check=gate.check_edit,
+            check=gate.gate,
+            ahead=gate.ahead,
+            **how,
         )
 
     def _judge_held(
@@ -714,22 +720,42 @@ class GraphEditOperation(ABC):
         if repair is not None:
             self._persist_rows(mark(self.cg, roots, States.REPAIR_ATTEMPTED, timestamp))
 
-    @abstractmethod
     def _create_log_record(
         self,
         *,
-        operation_id,
-        timestamp,
-        operation_ts,
-        new_root_ids,
-        status=1,
-        exception="",
+        operation_id: np.uint64,
+        timestamp: Optional[datetime],
+        operation_ts: Optional[datetime],
+        new_root_ids: Sequence[np.uint64],
+        status: int = 1,
+        exception: str = "",
     ) -> Any:
-        """Creates a log record with all necessary information to replay the current
-            GraphEditOperation
-        :return: Bigtable row containing the log record
-        :rtype: row mutation object
         """
+        The operation's log row, with all that making the edit again needs: who asked for
+        what, and what came of it. The first time in a log row is its edit's, so
+        `operation_ts` is None for an edit that has not begun.
+        """
+        logs = attributes.OperationLogs
+        cells = {
+            logs.UserID: self.user_id,
+            logs.RootID: new_root_ids,
+            logs.Status: status,
+            logs.OperationException: exception,
+        }
+        told = {
+            logs.OperationTimeStamp: operation_ts,
+            logs.SourceCoordinate: self.source_coords,
+            logs.SinkCoordinate: self.sink_coords,
+            **self._asked(),
+        }
+        cells.update((column, one) for column, one in told.items() if one is not None)
+        row_key = serializers.serialize_uint64(operation_id)
+        return self.cg.client.mutate_row(row_key, cells, timestamp)
+
+    @abstractmethod
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        """The cells of its log row that say what was asked, beside its points; None for
+        one there is nothing to say in."""
 
     @abstractmethod
     def invert(self) -> "GraphEditOperation":
@@ -738,6 +764,19 @@ class GraphEditOperation(ABC):
         :return: The inverse of GraphEditOperation
         :rtype: GraphEditOperation
         """
+
+    def _inverse(
+        self, kind: Type["GraphEditOperation"], **edges
+    ) -> "GraphEditOperation":
+        """The edit of `kind` that takes this one back by adding or removing `edges`, by
+        the same user at the same points."""
+        return kind(
+            self.cg,
+            user_id=self.user_id,
+            source_coords=self.source_coords,
+            sink_coords=self.sink_coords,
+            **edges,
+        )
 
     def execute_past_dead(self) -> "GraphEditOperation.Result":
         """
@@ -832,8 +871,7 @@ class GraphEditOperation(ABC):
             cg, log, multicut_as_split=logs.RedoOperationID in log
         )
         operation.privileged_mode = True
-        # Each try logs its own time; the first is the edit's.
-        before = row[logs.OperationTimeStamp][-1].value - timedelta(milliseconds=1)
+        before = unfinished.just_before(row[logs.OperationTimeStamp])
         old_roots = np.unique(
             cg.get_roots(
                 np.concatenate(operation._sides()), assert_roots=True, time_stamp=before
@@ -940,8 +978,16 @@ class GraphEditOperation(ABC):
                     affected_records,
                     root_ids,
                 )
-                _log_edit_done(self, result, time.time() - t_edit_start)
+                self._log_done(result, time.time() - t_edit_start)
                 return result
+
+    def _log_done(self, result: "GraphEditOperation.Result", elapsed: float) -> None:
+        """One line: its table, ID and type, its roots before and after, and its time."""
+        kind = type(self).__name__.removesuffix("Operation").lower()
+        old = ",".join(map(str, result.old_root_ids))
+        new = ",".join(map(str, result.new_root_ids))
+        named = f"{self.cg.graph_id} {result.operation_id} {kind}"
+        logger.note(f"{named} {old} -> {new} {elapsed:.2f}s")
 
     def _write(
         self,
@@ -1119,102 +1165,74 @@ class MergeOperation(GraphEditOperation):
         )
         return root_ids
 
-    def _apply(
-        self, *, operation_id, timestamp, repair: Repair | None = None
-    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+    @property
+    def box(self) -> Optional[Sequence[np.ndarray]]:
+        """The box near its points; None, everywhere, for a merge with no points."""
+        return get_bbox(self.source_coords, self.sink_coords, self.bbox_offset)
+
+    def edges_near(
+        self, roots: Iterable[np.uint64], parent_ts: Optional[datetime]
+    ) -> np.ndarray:
+        """The edges of the objects of `roots` near its points, active or not, N x 2."""
+        edges = self.cg.get_subgraph(
+            roots,
+            bbox=self.box,
+            bbox_is_coordinate=True,
+            edges_only=True,
+            time_stamp=parent_ts,
+        )
+        return np.asarray(edges, dtype=basetypes.NODE_ID).reshape(-1, 2)
+
+    def _to_activate(self, timestamp: datetime) -> Tuple[np.ndarray, List[Any]]:
+        """The edges this merge makes active, and the rows that store the fake ones."""
         sv_ids = self.added_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
-        root_ids = set(roots)
-        if len(root_ids) < 2 and not self.allow_same_segment_merge:
+        if len(set(roots)) < 2 and not self.allow_same_segment_merge:
             raise PreconditionError(
                 f"[MergeOperation._apply] Supervoxels must belong to different "
                 f"objects. sv_id->root: {dict(zip(sv_ids.tolist(), roots.tolist()))}"
             )
 
-        atomic_edges = self.added_edges
-        fake_edge_rows = []
-        if not self.stitch_mode:
-            bbox = get_bbox(self.source_coords, self.sink_coords, self.bbox_offset)
-            edges = self.cg.get_subgraph(
-                root_ids,
-                bbox=bbox,
-                bbox_is_coordinate=True,
-                edges_only=True,
-                time_stamp=self.parent_ts,
-            )
-
-            if self.allow_same_segment_merge:
-                inactive_edges = types.empty_2d
-            else:
-                inactive_edges = edits.merge_preprocess(
-                    self.cg,
-                    subgraph_edges=edges,
-                    supervoxels=self.added_edges.ravel(),
-                    parent_ts=self.parent_ts,
-                )
-
-            atomic_edges, fake_edge_rows = edits.check_fake_edges(
+        if self.stitch_mode:
+            return self.added_edges, []
+        inactive_edges = types.empty_2d
+        if not self.allow_same_segment_merge:
+            inactive_edges = edits.merge_preprocess(
                 self.cg,
-                atomic_edges=self.added_edges,
-                inactive_edges=inactive_edges,
-                time_stamp=timestamp,
+                subgraph_edges=self.edges_near(set(roots), self.parent_ts),
+                supervoxels=sv_ids,
                 parent_ts=self.parent_ts,
             )
-
-        if repair is not None and repair.retry:
-            new_roots, new_l2_ids, rows = self._rebuilt(
-                operation_id, timestamp, repair, added=atomic_edges
-            )
-            return new_roots, new_l2_ids, fake_edge_rows + rows
-        new_roots, new_l2_ids, rows = edits.add_edges(
+        return edits.check_fake_edges(
             self.cg,
-            atomic_edges=atomic_edges,
-            operation_id=operation_id,
+            atomic_edges=self.added_edges,
+            inactive_edges=inactive_edges,
             time_stamp=timestamp,
             parent_ts=self.parent_ts,
+        )
+
+    def _apply(
+        self, *, operation_id, timestamp, repair: Repair | None = None
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        atomic_edges, fake_edge_rows = self._to_activate(timestamp)
+        new_roots, new_l2_ids, rows = self._build(
+            operation_id,
+            timestamp,
+            repair,
+            added=atomic_edges,
             allow_same_segment_merge=self.allow_same_segment_merge,
             stitch_mode=self.stitch_mode,
-            check=gate.gate,
-            ahead=gate.ahead,
         )
         return new_roots, new_l2_ids, fake_edge_rows + rows
 
-    def _create_log_record(
-        self,
-        *,
-        operation_id: np.uint64,
-        timestamp: datetime,
-        operation_ts: datetime,
-        new_root_ids: Sequence[np.uint64],
-        status: int = 1,
-        exception: str = "",
-    ) -> Any:
-        val_dict = {
-            attributes.OperationLogs.UserID: self.user_id,
-            attributes.OperationLogs.RootID: new_root_ids,
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        return {
             attributes.OperationLogs.AddedEdge: self.added_edges,
-            attributes.OperationLogs.Status: status,
-            attributes.OperationLogs.OperationException: exception,
-            attributes.OperationLogs.OperationTimeStamp: operation_ts,
+            attributes.OperationLogs.Affinity: self.affinities,
         }
-        if self.source_coords is not None:
-            val_dict[attributes.OperationLogs.SourceCoordinate] = self.source_coords
-        if self.sink_coords is not None:
-            val_dict[attributes.OperationLogs.SinkCoordinate] = self.sink_coords
-        if self.affinities is not None:
-            val_dict[attributes.OperationLogs.Affinity] = self.affinities
-        return self.cg.client.mutate_row(
-            serializers.serialize_uint64(operation_id), val_dict, timestamp
-        )
 
     def invert(self) -> "SplitOperation":
-        return SplitOperation(
-            self.cg,
-            user_id=self.user_id,
-            removed_edges=self.added_edges,
-            source_coords=self.source_coords,
-            sink_coords=self.sink_coords,
-        )
+        return self._inverse(SplitOperation, removed_edges=self.added_edges)
 
 
 class SplitOperation(GraphEditOperation):
@@ -1275,56 +1293,13 @@ class SplitOperation(GraphEditOperation):
         sv_ids = self.removed_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
         assert_same_root(sv_ids, roots, source="SplitOperation._apply")
-        if repair is not None and repair.retry:
-            return self._rebuilt(
-                operation_id, timestamp, repair, removed=self.removed_edges
-            )
+        return self._build(operation_id, timestamp, repair, removed=self.removed_edges)
 
-        return edits.remove_edges(
-            self.cg,
-            operation_id=operation_id,
-            atomic_edges=self.removed_edges,
-            time_stamp=timestamp,
-            parent_ts=self.parent_ts,
-            check=gate.gate,
-            ahead=gate.ahead,
-        )
-
-    def _create_log_record(
-        self,
-        *,
-        operation_id: np.uint64,
-        timestamp: datetime,
-        operation_ts: datetime,
-        new_root_ids: Sequence[np.uint64],
-        status: int = 1,
-        exception: str = "",
-    ) -> Any:
-        val_dict = {
-            attributes.OperationLogs.UserID: self.user_id,
-            attributes.OperationLogs.RootID: new_root_ids,
-            attributes.OperationLogs.RemovedEdge: self.removed_edges,
-            attributes.OperationLogs.Status: status,
-            attributes.OperationLogs.OperationException: exception,
-            attributes.OperationLogs.OperationTimeStamp: operation_ts,
-        }
-        if self.source_coords is not None:
-            val_dict[attributes.OperationLogs.SourceCoordinate] = self.source_coords
-        if self.sink_coords is not None:
-            val_dict[attributes.OperationLogs.SinkCoordinate] = self.sink_coords
-
-        return self.cg.client.mutate_row(
-            serializers.serialize_uint64(operation_id), val_dict, timestamp
-        )
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        return {attributes.OperationLogs.RemovedEdge: self.removed_edges}
 
     def invert(self) -> "MergeOperation":
-        return MergeOperation(
-            self.cg,
-            user_id=self.user_id,
-            added_edges=self.removed_edges,
-            source_coords=self.source_coords,
-            sink_coords=self.sink_coords,
-        )
+        return self._inverse(MergeOperation, added_edges=self.removed_edges)
 
 
 class MulticutOperation(GraphEditOperation):
@@ -1478,27 +1453,14 @@ class MulticutOperation(GraphEditOperation):
         self.removed_edges = result.atomic_edges
         if not self.removed_edges.size:
             raise PostconditionError("Mincut could not find any edges to remove.")
-        if repair is not None and repair.retry:
-            return self._rebuilt(
-                operation_id, timestamp, repair, removed=self.removed_edges
-            )
-        if twice.size:
+        if twice.size and not (repair is not None and repair.retry):
             # The repair judges the object along the cut too.
             ends = self.cg.get_parents(
                 np.unique(self.removed_edges), time_stamp=self.parent_ts
             )
             state_level2(self.cg, np.unique(ends))
             raise ListedTwice(twice)
-
-        return edits.remove_edges(
-            self.cg,
-            operation_id=operation_id,
-            atomic_edges=self.removed_edges,
-            time_stamp=timestamp,
-            parent_ts=self.parent_ts,
-            check=gate.gate,
-            ahead=gate.ahead,
-        )
+        return self._build(operation_id, timestamp, repair, removed=self.removed_edges)
 
     def _run_multicut(self, operation_id):
         """Build the local subgraph and run multicut; returns the tagged result, and the
@@ -1543,59 +1505,28 @@ class MulticutOperation(GraphEditOperation):
         )
         return result, twice
 
-    def _create_log_record(
-        self,
-        *,
-        operation_id: np.uint64,
-        timestamp: datetime,
-        operation_ts: datetime,
-        new_root_ids: Sequence[np.uint64],
-        status: int = 1,
-        exception: str = "",
-    ) -> Any:
-        val_dict = {
-            attributes.OperationLogs.UserID: self.user_id,
-            attributes.OperationLogs.RootID: new_root_ids,
-            attributes.OperationLogs.SourceCoordinate: self.source_coords,
-            attributes.OperationLogs.SinkCoordinate: self.sink_coords,
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        return {
             attributes.OperationLogs.SourceID: self.source_ids,
             attributes.OperationLogs.SinkID: self.sink_ids,
             attributes.OperationLogs.BoundingBoxOffset: self.bbox_offset,
             attributes.OperationLogs.RemovedEdge: self.removed_edges,
-            attributes.OperationLogs.Status: status,
-            attributes.OperationLogs.OperationException: exception,
-            attributes.OperationLogs.OperationTimeStamp: operation_ts,
         }
-        return self.cg.client.mutate_row(
-            serializers.serialize_uint64(operation_id), val_dict, timestamp
-        )
 
     def invert(self) -> "MergeOperation":
-        return MergeOperation(
-            self.cg,
-            user_id=self.user_id,
-            added_edges=self.removed_edges,
-            source_coords=self.source_coords,
-            sink_coords=self.sink_coords,
-        )
+        return self._inverse(MergeOperation, added_edges=self.removed_edges)
 
 
-class RedoOperation(GraphEditOperation):
+class _Superseding(GraphEditOperation):
     """
-    RedoOperation: Used to apply a previous graph edit operation. In contrast to a
-        "coincidental" redo (e.g. merging an edge added by a previous merge operation), a
-        RedoOperation is linked to an earlier operation ID to enable its correct repetition.
-        Acts as the reverse of UndoOperation.
-
-    NOTE: Avoid instantiating a RedoOperation directly, if possible. The class method
-          GraphEditOperation.redo_operation() is in general preferred as it will correctly
-          unroll Undo/Redo chains.
+    An edit that makes an earlier operation again or takes it back, linked to that one by
+    its operation ID: it applies the edit `applied`.
 
     :param cg: The "ChunkedGraph" object
     :type cg: "ChunkedGraph"
     :param user_id: User ID that will be assigned to this operation
     :type user_id: str
-    :param superseded_operation_id: Operation ID to be redone
+    :param superseded_operation_id: Operation ID to be redone or undone
     :type superseded_operation_id: np.uint64
     :param multicut_as_split: If true, don't recalculate MultiCutOperation, just
             use the resulting removed edges and generate SplitOperation instead (faster).
@@ -1604,10 +1535,10 @@ class RedoOperation(GraphEditOperation):
 
     __slots__ = [
         "superseded_operation_id",
-        "superseded_operation",
+        "operation_status",
+        "applied",
         "added_edges",
         "removed_edges",
-        "operation_status",
     ]
 
     def __init__(
@@ -1620,231 +1551,51 @@ class RedoOperation(GraphEditOperation):
     ) -> None:
         super().__init__(cg, user_id=user_id)
         log_record, _ = cg.client.read_log_entry(superseded_operation_id)
-        log_record_type = GraphEditOperation.get_log_record_type(log_record)
-        if log_record_type in (RedoOperation, UndoOperation):
+        superseded = GraphEditOperation.get_log_record_type(log_record)
+        if superseded in (RedoOperation, UndoOperation):
             raise ValueError(
-                (
-                    f"RedoOperation received {log_record_type.__name__} as target operation, "
-                    "which is not allowed. Use GraphEditOperation.redo_operation() instead."
-                )
+                f"{type(self).__name__} received {superseded.__name__} as target"
+                " operation, which is not allowed. Use GraphEditOperation.redo_operation()"
+                " or undo_operation() instead."
             )
-
         self.superseded_operation_id = superseded_operation_id
         self.operation_status = log_record[attributes.OperationLogs.Status]
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
+        if not self._succeeded():
             return
-        self.superseded_operation = GraphEditOperation.from_log_record(
-            cg, log_record=log_record, multicut_as_split=multicut_as_split
+        self.applied = self._edit_for(
+            GraphEditOperation.from_log_record(
+                cg, log_record=log_record, multicut_as_split=multicut_as_split
+            )
         )
-        if hasattr(self.superseded_operation, "added_edges"):
-            self.added_edges = self.superseded_operation.added_edges
-        if hasattr(self.superseded_operation, "removed_edges"):
-            self.removed_edges = self.superseded_operation.removed_edges
+        if hasattr(self.applied, "added_edges"):
+            self.added_edges = self.applied.added_edges
+        if hasattr(self.applied, "removed_edges"):
+            self.removed_edges = self.applied.removed_edges
+
+    @abstractmethod
+    def _edit_for(self, superseded: GraphEditOperation) -> GraphEditOperation:
+        """The edit it applies, `superseded` the earlier one as its log row tells it."""
+
+    def _succeeded(self) -> bool:
+        """Whether the earlier operation did; this one makes nothing of one that failed."""
+        succeeded = attributes.OperationLogs.StatusCodes.SUCCESS.value
+        return self.operation_status == succeeded
 
     def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
-        return self.superseded_operation._sides()
-
-    def _is_made(self) -> bool:
-        return self.superseded_operation._is_made()
+        return self.applied._sides()
 
     def _update_root_ids(self):
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
-            return types.empty_1d
-        return self.superseded_operation._update_root_ids()
+        return self.applied._update_root_ids() if self._succeeded() else types.empty_1d
 
-    def _apply(
-        self, *, operation_id, timestamp, repair: Repair | None = None
-    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-        return self.superseded_operation._apply(
-            operation_id=operation_id, timestamp=timestamp, repair=repair
-        )
-
-    def _create_log_record(
-        self,
-        *,
-        operation_id: np.uint64,
-        timestamp: datetime,
-        operation_ts: datetime,
-        new_root_ids: Sequence[np.uint64],
-        status: int = 1,
-        exception: str = "",
-    ) -> Any:
-        val_dict = {
-            attributes.OperationLogs.UserID: self.user_id,
-            attributes.OperationLogs.RedoOperationID: self.superseded_operation_id,
-            attributes.OperationLogs.RootID: new_root_ids,
-            attributes.OperationLogs.OperationTimeStamp: operation_ts,
-            attributes.OperationLogs.Status: status,
-            attributes.OperationLogs.OperationException: exception,
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        return {
+            attributes.OperationLogs.AddedEdge: getattr(self, "added_edges", None),
+            attributes.OperationLogs.RemovedEdge: getattr(self, "removed_edges", None),
         }
-        if hasattr(self, "added_edges"):
-            val_dict[attributes.OperationLogs.AddedEdge] = self.added_edges
-        if hasattr(self, "removed_edges"):
-            val_dict[attributes.OperationLogs.RemovedEdge] = self.removed_edges
-        return self.cg.client.mutate_row(
-            serializers.serialize_uint64(operation_id), val_dict, timestamp
-        )
 
-    def invert(self) -> "GraphEditOperation":
-        """
-        Inverts a RedoOperation. Treated as Undoing the original operation
-        """
-        return UndoOperation(
-            self.cg,
-            user_id=self.user_id,
-            superseded_operation_id=self.superseded_operation_id,
-            multicut_as_split=True,
-        )
-
-    def execute(
-        self, *, operation_id=None, parent_ts=None, override_ts=None
-    ) -> "GraphEditOperation.Result":
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
-            # Don't redo failed operations
-            return GraphEditOperation.Result(
-                operation_id=operation_id,
-                new_root_ids=types.empty_1d,
-                new_lvl2_ids=types.empty_1d,
-                old_root_ids=types.empty_1d,
-            )
-        self.superseded_operation.parent_ts = parent_ts
-        return super().execute(
-            operation_id=operation_id, parent_ts=parent_ts, override_ts=override_ts
-        )
-
-
-class UndoOperation(GraphEditOperation):
-    """
-    UndoOperation: Used to apply the inverse of a previous graph edit operation. In contrast
-        to a "coincidental" undo (e.g. merging an edge previously removed by a split operation), an
-        UndoOperation is linked to an earlier operation ID to enable its correct reversal.
-
-    NOTE: Avoid instantiating an UndoOperation directly, if possible. The class method
-          GraphEditOperation.undo_operation() is in general preferred as it will correctly
-          unroll Undo/Redo chains.
-
-    :param cg: The "ChunkedGraph" object
-    :type cg: "ChunkedGraph"
-    :param user_id: User ID that will be assigned to this operation
-    :type user_id: str
-    :param superseded_operation_id: Operation ID to be undone
-    :type superseded_operation_id: np.uint64
-    :param multicut_as_split: If true, don't recalculate MultiCutOperation, just
-            use the resulting removed edges and generate SplitOperation instead (faster).
-    :type multicut_as_split: bool
-    """
-
-    __slots__ = [
-        "superseded_operation_id",
-        "inverse_superseded_operation",
-        "added_edges",
-        "removed_edges",
-        "operation_status",
-    ]
-
-    def __init__(
-        self,
-        cg: "ChunkedGraph",
-        *,
-        user_id: str,
-        superseded_operation_id: np.uint64,
-        multicut_as_split: bool,
-    ) -> None:
-        super().__init__(cg, user_id=user_id)
-        log_record, _ = cg.client.read_log_entry(superseded_operation_id)
-        log_record_type = GraphEditOperation.get_log_record_type(log_record)
-        if log_record_type in (RedoOperation, UndoOperation):
-            raise ValueError(
-                (
-                    f"UndoOperation received {log_record_type.__name__} as target operation, "
-                    "which is not allowed. Use GraphEditOperation.undo_operation() instead."
-                )
-            )
-
-        self.superseded_operation_id = superseded_operation_id
-        self.operation_status = log_record[attributes.OperationLogs.Status]
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
-            return
-        superseded_operation = GraphEditOperation.from_log_record(
-            cg, log_record=log_record, multicut_as_split=multicut_as_split
-        )
-        if log_record_type is MergeOperation:
-            # account for additional activated edges so merge can be properly undone
-            from .misc import get_activated_edges
-
-            activated_edges = get_activated_edges(cg, superseded_operation_id)
-            if len(activated_edges) > 0:
-                superseded_operation.added_edges = activated_edges
-        self.inverse_superseded_operation = superseded_operation.invert()
-        if hasattr(self.inverse_superseded_operation, "added_edges"):
-            self.added_edges = self.inverse_superseded_operation.added_edges
-        if hasattr(self.inverse_superseded_operation, "removed_edges"):
-            self.removed_edges = self.inverse_superseded_operation.removed_edges
-
-    def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
-        return self.inverse_superseded_operation._sides()
-
-    def _update_root_ids(self):
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
-            return types.empty_1d
-        return self.inverse_superseded_operation._update_root_ids()
-
-    def _apply(
-        self, *, operation_id, timestamp, repair: Repair | None = None
-    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-        if isinstance(self.inverse_superseded_operation, MergeOperation):
-            if repair is not None and repair.retry:
-                return self._rebuilt(
-                    operation_id,
-                    timestamp,
-                    repair,
-                    added=self.inverse_superseded_operation.added_edges,
-                )
-            return edits.add_edges(
-                self.inverse_superseded_operation.cg,
-                atomic_edges=self.inverse_superseded_operation.added_edges,
-                operation_id=operation_id,
-                time_stamp=timestamp,
-                parent_ts=self.inverse_superseded_operation.parent_ts,
-                allow_same_segment_merge=True,
-                check=gate.gate,
-                ahead=gate.ahead,
-            )
-        return self.inverse_superseded_operation._apply(
-            operation_id=operation_id, timestamp=timestamp, repair=repair
-        )
-
-    def _create_log_record(
-        self,
-        *,
-        operation_id: np.uint64,
-        timestamp: datetime,
-        operation_ts: datetime,
-        new_root_ids: Sequence[np.uint64],
-        status: int = 1,
-        exception: str = "",
-    ) -> Any:
-        val_dict = {
-            attributes.OperationLogs.UserID: self.user_id,
-            attributes.OperationLogs.UndoOperationID: self.superseded_operation_id,
-            attributes.OperationLogs.RootID: new_root_ids,
-            attributes.OperationLogs.OperationTimeStamp: operation_ts,
-            attributes.OperationLogs.Status: status,
-            attributes.OperationLogs.OperationException: exception,
-        }
-        if hasattr(self, "added_edges"):
-            val_dict[attributes.OperationLogs.AddedEdge] = self.added_edges
-        if hasattr(self, "removed_edges"):
-            val_dict[attributes.OperationLogs.RemovedEdge] = self.removed_edges
-        return self.cg.client.mutate_row(
-            serializers.serialize_uint64(operation_id), val_dict, timestamp
-        )
-
-    def invert(self) -> "GraphEditOperation":
-        """
-        Inverts an UndoOperation. Treated as Redoing the original operation
-        """
-        return RedoOperation(
+    def _again(self, kind: Type["_Superseding"]) -> "_Superseding":
+        """The undo or the redo, by `kind`, of the operation this one is of."""
+        return kind(
             self.cg,
             user_id=self.user_id,
             superseded_operation_id=self.superseded_operation_id,
@@ -1856,22 +1607,119 @@ class UndoOperation(GraphEditOperation):
     ) -> "GraphEditOperation.Result":
         none = types.empty_1d
         nothing = GraphEditOperation.Result(operation_id, none, none, none)
-        if self.operation_status != attributes.OperationLogs.StatusCodes.SUCCESS.value:
-            # Don't undo failed operations
+        if not self._succeeded():
             return nothing
-        inverse = self.inverse_superseded_operation
-        inverse.parent_ts = parent_ts
-        merges = isinstance(inverse, MergeOperation)
-        edges = inverse.added_edges if merges else inverse.removed_edges
-        exist, active = get_edges_status(inverse.cg, edges, parent_ts)
-        if not np.all(exist):
-            raise PreconditionError("All edges must exist.")
-        if np.all(active == merges):
-            # in case we are undoing a partial split (with only one resulting root id)
-            roots = np.unique(self.cg.get_roots(edges.ravel(), time_stamp=parent_ts))
-            if not unfinished.are_whole(self.cg, roots).all():
-                raise LockingError("An edit has not finished writing these objects.")
+        self.applied.parent_ts = parent_ts
+        if self._stands(parent_ts):
             return nothing
         return super().execute(
             operation_id=operation_id, parent_ts=parent_ts, override_ts=override_ts
         )
+
+    def _stands(self, parent_ts: Optional[datetime]) -> bool:
+        """Whether the graph is as it asks as of `parent_ts`, so nothing is made."""
+        return False
+
+
+class RedoOperation(_Superseding):
+    """
+    RedoOperation: Used to apply a previous graph edit operation. In contrast to a
+        "coincidental" redo (e.g. merging an edge added by a previous merge operation), a
+        RedoOperation is linked to an earlier operation ID to enable its correct repetition.
+        Acts as the reverse of UndoOperation.
+
+    NOTE: Avoid instantiating a RedoOperation directly, if possible. The class method
+          GraphEditOperation.redo_operation() is in general preferred as it will correctly
+          unroll Undo/Redo chains.
+    """
+
+    __slots__ = []
+
+    def _edit_for(self, superseded: GraphEditOperation) -> GraphEditOperation:
+        return superseded
+
+    def _is_made(self) -> bool:
+        return self.applied._is_made()
+
+    def _apply(
+        self, *, operation_id, timestamp, repair: Repair | None = None
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        return self.applied._apply(
+            operation_id=operation_id, timestamp=timestamp, repair=repair
+        )
+
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        superseded = attributes.OperationLogs.RedoOperationID
+        return {superseded: self.superseded_operation_id, **super()._asked()}
+
+    def invert(self) -> "GraphEditOperation":
+        """
+        Inverts a RedoOperation. Treated as Undoing the original operation
+        """
+        return self._again(UndoOperation)
+
+
+class UndoOperation(_Superseding):
+    """
+    UndoOperation: Used to apply the inverse of a previous graph edit operation. In contrast
+        to a "coincidental" undo (e.g. merging an edge previously removed by a split operation), an
+        UndoOperation is linked to an earlier operation ID to enable its correct reversal.
+
+    NOTE: Avoid instantiating an UndoOperation directly, if possible. The class method
+          GraphEditOperation.undo_operation() is in general preferred as it will correctly
+          unroll Undo/Redo chains.
+    """
+
+    __slots__ = []
+
+    def _edit_for(self, superseded: GraphEditOperation) -> GraphEditOperation:
+        if type(superseded) is MergeOperation:
+            # account for additional activated edges so merge can be properly undone
+            from .misc import get_activated_edges
+
+            activated = get_activated_edges(self.cg, self.superseded_operation_id)
+            if len(activated) > 0:
+                superseded.added_edges = activated
+        return superseded.invert()
+
+    def _apply(
+        self, *, operation_id, timestamp, repair: Repair | None = None
+    ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+        if not isinstance(self.applied, MergeOperation):
+            return self.applied._apply(
+                operation_id=operation_id, timestamp=timestamp, repair=repair
+            )
+        return self._build(
+            operation_id,
+            timestamp,
+            repair,
+            added=self.applied.added_edges,
+            allow_same_segment_merge=True,
+        )
+
+    def _asked(self) -> Dict[attributes._Attribute, Any]:
+        superseded = attributes.OperationLogs.UndoOperationID
+        return {superseded: self.superseded_operation_id, **super()._asked()}
+
+    def invert(self) -> "GraphEditOperation":
+        """
+        Inverts an UndoOperation. Treated as Redoing the original operation
+        """
+        return self._again(RedoOperation)
+
+    def _stands(self, parent_ts: Optional[datetime]) -> bool:
+        """
+        Whether each edge it is to add is active, or each it is to remove is not; as after
+        a split that left its object whole. Raises on an edge that is not there.
+        """
+        merges = isinstance(self.applied, MergeOperation)
+        edges = self.applied.added_edges if merges else self.applied.removed_edges
+        exist, active = get_edges_status(self.cg, edges, parent_ts)
+        if not np.all(exist):
+            raise PreconditionError("All edges must exist.")
+        if not np.all(active == merges):
+            return False
+        roots = np.unique(self.cg.get_roots(edges.ravel(), time_stamp=parent_ts))
+        if not unfinished.are_whole(self.cg, roots).all():
+            raise LockingError("An edit has not finished writing these objects.")
+        return True

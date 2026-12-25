@@ -7,7 +7,7 @@ Each of them, run again as of its own time once all are done, builds what it bui
 
 import copy
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import NamedTuple
 
@@ -21,7 +21,7 @@ from ....graph import basetypes, operation, types
 from ....graph.cache import written_rows
 from ....graph.edges import EDGE_TYPES, Edges
 from ....graph.edges.utils import active_pairs, concatenate_edges
-from ....graph.edits import edits, err_dump
+from ....graph.edits import edits
 from ....graph.edits.dry_run import dry_run_scope
 from ....graph.edits.repair.check import Asked, judge_stored, partners_apart
 from ....graph.edits.repair.records import Finding
@@ -91,6 +91,18 @@ def _lay_files(cg, folder: str) -> None:
             filed[kind] = Edges(*pairs[rows].T, affinities=affinities[rows])
         coordinates = cg.get_chunk_coordinates(chunk)
         put_chunk_edges(folder, coordinates, filed, compression_level=3)
+
+
+def _on_disk(reading: Callable[..., None]) -> Callable:
+    """`_random_graph`, its edges read as `reading` has them, `from_disk`'s."""
+    grown = _random_graph
+
+    def built(gen_graph, rng):
+        cg, objects = grown(gen_graph, rng)
+        reading(cg)
+        return cg, objects
+
+    return built
 
 
 @pytest.fixture
@@ -227,14 +239,6 @@ def _random_edits(cg, rng, objects: list[set[int]]) -> Iterator[_Made]:
         yield _Made(made, found, parts, objects)
 
 
-@pytest.fixture
-def unrepaired(monkeypatch) -> None:
-    """No edit runs a second time: nothing stored is damaged, so one that would be repaired
-    has failed. No failure is dumped anywhere."""
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
-    monkeypatch.setattr(operation.GraphEditOperation, "_repeatable", lambda self: False)
-
-
 # In 1 a merge's new level 2 node starts with a partner the merge replaces further up; in
 # 20 a sibling's stale partner is resolved to one the edit replaces a layer later.
 @pytest.mark.timeout(300)
@@ -263,14 +267,7 @@ def test_random_edits_whose_edge_files_are_on_the_disk_make_the_objects_asked(
     gen_graph, unrepaired, last_stated, from_disk, monkeypatch
 ):
     """The same edits through the reader production has, its memo and its disk cache."""
-    grown = _random_graph
-
-    def on_disk(gen_graph, rng):
-        cg, objects = grown(gen_graph, rng)
-        from_disk(cg)
-        return cg, objects
-
-    monkeypatch.setitem(globals(), "_random_graph", on_disk)
+    monkeypatch.setitem(globals(), "_random_graph", _on_disk(from_disk))
     test_random_edits_make_the_objects_asked_in_sound_trees(
         gen_graph, unrepaired, last_stated, 2
     )

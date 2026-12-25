@@ -12,6 +12,8 @@ from .. import basetypes
 from .. import types
 
 
+# TODO: move placeholder IDs, this maker and `swap_ids` of `cache.py`, to a common place
+# for edits and ingest: `ingest/create` asks the counters for real IDs as it builds.
 class IdMaker:
     """
     The new node IDs of one operation, made real once, at its end. The build takes

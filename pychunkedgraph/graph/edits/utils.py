@@ -13,7 +13,7 @@ from .. import basetypes
 from .. import types
 from ..chunks.hierarchy import get_chunk_coords_over
 from ..chunks.utils import get_chunk_ids_from_coords
-from ..edges.utils import unmatched_sources
+from ..edges.utils import flat, unmatched_sources
 from ..utils import unique
 
 
@@ -113,9 +113,7 @@ def _get_descendants_batch(
         reaching = _reaching(cg, nodes, sought)
         nodes, under = nodes[reaching], under[reaching]
         children_d = cg.get_children(nodes) if nodes.size else {}
-        lists = [children_d[node] for node in nodes]
-        children = np.concatenate([types.empty_1d, *lists]).astype(basetypes.NODE_ID)
-        under = np.repeat(under, [len(one) for one in lists])
+        children, under = flat([children_d[node] for node in nodes], under)
         held = np.isin(children, sought)
         for place in np.unique(under[held]):
             found[node_ids[place]].append(children[held & (under == place)])

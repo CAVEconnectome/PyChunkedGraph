@@ -12,16 +12,12 @@ from kvdbclient import overlap
 
 from ..helpers import SV, above, build_graph, spy
 from ...graph import cache, types
-from ...graph.edits import edits, err_dump
+from ...graph.edits import edits
 from ...graph.edits.repair import check, gate, proof
 from .test_check import _interior, _listed, _path, _skipping
 from .test_repair import _named, _split, _two_objects
 
-
-@pytest.fixture(autouse=True)
-def no_dumps(monkeypatch) -> None:
-    """No error dump an edit makes is written anywhere."""
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
+pytestmark = pytest.mark.usefixtures("no_dumps")
 
 
 @pytest.fixture

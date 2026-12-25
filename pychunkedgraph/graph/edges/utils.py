@@ -8,6 +8,7 @@ import datetime
 from typing import Dict
 from typing import Tuple
 from typing import Iterable
+from typing import Iterator
 from typing import Optional
 from collections import defaultdict
 
@@ -95,40 +96,19 @@ def merge_cross_edge_dicts(x_edges_d1: Dict, x_edges_d2: Dict) -> Dict:
 
 
 def categorize_edges(
-    meta: ChunkedGraphMeta, supervoxels: np.ndarray, edges: Edges
-) -> Tuple[Edges, Edges, Edges]:
-    """
-    Find edges and categorize them into:
-    `in_edges`
-        between given supervoxels
-        (sv1, sv2) - sv1 in supervoxels and sv2 in supervoxels
-    `out_edges`
-        originating from given supervoxels but within chunk
-        (sv1, sv2) - sv1 in supervoxels and sv2 not in supervoxels
-    `cross_edges`
-        originating from given supervoxels but crossing chunk boundary
-    """
-    mask1 = np.isin(edges.node_ids1, supervoxels)
-    mask2 = np.isin(edges.node_ids2, supervoxels)
-    in_mask = mask1 & mask2
-    out_mask = mask1 & ~mask2
-
-    in_edges = edges[in_mask]
-    all_out_edges = edges[out_mask]  # out_edges + cross_edges
-
-    edge_layers = get_cross_chunk_edges_layer(meta, all_out_edges.get_pairs())
-    cross_edges_mask = edge_layers > 1
-    out_edges = all_out_edges[~cross_edges_mask]
-    cross_edges = all_out_edges[cross_edges_mask]
-    return (in_edges, out_edges, cross_edges)
-
-
-def categorize_edges_v2(
     meta: ChunkedGraphMeta,
     edges: Edges,
     sv_parent_d: Dict,
 ) -> Tuple[Edges, Edges, Edges]:
-    """Faster version of categorize_edges(), avoids looping over L2 IDs."""
+    """
+    `edges` in three groups, by the level 2 node `sv_parent_d` gives a supervoxel:
+    `in_edges`
+        between two supervoxels of one node
+    `out_edges`
+        from a supervoxel of a node to one of its chunk that is not that node's
+    `cross_edges`
+        from a supervoxel of a node to one of another chunk
+    """
 
     node_ids1 = fastremap.remap(
         edges.node_ids1, sv_parent_d, preserve_missing_labels=True
@@ -198,13 +178,24 @@ def active_pairs(
     return tops[:, 0] == tops[:, 1]
 
 
+def flat(
+    lists: Iterable[np.ndarray], owners: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The ids of `lists` laid end to end, and beside each the one of `owners`, in step
+    with `lists`, whose list holds it.
+    """
+    lists = [np.asarray(one, dtype=basetypes.NODE_ID) for one in lists]
+    ids = np.concatenate([types.empty_1d, *lists])
+    return ids, np.repeat(owners, [len(one) for one in lists])
+
+
 def listing_index(lists: dict[int, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
     """Each id the arrays of `lists` hold, sorted, and the node whose array holds it."""
     nodes = np.array(list(lists), dtype=basetypes.NODE_ID)
-    held = [np.asarray(ids, dtype=basetypes.NODE_ID) for ids in lists.values()]
-    ids = np.concatenate([types.empty_1d, *held]).astype(basetypes.NODE_ID)
+    ids, holders = flat(lists.values(), nodes)
     order = np.argsort(ids, kind="stable")
-    return ids[order], np.repeat(nodes, [len(one) for one in held])[order]
+    return ids[order], holders[order]
 
 
 def listed_by(index: Tuple[np.ndarray, np.ndarray], ids: np.ndarray) -> np.ndarray:
@@ -366,6 +357,16 @@ def cx_rows(node: int, partners: np.ndarray) -> np.ndarray:
     """The cx edge rows of `node` to each of `partners`: [[node, partner]]."""
     sources = np.full(partners.size, node, dtype=basetypes.NODE_ID)
     return np.column_stack((sources, partners))
+
+
+def cx_cells(
+    cx_edges_d: Dict[int, Dict[int, np.ndarray]],
+) -> Iterator[Tuple[int, int, np.ndarray]]:
+    """The cells of `cx_edges_d`, cx edges by node and layer, as `cx_columns` takes them.
+    The cell form: `ChunkedGraph.get_cross_chunk_edges`."""
+    for node, held in cx_edges_d.items():
+        for layer, edges in held.items():
+            yield node, layer, edges[:, 1]
 
 
 def cx_columns(

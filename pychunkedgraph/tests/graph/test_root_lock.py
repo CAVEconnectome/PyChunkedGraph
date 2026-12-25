@@ -19,6 +19,7 @@ from ...graph.edits import locks
 from ...graph.edits.locks import RootLock
 from ...graph.edits.unfinished import are_whole
 from ...graph.lineage import get_previous_root_ids, lineage_graph
+from .test_repair import _split
 
 #: An operation id no edit of these tests draws.
 _ANOTHER_EDIT = np.uint64(999_999)
@@ -193,7 +194,8 @@ class TestWhatALockReads:
 
 
 class TestATreeHalfWritten:
-    """A new root has a row once its whole tree has landed, and no edit locks one before."""
+    """A new root has a row once its whole tree has landed, and no edit locks one before,
+    as many times as its lock asks."""
 
     @pytest.fixture()
     def graph(self, gen_graph):
@@ -206,10 +208,6 @@ class TestATreeHalfWritten:
             edges=[("a", "b", 0.5)],
         )
         return cg, copy.copy(cg), sv
-
-    @staticmethod
-    def _split(cg, one: int, other: int):
-        return cg.remove_edges("user", source_ids=one, sink_ids=other, mincut=False)
 
     @pytest.mark.timeout(60)
     def test_an_edit_waits_for_the_root_an_edit_still_writes(self, graph, monkeypatch):
@@ -235,7 +233,7 @@ class TestATreeHalfWritten:
                 time.sleep(0.01)
 
         while_written(monkeypatch, cg.client, begin)
-        made = self._split(cg, sv["a"], sv["b"])
+        made = _split(cg, sv["a"], sv["b"])
         ended.set()
         other.join(30)
         assert seen[0] in made.new_root_ids and waits == [0.5]
@@ -252,7 +250,7 @@ class TestATreeHalfWritten:
 
         while_written(monkeypatch, cg.client, die)
         with pytest.raises(RuntimeError, match="gone"):
-            self._split(cg, sv["a"], sv["b"])
+            _split(cg, sv["a"], sv["b"])
         waits = []
         monkeypatch.setattr(locks, "time", SimpleNamespace(sleep=waits.append))
         root = reader.get_root(sv["b"])
@@ -276,7 +274,7 @@ class TestATreeHalfWritten:
             refused.append(former)
 
         while_written(monkeypatch, cg.client, lock, landed=[former])
-        made = self._split(cg, sv["a"], sv["b"])
+        made = _split(cg, sv["a"], sv["b"])
         assert refused == [former]
         for root in made.new_root_ids:
             assert cg.client.lock_root(root, _ANOTHER_EDIT)
@@ -296,7 +294,7 @@ class TestATreeHalfWritten:
                     lock.hold(np.array(beside))
 
         while_written(monkeypatch, cg.client, hold)
-        made = self._split(cg, sv["a"], sv["b"])
+        made = _split(cg, sv["a"], sv["b"])
         assert beside[0] in made.new_root_ids
         with RootLock(reader, np.array([reader.get_root(sv["c"])])) as lock:
             lock.hold(np.array(beside))
@@ -306,7 +304,7 @@ class TestATreeHalfWritten:
         """The root it replaced is locked for good by an operation with no log row."""
         cg, _, sv = graph
         former = serializers.serialize_uint64(cg.get_root(sv["a"]))
-        made = self._split(cg, sv["a"], sv["b"]).new_root_ids
+        made = _split(cg, sv["a"], sv["b"]).new_root_ids
         assert are_whole(cg, made).all()
         lock = {attributes.Concurrency.IndefiniteLock: _ANOTHER_EDIT}
         cg.client.write([cg.client.mutate_row(former, lock)])
@@ -324,7 +322,7 @@ class TestATreeHalfWritten:
 
         while_written(monkeypatch, cg.client, fail, landed=[number])
         with pytest.raises(ConnectionError):
-            self._split(cg, sv["a"], sv["b"])
+            _split(cg, sv["a"], sv["b"])
         assert cg.id_client.get_max_operation_id() == number
         log, _ = cg.client.read_log_entry(number)
         started = attributes.OperationLogs.StatusCodes.WRITE_STARTED

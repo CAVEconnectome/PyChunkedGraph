@@ -72,6 +72,16 @@ def connected_components(graph):
     return np.split(idx_sort, idx_start[1:])
 
 
+def components(pairs, ids) -> list[np.ndarray]:
+    """The groups `pairs`, N x 2, join, each of `ids` in one, alone in its own when no
+    pair holds it."""
+    pairs = np.asarray(pairs, dtype=np.uint64).reshape(-1, 2)
+    ids = np.asarray(ids, dtype=np.uint64)
+    edges = np.concatenate([pairs, np.column_stack([ids, ids])])
+    graph, _, _, graph_ids = build_gt_graph(edges, make_directed=True)
+    return [graph_ids[one] for one in connected_components(graph)]
+
+
 def team_paths_all_to_all(graph, capacity, team_vertex_ids):
     from ._graph_tool import topology
 

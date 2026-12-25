@@ -15,11 +15,12 @@ from ... import basetypes
 from ... import types
 
 from ...cache import new_nodes
+from ...edges.utils import flat
 
 from ..edits import EditFacts
 from .exceptions import DamagedHierarchy
 from .records import Damage, Finding
-from .check import Writes, findings_by_layer, findings_of, flat, misplaced
+from .check import Writes, findings_by_layer, findings_of, misplaced
 
 NODE_ID = basetypes.NODE_ID
 

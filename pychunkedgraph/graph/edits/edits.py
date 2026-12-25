@@ -34,10 +34,11 @@ from ...debug.utils import sanity_check_single
 from ..edges import get_new_nodes, resolve_names
 from ..edges.stale import _lines, left_out
 from ..edges.utils import active_pairs, concatenate_cross_edge_dicts
-from ..edges.utils import cx_columns, cx_rows, in2d_either_way, listing_index
-from ..edges.utils import merge_cross_edge_dicts
+from ..edges.utils import cx_cells, cx_columns, cx_rows, flat, in2d_either_way
+from ..edges.utils import listing_index, merge_cross_edge_dicts
 from .. import basetypes
-from ..utils import find_sorted, flatgraph, unique
+from ..utils import find_sorted, unique
+from ..utils.flatgraph import components
 from .. import serializers
 from .dry_run import is_dry_run
 from .repair.exceptions import DamagedHierarchy
@@ -73,19 +74,23 @@ def _checked(
     check(cg, facts, create_parents._stale_partners)
 
 
-def _get_relevant_components(edges: np.ndarray, svs: np.ndarray) -> Tuple:
-    edges = np.concatenate([edges, np.vstack([svs, svs]).T]).astype(basetypes.NODE_ID)
-    graph, _, _, graph_ids = flatgraph.build_gt_graph(edges, make_directed=True)
-    ccs = flatgraph.connected_components(graph)
-    relevant_ccs = []
-    # remove if connected component contains no sources or no sinks
-    # when merging, there must be only two components
-    for cc_idx in ccs:
-        cc = graph_ids[cc_idx]
-        if np.any(np.isin(svs, cc)):
-            relevant_ccs.append(cc)
-    assert len(relevant_ccs) == 2, "must be 2 components"
-    return relevant_ccs
+def inactive_between(
+    edges: np.ndarray,
+    active: np.ndarray,
+    svs: np.ndarray,
+    joined: np.ndarray = types.empty_2d,
+) -> np.ndarray:
+    """
+    Those of `edges`, N x 2, that are not `active`, a mask over them, between the two
+    objects of `svs`, each once and in order. What is one object with each of `svs`, the
+    active ones tell, and the pairs `joined` beside them.
+    """
+    sides = components(np.concatenate([edges[active], joined]), svs)
+    sides = [side for side in sides if np.isin(svs, side).any()]
+    assert len(sides) == 2, "must be 2 components"
+    one, other = (np.isin(edges, side) for side in sides)
+    between = (one & other[:, ::-1]).any(axis=1)
+    return np.unique(edges[~active & between], axis=0)
 
 
 def merge_preprocess(
@@ -95,25 +100,10 @@ def merge_preprocess(
     supervoxels: np.ndarray,
     parent_ts: datetime.datetime = None,
 ) -> np.ndarray:
-    """
-    Check and return inactive edges in the subgraph.
-    """
-    subgraph_edges = np.asarray(subgraph_edges, dtype=basetypes.NODE_ID).reshape(-1, 2)
+    """The inactive edges among `subgraph_edges` that a merge of `supervoxels`, one pair
+    or more between two objects, makes active."""
     active = active_pairs(cg, subgraph_edges, parent_ts)
-    active_edges, inactive_edges = subgraph_edges[active], subgraph_edges[~active]
-    relevant_ccs = _get_relevant_components(active_edges, supervoxels)
-    _inactive = [types.empty_2d]
-    # source to sink edges
-    source_mask = np.isin(inactive_edges[:, 0], relevant_ccs[0])
-    sink_mask = np.isin(inactive_edges[:, 1], relevant_ccs[1])
-    _inactive.append(inactive_edges[source_mask & sink_mask])
-
-    # sink to source edges
-    sink_mask = np.isin(inactive_edges[:, 1], relevant_ccs[0])
-    source_mask = np.isin(inactive_edges[:, 0], relevant_ccs[1])
-    _inactive.append(inactive_edges[source_mask & sink_mask])
-    _inactive = np.concatenate(_inactive).astype(basetypes.NODE_ID)
-    return np.unique(_inactive, axis=0) if _inactive.size else types.empty_2d
+    return inactive_between(subgraph_edges, active, supervoxels)
 
 
 def check_fake_edges(
@@ -162,15 +152,6 @@ def check_fake_edges(
         )
         for chunk_id, edges in stored.items()
     ]
-
-
-def components(pairs: Iterable, ids: np.ndarray) -> list[np.ndarray]:
-    """The groups `pairs` join, each of `ids` in one, alone in its own when unpaired."""
-    pairs = np.asarray(pairs, dtype=basetypes.NODE_ID).reshape(-1, 2)
-    ids = np.asarray(ids, dtype=basetypes.NODE_ID)
-    edges = np.concatenate([pairs, np.column_stack([ids, ids])])
-    graph, _, _, graph_ids = flatgraph.build_gt_graph(edges, make_directed=True)
-    return [graph_ids[one] for one in flatgraph.connected_components(graph)]
 
 
 def new_ids_by_chunk(cg, chunks: Iterable[int]) -> dict[int, list]:
@@ -334,8 +315,7 @@ def _refuse_dropped(
     """
     evidence = Evidence(cg, parent_ts, types.empty_2d)
     evidence.given({node: agg.cross_edges.get_pairs() for node, agg in aggs.items()})
-    cells = ((n, at, e[:, 1]) for n, held in stored.items() for at, e in held.items())
-    nodes, layers, partners = cx_columns(cells)
+    nodes, layers, partners = cx_columns(cx_cells(stored))
     found = unbacked(cg, nodes, layers, partners, evidence)
     if not found:
         return
@@ -867,19 +847,13 @@ class CreateParentNodes:
         replaced = self._stale_partners.replaced
         parents = replaced[self.cg.get_chunk_layers(replaced) > 2]
         listed = self.cg.get_children(parents)
-        siblings = [types.empty_1d, *(listed[parent] for parent in parents)]
         over = self.cg.get_chunk_layers(parents)
-        over = np.repeat(over, [len(listed[parent]) for parent in parents])
-        siblings = np.concatenate(siblings).astype(basetypes.NODE_ID)
+        siblings, over = flat([listed[parent] for parent in parents], over)
         kept = ~self._stale_partners.replaces(siblings)
         siblings, over = siblings[kept], over[kept]
         nodes = np.unique(np.concatenate([siblings, self._new_l2_ids]))
-        cells = self.cg.get_cross_chunk_edges(nodes, time_stamp=self._last_ts)
-        holders, layers, partners = cx_columns(
-            (node, layer, edges[:, 1])
-            for node, held in cells.items()
-            for layer, edges in held.items()
-        )
+        stored = self.cg.get_cross_chunk_edges(nodes, time_stamp=self._last_ts)
+        holders, layers, partners = cx_columns(cx_cells(stored))
         if self._ahead is not None:
             self._begun = self._ahead(
                 self.cg,
@@ -978,9 +952,9 @@ class CreateParentNodes:
 
     def _get_connected_components(
         self, node_ids: np.ndarray, layer: int, cx_edges: np.ndarray
-    ):
+    ) -> list[np.ndarray]:
         """
-        Components of `node_ids` under `cx_edges`: their cross chunk edges at `layer`,
+        Groups of `node_ids` under `cx_edges`: their cross chunk edges at `layer`,
         stale partners already replaced by the latest. A node those edges bring in
         from outside `node_ids` adds its own cross edges at `layer`, and so does each
         node these bring: a group holds every cross edge of every node in it.
@@ -993,7 +967,7 @@ class CreateParentNodes:
                 self.cg, cx_edges[low, 1], layer, self._last_ts
             )
         members = np.asarray(node_ids, dtype=basetypes.NODE_ID)
-        grouped = []
+        grouped = [types.empty_2d]
         while cx_edges.size:
             replaced = self._replaced_partners(cx_edges[:, 1], members, layer)
             cx_edges = cx_edges[~np.isin(cx_edges[:, 1], replaced)]
@@ -1003,11 +977,7 @@ class CreateParentNodes:
                 break
             members = np.concatenate([members, joining])
             cx_edges = self._joining_edges(joining, layer)
-        cx_edges = [*grouped, np.vstack([node_ids, node_ids]).T]
-        cx_edges = np.concatenate(cx_edges).astype(basetypes.NODE_ID)
-        graph, _, _, graph_ids = flatgraph.build_gt_graph(cx_edges, make_directed=True)
-        components = flatgraph.connected_components(graph)
-        return components, graph_ids
+        return components(np.concatenate(grouped), node_ids)
 
     def _joining_edges(self, nodes: np.ndarray, layer: int) -> np.ndarray:
         """
@@ -1083,11 +1053,7 @@ class CreateParentNodes:
         """
         level2 = np.asarray(level2, dtype=basetypes.NODE_ID)
         stored = self.cg.get_cross_chunk_edges(level2, time_stamp=self._last_ts)
-        nodes, layers, partners = cx_columns(
-            (node, layer, edges[:, 1])
-            for node, held in stored.items()
-            for layer, edges in held.items()
-        )
+        nodes, layers, partners = cx_columns(cx_cells(stored))
         if partners.size == 0:
             return
         current = ~self._stale_partners.replaces(partners)
@@ -1202,39 +1168,27 @@ class CreateParentNodes:
                 self.cg, new_id, parent_cx_edges_d, time_stamp=self._time_stamp
             )
 
-    def _get_new_ids(self, chunk_id, count):
-        """
-        `count` placeholder IDs in the chunk, in the order handed out: a writing
-        `finish` makes them real, the root chunk's from its sharded counter.
-        """
-        return list(take(self.cg, chunk_id, count))
-
-    def _get_new_parents(self, layer, ccs, graph_ids) -> tuple[dict, dict]:
-        cc_layer_chunk_map = {}
-        size_map = defaultdict(int)
-        for i, cc_idx in enumerate(ccs):
+    def _get_new_parents(
+        self, layer: int, groups: list[np.ndarray]
+    ) -> tuple[dict[int, list], list[tuple[int, int]]]:
+        """The new IDs of the parents of `groups`, nodes of `layer`, by chunk; and the
+        layer and the chunk of each group's parent."""
+        places = []
+        for ids in groups:
             parent_layer = layer + 1  # must be reset for each connected component
-            cc_ids = graph_ids[cc_idx]
-            if len(cc_ids) == 1:
+            if len(ids) == 1:
                 # skip connection
                 parent_layer = self.cg.meta.layer_count
                 cx_edges_d = self.cg.get_cross_chunk_edges(
-                    [cc_ids[0]], time_stamp=self._last_ts
+                    [ids[0]], time_stamp=self._last_ts
                 )
                 for l in range(layer + 1, self.cg.meta.layer_count):
-                    if len(cx_edges_d[cc_ids[0]].get(l, types.empty_2d)) > 0:
+                    if len(cx_edges_d[ids[0]].get(l, types.empty_2d)) > 0:
                         parent_layer = l
                         break
-            chunk_id = self.cg.get_parent_chunk_id(cc_ids[0], parent_layer)
-            cc_layer_chunk_map[i] = (parent_layer, chunk_id)
-            size_map[chunk_id] += 1
-
-        chunk_ids = list(size_map.keys())
-        random.shuffle(chunk_ids)
-        chunk_new_ids_map = {}
-        for c in chunk_ids:
-            chunk_new_ids_map[c] = self._get_new_ids(c, size_map[c])
-        return chunk_new_ids_map, cc_layer_chunk_map
+            chunk_id = self.cg.get_parent_chunk_id(ids[0], parent_layer)
+            places.append((parent_layer, chunk_id))
+        return new_ids_by_chunk(self.cg, [chunk_id for _, chunk_id in places]), places
 
     def _create_new_parents(self, layer: int):
         """
@@ -1250,14 +1204,12 @@ class CreateParentNodes:
         layer_node_ids = self._get_layer_node_ids(new_ids, layer)
         # A stale partner grouped here would become a child of the new parent.
         cx_edges_d, _ = self._latest_cross_edges(layer_node_ids)
-        ccs, _ids = self._get_connected_components(
+        ccs = self._get_connected_components(
             layer_node_ids, layer, cx_edges_d.get(layer, types.empty_2d)
         )
-        new_parents_map, cc_layer_chunk_map = self._get_new_parents(layer, ccs, _ids)
+        new_parents_map, places = self._get_new_parents(layer, ccs)
 
-        for i, cc_indices in enumerate(ccs):
-            cc_ids = _ids[cc_indices]
-            parent_layer, chunk_id = cc_layer_chunk_map[i]
+        for cc_ids, (parent_layer, chunk_id) in zip(ccs, places):
             parent = new_parents_map[chunk_id].pop()
 
             self._new_ids_d[parent_layer].append(parent)
@@ -1345,15 +1297,11 @@ class CreateParentNodes:
         cx_edges_d = self.cg.get_cross_chunk_edges(
             [*new_ids, *(self._rewritten.keys() - new_ids)], time_stamp=self._last_ts
         )
-        nodes, layers, partners = cx_columns(
-            (node, layer, edges[:, 1])
-            for node, held in cx_edges_d.items()
-            for layer, edges in held.items()
-            if node in new_ids or layer in self._rewritten[node]
-        )
+        nodes, layers, partners = cx_columns(cx_cells(cx_edges_d))
         left, cells = self._stale_partners.replaces(partners), defaultdict(set)
         for node, layer in zip(nodes[left], layers[left].tolist()):
-            cells[node].add(layer)
+            if node in new_ids or layer in self._rewritten[node]:
+                cells[node].add(layer)
         if not cells:
             return
         changed = _resolve_replaced_names(

@@ -399,7 +399,7 @@ def test_the_next_edit_finishes_a_repaired_one_whose_write_died(
     landed = [own, other] if replaced else []
     died = _dies(monkeypatch, cg, lambda: _split(cg, sv["b"], sv["b1"]), landed)
     assert cg.is_latest_roots(np.array([own, other])).any() != replaced
-    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0.01)
+    monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
     for one, two in (("a", "b"), ("c", "c1")):
         with pytest.raises(LockingError):
             _split(cg, sv[one], sv[two])

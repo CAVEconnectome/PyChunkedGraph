@@ -863,7 +863,7 @@ class ChunkedGraph:
                 self, all_chunk_edges, time_stamp=time_stamp
             )
 
-        in_edges, out_edges, cross_edges = edge_utils.categorize_edges_v2(
+        in_edges, out_edges, cross_edges = edge_utils.categorize_edges(
             self.meta, all_chunk_edges, sv_parent_d
         )
 

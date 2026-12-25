@@ -17,7 +17,7 @@ import pytest
 
 from ...helpers import SV, build_graph
 from ....graph import attributes, basetypes, operation, serializers
-from ....graph.edits import err_dump, locks, unfinished
+from ....graph.edits import locks, unfinished
 from ....graph.edits.repair import gate
 from ....graph.exceptions import LockingError
 from ....graph.operation import GraphEditOperation
@@ -34,11 +34,10 @@ class Gone(BaseException):
 
 
 @pytest.fixture(autouse=True)
-def _at_once(monkeypatch):
+def _at_once(monkeypatch, no_dumps):
     """A process counts as dead at once, no lock is waited for, and nothing is dumped."""
     monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
     monkeypatch.setattr(locks, "_ROOT_WAIT_S", 0)
-    monkeypatch.setattr(err_dump, "dump_err_artifact", lambda cg, op_id, payload: None)
 
 
 @contextmanager
@@ -589,11 +588,11 @@ def test_random_edits_that_each_die_once_make_the_objects_asked(
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("seed, mixed", [(2, False), (15, True), (23, False)])
 def test_random_repairs_that_each_die_once_do_what_was_asked(
-    gen_graph, monkeypatch, seed, mixed
+    gen_graph, no_dumps, monkeypatch, seed, mixed
 ):
     """Of edits that meet damage and write its repair with their own."""
     died = _each_dying_once(monkeypatch, test_random_repairs, mixed)
     test_random_repairs.test_random_edits_of_damaged_objects_do_what_was_asked(
-        gen_graph, monkeypatch, seed
+        gen_graph, no_dumps, monkeypatch, seed
     )
     assert died

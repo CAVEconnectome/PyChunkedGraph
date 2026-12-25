@@ -18,7 +18,7 @@ from ...graph.edits import edits
 from ...graph.edits.edits import EditFacts
 from ...graph.edits.repair.records import Damage, Finding
 from ...graph.edits.repair import check, writes
-from .test_check import _Met, first_run_only, met, no_dumps
+from .test_check import _Met, met
 from .test_repair import _split
 
 _PARENT = attributes.Hierarchy.Parent

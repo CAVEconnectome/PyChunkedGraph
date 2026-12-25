@@ -1,5 +1,7 @@
 import inspect
+import os
 import threading
+import warnings
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, UTC
@@ -12,9 +14,24 @@ import numpy as np
 
 from ..graph.edges import Edges
 from ..graph.edges import EDGE_TYPES
-from ..graph import basetypes, get_valid_timestamp, serializers
+from ..graph import attributes, basetypes, get_valid_timestamp, serializers
 from ..ingest.create.atomic_layer import add_atomic_chunk
 from ..ingest.create.parent_layer import add_parent_chunk
+
+
+def forked(work: Callable[[], int]) -> int:
+    """The ID of a forked child that runs `work` and exits with what it answers, or 4 when
+    it raises."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code = 4
+        try:
+            code = work()
+        finally:
+            os._exit(code)  # pylint: disable=protected-access
+    return pid
 
 
 def fake_timestamp():
@@ -43,15 +60,17 @@ class CloudVolumeMock(object):
         self.bounds = CloudVolumeBounds()
 
 
-class _TSRead:
-    def __init__(self, arr):
-        self._arr = arr
+class _Ready:
+    """A read already done: its result is the array it holds."""
 
-    def read(self):
+    def __init__(self, array: np.ndarray) -> None:
+        self._array = array
+
+    def read(self) -> "_Ready":
         return self
 
-    def result(self):
-        return self._arr
+    def result(self) -> np.ndarray:
+        return self._array
 
 
 class TensorStoreMock:
@@ -68,9 +87,9 @@ class TensorStoreMock:
 
     def __getitem__(self, key):
         if self._seg is not None:
-            return _TSRead(self._seg[key])
+            return _Ready(self._seg[key])
         shape = tuple(s.stop - s.start for s in key)
-        return _TSRead(np.full(shape, self._fill, dtype=self._dtype))
+        return _Ready(np.full(shape, self._fill, dtype=self._dtype))
 
 
 def mock_ws_info(resolution=(1, 1, 1), voxel_offset=(0, 0, 0), size=(0, 0, 0)):
@@ -216,25 +235,33 @@ def build_graph(
     return BuiltGraph(cg, sv)
 
 
+def _stored(cg) -> dict:
+    """Every stored cell, by row, family and column. Of counters and locks, whose family
+    keeps one version, the newest alone: the store drops the others when it likes."""
+    one_kept = attributes.Concurrency.Counter.family_id
+    return {
+        (key, family, column): cells[:1] if family == one_kept else cells
+        for key, row in cg.client.read_all_rows().rows.items()
+        for family, columns in row.cells.items()
+        for column, cells in columns.items()
+    }
+
+
 @contextmanager
 def assert_graph_unchanged(cg):
     """Assert the (rejected) edit run inside the block leaves every stored row untouched."""
-    res_old = cg.client.read_all_rows()
-    res_old.consume_all()
+    before = _stored(cg)
     yield
-    res_new = cg.client.read_all_rows()
-    res_new.consume_all()
-    assert res_new.rows == res_old.rows
+    assert _stored(cg) == before
 
 
 class RowKeyLockRegistry:
     """Thread-safe in-memory stand-in for kvdbclient's row-key lock API.
 
-    Matches the full `cg.client.lock_by_row_key*` / `unlock_by_row_key*`
-    / `renew_lock_by_row_key` surface — including the indefinite-column
-    variants — so row-key-based lock primitives (DownsampleBlockLock,
-    L2ChunkLock, IndefiniteL2ChunkLock, …) can be exercised without a
-    bigtable emulator.
+    Matches `cg.client`'s `lock_by_row_key*` and `unlock_by_row_key*`,
+    the indefinite-column variants included, so row-key-based lock
+    primitives (DownsampleBlockLock, L2ChunkLock, IndefiniteL2ChunkLock,
+    …) can be exercised without a bigtable emulator.
 
     Two separate maps, one per column. The "with_indefinite" temporal
     acquire refuses if either map holds the row, mirroring the filter
@@ -281,10 +308,6 @@ class RowKeyLockRegistry:
                 return True
             return False
 
-    def renew_lock_by_row_key(self, row_key, operation_id):
-        with self._lock:
-            return self._held.get(row_key) == operation_id
-
 
 def make_cg_with_row_key_lock_registry(registry: RowKeyLockRegistry):
     """Attach a `RowKeyLockRegistry` to a `MagicMock` cg.client."""
@@ -296,7 +319,6 @@ def make_cg_with_row_key_lock_registry(registry: RowKeyLockRegistry):
     cg.client.unlock_indefinitely_locked_by_row_key = (
         registry.unlock_indefinitely_locked_by_row_key
     )
-    cg.client.renew_lock_by_row_key = registry.renew_lock_by_row_key
     return cg
 
 
@@ -424,19 +446,6 @@ class StorageReads:
             return read(*args, **kwargs)
 
         return counted
-
-
-class _Ready:
-    """A read already done: its result is the array it holds."""
-
-    def __init__(self, array: np.ndarray) -> None:
-        self._array = array
-
-    def read(self) -> "_Ready":
-        return self
-
-    def result(self) -> np.ndarray:
-        return self._array
 
 
 class SegmentationVolume:
