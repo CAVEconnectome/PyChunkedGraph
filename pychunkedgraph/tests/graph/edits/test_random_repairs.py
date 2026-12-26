@@ -66,6 +66,24 @@ class _Damage:
             for partner in np.unique(partners):
                 self.hold(partner, at, [*self.cx(partner).get(at, ()), new])
 
+    def take(self, part, taker, left: bool) -> None:
+        """Give `part`, a child of a root, to `taker`, another object's root; the root it
+        had lists it still when not `left`. No cell across says otherwise."""
+        root = self.cg.get_parent(part)
+        self.write(part, _PARENT, taker)
+        self.write(taker, _CHILD, np.append(self.cg.get_children(taker), part))
+        if left:
+            kept = self.cg.get_children(root)
+            self.write(root, _CHILD, kept[kept != part])
+
+    def hold_again(self, pair) -> None:
+        """Put `pair`, one a split cut, back in the cx edges of the level 2 nodes over
+        its ends."""
+        ends, layer = self.cg.get_parents(pair), self.cg.get_cross_chunk_edges_layer
+        at = int(layer(np.array([pair]))[0])
+        for node, other in (ends, ends[::-1]):
+            self.hold(node, at, [*self.cx(node).get(at, ()), other])
+
     def renew(self, node) -> None:
         """Make `node`, a level 2 node alone under its parent, and that parent anew,
         both old ones left in the tree and in their partners' cells."""
@@ -212,3 +230,89 @@ def test_random_edits_of_damaged_objects_find_their_pairs_in_edge_files(
     test_random_edits_of_damaged_objects_do_what_was_asked(
         gen_graph, no_dumps, monkeypatch, seed
     )
+
+
+def _confused(cg, rng, objects, cuts) -> list[int]:
+    """Damage what tells two objects apart: a part of one given to the other, or a pair a
+    split cut held across again. The places of the two in `objects`, none with no place
+    for it."""
+    damage = _Damage(cg)
+    live = [np.array(pair, dtype=np.uint64) for pair in cuts]
+    live = [pair for pair in live if len(set(cg.get_roots(pair).tolist())) == 2]
+    if live and rng.random() < 0.5:
+        pair = live[rng.integers(len(live))]
+        damage.hold_again(pair)
+        return [
+            at for at, one in enumerate(objects) if not one.isdisjoint(pair.tolist())
+        ]
+    one, other = rng.choice(len(objects), 2, replace=False)
+    root, taker = (cg.get_root(_one_of(rng, objects[at])) for at in (one, other))
+    parts = cg.get_children(root)
+    if len(parts) < 2:
+        return []
+    damage.take(parts[rng.integers(len(parts))], taker, bool(rng.random() < 0.5))
+    return [one, other]
+
+
+# Each fails when the parents over a pair's ends say whose they are; 16 also when an edit
+# that keeps a cut pair in a node it makes is taken for one that joined its ends.
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("seed", [2, 16, 18])
+def test_random_edits_of_objects_damage_mixed_up_keep_each_its_own(
+    gen_graph, no_dumps, seed
+):
+    """
+    What belongs to which object is told by the edges no edit cut: a merge or a split of
+    an object whose part another took, or that a cut pair holds to another again, leaves
+    every object the supervoxels it had, but for what was asked.
+    """
+    rng = np.random.default_rng(seed)
+    cg, objects = _random_graph(gen_graph, rng)
+    files, ids = cg.mock_edges, np.array(sorted(set.union(*objects)), dtype=np.uint64)
+    cuts = []
+    # A user is refused a merge inside one object and a split across two, as they see it.
+    for _ in range(_EDITS):
+        if len(objects) < 2:
+            break
+        pairs = {id(one): _active(cg, one) for one in objects}
+        joined = {at: held[_joined(cg, held)] for at, held in pairs.items()}
+        mixed = _confused(cg, rng, objects, cuts)
+        if not mixed:
+            continue
+        old = [objects[rng.choice(mixed)]]
+        if len(old[0]) < 2 or rng.random() < 0.5:
+            others = [one for one in objects if one is not old[0]]
+            old.append(others[rng.integers(len(others))])
+            sides, ends = [set.union(*old)], [_one_of(rng, one) for one in old]
+            whole = [np.array(sorted(sides[0]), dtype=basetypes.NODE_ID)]
+            if np.unique(cg.get_roots(ends)).size < 2:
+                break
+            made = cg.add_edges("user", ends, affinities=[0.3])
+            _show_stored(cg, files, ids)
+        else:
+            held, true = pairs[id(old[0])], joined[id(old[0])]
+            sides = _two_parts(rng, old[0], held)
+            side = np.array(sorted(sides[0]), dtype=basetypes.NODE_ID)
+            cut = np.isin(held, side)
+            cut = held[cut[:, 0] != cut[:, 1]]
+            kept = np.isin(true, side)
+            kept = true[kept[:, 0] == kept[:, 1]]
+            whole = edits.components(kept, np.array(sorted(old[0]), dtype=np.uint64))
+            if np.unique(cg.get_roots(np.unique(cut))).size > 1:
+                break
+            made = cg.remove_edges("user", atomic_edges=list(cut), mincut=False)
+            crosses = cg.get_cross_chunk_edges_layer(cut) > 1
+            cuts.extend(map(tuple, cut[crosses].tolist()))
+        objects = [one for one in objects if one not in old]
+        for part in whole:
+            assert np.unique(cg.get_roots(part)).size == 1
+        for side in sides:
+            by_root = defaultdict(set)
+            for supervoxel in side:
+                by_root[cg.get_root(np.uint64(supervoxel))].add(supervoxel)
+            objects += by_root.values()
+        roots = [np.unique(cg.get_roots(sorted(one))) for one in objects]
+        assert [one.size for one in roots] == [1] * len(roots)
+        assert np.unique(np.concatenate(roots)).size == len(objects)
+        if _damaged(cg, made.new_root_ids):
+            break

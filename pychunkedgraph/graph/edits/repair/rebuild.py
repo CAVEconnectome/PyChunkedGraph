@@ -22,17 +22,16 @@ from ...cache import (
     state_added,
 )
 from ...edges import Edges
-from ...edges.stale import left_out
-from ...edges.utils import active_pairs, both_ways, concatenate_edges
+from ...edges.utils import both_ways, concatenate_edges
 from ...edges.utils import in2d, in2d_either_way, listed_by, listing_index
 from ...utils.flatgraph import components
 from ..edits import CreateParentNodes, new_ids_by_chunk
 from ..utils import _init_old_hierarchy
 from .check import PATH, Tree, findings_of, live, roots_of, settled
 from .exceptions import DamagedHierarchy
+from .history import still_edges
 from .judging import Scope
 from .rejoin import held_elsewhere, rejoined
-from .proof import refuse_left_out
 from .records import Damage, Repair, nodes_of
 
 NODE_ID = basetypes.NODE_ID
@@ -83,34 +82,27 @@ def _damaged_in(
     return at, wrong, unkept
 
 
-def _moved_children(
-    cg, trees: list[Tree], wrong: list[np.ndarray], parent_ts
-) -> dict[int, int]:
+def _moved_children(cg, tree: Tree, wrong: np.ndarray, parent_ts) -> dict[int, int]:
     """
     Each child of the rows `wrong` whose stored parent, or none, sits under no live
     root, with the one live node listing it: the dead tree was replaced, so that live
     node holds it. A child two live nodes list fails the edit: no stored fact picks one.
     """
-    children = [tree.nodes[rows[:, 1]] for tree, rows in zip(trees, wrong)]
-    children = np.unique(np.concatenate([types.empty_1d, *children])).astype(NODE_ID)
+    at = np.unique(wrong[:, 1])
+    children = tree.nodes[at]
     held = settled(
         cg,
         children,
         lambda: live(cg, roots_of(cg, children, parent_ts), parent_ts),
         parent_ts,
     )
-    dead = children[~held]
     moved, twice = {}, []
-    for child in dead.tolist():
-        listing_parents = set()
-        for tree in trees:
-            at = tree.find(np.array([child], dtype=NODE_ID))[0]
-            if at >= 0:
-                listing_parents.update(tree.nodes[tree.listing_parents_of(at)].tolist())
-        if len(listing_parents) > 1:
-            twice.append(child)
+    for child in at[~held].tolist():
+        listing_parents = np.unique(tree.listing_parents_of(child))
+        if listing_parents.size > 1:
+            twice.append(tree.nodes[child])
         else:
-            moved[int(child)] = int(listing_parents.pop())
+            moved[int(tree.nodes[child])] = int(tree.nodes[listing_parents[0]])
     if twice:
         twice = np.array(twice, dtype=NODE_ID)
         raise DamagedHierarchy.of(
@@ -122,13 +114,14 @@ def _moved_children(
 
 
 def _kept(
-    tree: Tree, base: np.ndarray, wrong: np.ndarray
+    tree: Tree, base: np.ndarray, wrong: np.ndarray, emptied: dict[int, int]
 ) -> tuple[np.ndarray, set[tuple[int, int]], np.ndarray]:
     """
     The nodes of `base` the repair replaces, and the rows `wrong` grown by each one above
     level 2 keeping no child, dropped from each node listing it until none is empty; an
-    empty root fails. No row of an empty one is given: it is in no tree now, and its
-    stored children say what a cx edge holding it stood for. Those empty ones, last.
+    empty root fails but one of `emptied`, whose children another took. No row of an empty
+    one is given: it is in no tree now, and its stored children say what a cx edge holding
+    it stood for. Those empty ones, last.
     """
     drops, gone = {tuple(row) for row in wrong.tolist()}, np.zeros(0, dtype=np.int64)
     # Only below a path node was each child's parent cell read, which `kept` rests on.
@@ -146,7 +139,8 @@ def _kept(
         if empty.size == 0:
             left = set(gone.tolist())
             return seeds, {row for row in drops if row[0] not in left}, gone
-        roots = tree.nodes[empty[tree.up[empty] < 0]]
+        ended = tree.up[empty] < 0
+        roots = tree.nodes[empty[ended & ~np.isin(empty, list(emptied))]]
         if roots.size:
             raise DamagedHierarchy(
                 f"the repair leaves the roots {roots.tolist()} no child, and no stored"
@@ -160,12 +154,12 @@ def _kept(
 
 def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
     """
-    The seeds of `scope`'s findings: every finding's node in the trees read, the
-    children of a parent whose children no cx edges connect in its place, each parent
-    that gives a child up or takes one, and each node listing a seed that keeps no child.
-    A parent gives up a child whose stored parent is another node under a live root, a
-    misplaced one, a replaced level 2 node whose supervoxels live trees hold, and one
-    `rejoined` puts under another.
+    The seeds of `scope`'s findings: every finding's node in the tree read, the children
+    of a parent whose children no cx edges connect in its place, each parent that gives a
+    child up or takes one, and each node listing a seed that keeps no child. A parent
+    gives up a child whose stored parent is another node under a live root, a misplaced
+    one, a replaced level 2 node whose supervoxels live trees hold, and one `rejoined`
+    puts under another.
     """
     of = defaultdict(list)
     for finding in scope.findings:
@@ -179,41 +173,34 @@ def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
     ]
     nodes = np.setdiff1d(np.concatenate([types.empty_1d, *named]), gone)
     apart = np.concatenate([types.empty_1d, *of[Damage.GROUP_APART]])
-    placed, left = np.concatenate([types.empty_1d, *of[Damage.PLACEMENT]]), [gone]
-    found = [_damaged_in(tree, nodes, apart, gone, placed) for tree in scope.trees]
-    moved = _moved_children(
-        cg, scope.trees, [wrong for _, wrong, _ in found], parent_ts
-    )
-    moved_ids = np.array(list(moved), dtype=NODE_ID)
-    listing_parents = np.array(list(moved.values()), dtype=NODE_ID)
-    level2, upper, dropped = [types.empty_1d], [types.empty_1d], defaultdict(set)
-    for tree, (at, wrong, unkept) in zip(scope.trees, found):
-        # A moved child counts as a child of the live node listing it, for the drops
-        # and the ancestor rule.
-        own, moved_at = tree.own.copy(), tree.find(moved_ids)
-        own[moved_at[moved_at >= 0]] = listing_parents[moved_at >= 0]
-        before = replace(tree, own=own)
-        tree, taken, _ = rejoined(cg, before, parent_ts)
-        moved.update(taken)
-        child = tree.find(np.array(list(taken), dtype=NODE_ID))
-        touched = tree.find(np.concatenate([before.own[child], tree.own[child]]))
-        wrong = np.concatenate([tree.misowned(wrong), unkept])
-        base = np.unique(np.concatenate([at, wrong[:, 0], touched]))
-        seeds, drops, empty = _kept(tree, base, wrong)
-        left.append(tree.nodes[empty])
-        level2.append(tree.nodes[seeds[tree.layers[seeds] == 2]])
-        upper.append(tree.nodes[seeds[tree.layers[seeds] > 2]])
-        for listing_parent, child in drops:
-            dropped[int(tree.nodes[listing_parent])].add(int(tree.nodes[child]))
+    placed = np.concatenate([types.empty_1d, *of[Damage.PLACEMENT]])
+    at, wrong, unkept = _damaged_in(scope.tree, nodes, apart, gone, placed)
+    moved = _moved_children(cg, scope.tree, wrong, parent_ts)
+    # A moved child counts as a child of the live node listing it, for the drops and the
+    # ancestor rule.
+    own = scope.tree.own.copy()
+    own[scope.tree.find(list(moved))] = list(moved.values())
+    before = replace(scope.tree, own=own)
+    tree, taken, emptied = rejoined(cg, before, parent_ts)
+    moved.update(taken)
+    child = tree.find(list(taken))
+    touched = tree.find(np.concatenate([before.own[child], tree.own[child]]))
+    wrong = np.concatenate([tree.misowned(wrong), unkept])
+    base = np.unique(np.concatenate([at, wrong[:, 0], touched]))
+    seeds, drops, empty = _kept(tree, base, wrong, emptied)
+    dropped = defaultdict(list)
+    for listing_parent, child in sorted(drops):
+        dropped[int(tree.nodes[listing_parent])].append(tree.nodes[child])
+    low = tree.layers[seeds] == 2
     return Seeds(
-        level2=np.unique(np.concatenate(level2)).astype(NODE_ID),
-        upper=np.unique(np.concatenate(upper)).astype(NODE_ID),
+        level2=tree.nodes[seeds[low]],
+        upper=tree.nodes[seeds[~low]],
         dropped={
-            parent: np.array(sorted(children), dtype=NODE_ID)
+            parent: np.array(children, dtype=NODE_ID)
             for parent, children in dropped.items()
         },
         moved=moved,
-        gone=np.unique(np.concatenate(left)).astype(NODE_ID),
+        gone=np.union1d(gone, tree.nodes[empty]).astype(NODE_ID),
         elsewhere=elsewhere,
     )
 
@@ -241,23 +228,29 @@ def _correct(cg, seeds: Seeds, parent_ts) -> None:
         correct_children(cg, listing_parent, children, since)
 
 
-def _held(cg, scope: Scope) -> np.ndarray:
+def _held(tree: Tree) -> np.ndarray:
     """
-    Rows of a node and the root it was under, the cut of the trees judged below their
-    path: each path node at level 2 and each other child a path node lists. Every other
-    level 2 node of a tree is one of these or under one, whose subtree an edit leaves as
-    it is.
+    Rows of a node and each root whose child lists lead to it, the cut of the trees judged
+    below their path: each path node at level 2 and each other child a path node lists.
+    Every other level 2 node of a tree is one of these or under one, whose subtree an edit
+    leaves as it is.
     """
-    rows = [types.empty_2d]
-    for tree in scope.trees:
-        on_path = tree.kind == PATH
-        cut = np.zeros(tree.nodes.size, dtype=bool)
-        cut[tree.children_of(np.flatnonzero(on_path))] = True
-        cut = np.flatnonzero(np.where(on_path, tree.layers == 2, cut))
-        tops = tree.climb(cut, cg.meta.layer_count)
-        roots = np.where(tops >= 0, tree.nodes[np.maximum(tops, 0)], 0)
-        rows.append(np.column_stack([tree.nodes[cut], roots]).astype(NODE_ID))
-    return np.unique(np.concatenate(rows).astype(NODE_ID), axis=0)
+    inner = (tree.kind == PATH) & (tree.layers > 2)
+    lists = np.unique(tree.lists[inner[tree.lists[:, 0]]], axis=0)
+    tops = np.flatnonzero(tree.up < 0)
+    level, cut = np.column_stack([tops, tops]), []
+    while level.size:
+        on_path = inner[level[:, 0]]
+        cut.append(level[~on_path])
+        nodes, roots = level[on_path].T
+        first = np.searchsorted(lists[:, 0], nodes)
+        count = np.searchsorted(lists[:, 0], nodes, side="right") - first
+        # Each node's rows of `lists`, laid end to end.
+        ends = np.cumsum(count)
+        at = np.arange(count.sum()) + np.repeat(first - ends + count, count)
+        level = np.column_stack([lists[at, 1], np.repeat(roots, count)])
+        level = np.unique(level, axis=0)
+    return tree.nodes[np.concatenate(cut)]
 
 
 def _listing(
@@ -411,19 +404,18 @@ def repair_edit(
     outside = ends == 0
     stored = cg.get_parents(pairs[outside], time_stamp=parent_ts, fail_to_zero=True)
     ends[outside] = np.asarray(stored, dtype=NODE_ID)
-    # A pair is active as the edits test it, its ends sharing the node one layer above
-    # its layer; only the edit's own added pairs join anew. The test climbs corrected
-    # storage, so a moved child's pairs go through the live node listing it.
-    keep = (ends != 0).all(axis=1)
-    active = active_pairs(cg, pairs, parent_ts, stored=True)
-    off = keep & ~joins & ~active
-    if removed.size:
-        off &= ~in2d_either_way(pairs, removed)
-    off = both_ways(pairs[off])
-    off = off[np.isin(off[:, 0], listed[0])]
-    off = off[np.asarray(cg.get_cross_chunk_edges_layer(off)) > 1]
-    refuse_left_out(left_out(cg, off, parent_ts), parent_ts)
-    keep &= joins | active
+    # What a pair joined is told by its history, never by the parents over its ends, which
+    # are what damage gets wrong: one inside a chunk joins only inside a node.
+    held = (ends != 0).all(axis=1)
+    across = np.asarray(cg.get_cross_chunk_edges_layer(pairs)) > 1
+    held[across & held] = still_edges(cg, pairs[across & held], parent_ts)
+    held[~across] &= ends[~across, 0] == ends[~across, 1]
+    # An end no live object holds is no object's: its own cells keep the edge for the edit
+    # that finds where it belongs.
+    beside = np.setdiff1d(ends[held], old_l2)
+    dead = beside[~live(cg, roots_of(cg, beside, parent_ts), parent_ts)]
+    held &= ~np.isin(ends, dead).any(axis=1)
+    keep = held | joins & (ends != 0).all(axis=1)
     if removed.size:
         keep &= ~in2d_either_way(pairs, removed)
     pairs, ends, joins = pairs[keep], ends[keep], joins[keep]
@@ -465,7 +457,7 @@ def repair_edit(
         removed=removed,
         repaired=True,
         dropped=seeds.gone,
-        held=_held(cg, scope),
+        held=_held(scope.tree),
     )
     new_roots = create_parents.run()
     # A round the checks fail reports the placeholder roots it made, which exist nowhere;

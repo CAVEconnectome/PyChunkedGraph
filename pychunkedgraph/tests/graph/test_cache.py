@@ -1018,6 +1018,36 @@ def test_an_edit_s_reads_equal_storage_overlaid_by_its_facts():
     )
 
 
+@pytest.mark.parametrize(
+    "drop",
+    [
+        lambda graph: cache.forget(graph),
+        lambda graph: cache.forget(graph, [1]),
+        lambda graph: graph.client.write([]),
+        lambda graph: graph.client.delete_rows(),
+    ],
+    ids=["forget", "forget one", "write", "any other change"],
+)
+def test_what_a_request_worked_out_goes_with_its_rows_and_ends_with_it(drop):
+    """A row written, or dropped, can hold another value when it is read again. A read
+    drops none."""
+
+    class Written(_Client):
+        write = delete_rows = lambda self, *_: None
+
+    graph = _Graph(parents={1: 2})
+    graph.client = Written(graph.client.rows)
+    with request_scope(graph):
+        cache.worked_out(graph)["asked"] = "answer"
+        with edit_scope(graph):
+            assert graph.parents([1]) == {1: 2}
+            assert cache.worked_out(graph) == {"asked": "answer"}
+        drop(graph)
+        assert cache.worked_out(graph) == {}
+        cache.worked_out(graph)["asked"] = "answer"
+    assert cache.worked_out(graph) == {}
+
+
 def test_forgetting_with_no_request_open_does_nothing():
     """Nothing is kept outside a request, so there is nothing to drop."""
     client = SimpleNamespace()

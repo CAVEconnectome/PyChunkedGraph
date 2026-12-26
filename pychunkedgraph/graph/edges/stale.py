@@ -17,6 +17,7 @@ import numpy as np
 from cachetools import LRUCache
 
 from pychunkedgraph import get_logger
+from pychunkedgraph.graph import attributes
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph import types
 
@@ -205,11 +206,21 @@ def _through_cache(
     return found if keep else None
 
 
-def _children(cg, nodes: np.ndarray) -> dict[int, np.ndarray]:
-    """The children of each of `nodes`, through `CHILDREN_CACHE` when it is set."""
-    if CHILDREN_CACHE is None:
+def _children(cg, nodes: np.ndarray, *, stored: bool = False) -> dict[int, np.ndarray]:
+    """
+    The children of each of `nodes`, through `CHILDREN_CACHE` when it is set; with
+    `stored` those it was made over, as storage holds them: an open repair corrects the
+    list of an old node to what it keeps of it.
+    """
+    if CHILDREN_CACHE is not None:
+        return _through_cache(CHILDREN_CACHE, nodes, cg.get_children, keep=True)
+    if not stored:
         return cg.get_children(nodes)
-    return _through_cache(CHILDREN_CACHE, nodes, cg.get_children, keep=True)
+    column = attributes.Hierarchy.Child
+    rows = cg.client.read_nodes(node_ids=nodes, properties=column)
+    return {
+        node: rows[node][0].value if node in rows else types.empty_1d for node in nodes
+    }
 
 
 def _populate_parents_cache(cg, children: np.ndarray) -> None:
@@ -287,14 +298,19 @@ def _settled_successors(
 
 
 def _lie_over(
-    cg, nodes: np.ndarray, places: np.ndarray, first: np.ndarray, sought: np.ndarray
+    cg,
+    nodes: np.ndarray,
+    places: np.ndarray,
+    first: np.ndarray,
+    sought: np.ndarray,
+    stored: bool = False,
 ) -> np.ndarray:
     """
     For each place, whether one of `nodes`, live or replaced, each for its place in
     `places`, is or lies over one of the place's nodes in `sought`, rows of a place and a
     node, all of one chunk, one of them in `first`. Down the children each lists, which no
     later edit changes: one read a level, into the chunks over the nodes sought, and none
-    more for a place once one is met.
+    more for a place once one is met. `stored` as `_children` takes it.
     """
     found = np.zeros(len(first), dtype=bool)
     low, corners = cg.get_chunk_layers_and_coordinates(first)
@@ -304,7 +320,7 @@ def _lie_over(
         over = get_chunk_coords_over(cg.meta, corners[places], low[places], above)
         down = (above > low[places]) & (coords == over).all(axis=1) & ~found[places]
         places, nodes = places[down], nodes[down]
-        lists = _children(cg, np.unique(nodes)) if nodes.size else {}
+        lists = _children(cg, np.unique(nodes), stored=stored) if nodes.size else {}
         nodes, places = flat([lists[node] for node in nodes], places)
     return found
 
@@ -321,8 +337,9 @@ def _holding(
     For each of `asked`, a node, a layer, and nodes of one chunk across from it: whether
     the node's cx edges at the layer hold one of those, or a node over one of them, live
     or replaced since: one read of every cell, then `_lie_over`'s. `stored=True` reads the
-    cells without what an open edit stated; with `level2` a cell counts for its cx
-    partners at level 2 alone, each one node's and no other's.
+    cells, and what a held node lies over, without what an open edit stated or corrected;
+    with `level2` a cell counts for its cx partners at level 2 alone, each one node's and
+    no other's.
     """
     if not asked:
         return np.zeros(0, dtype=bool)
@@ -338,7 +355,7 @@ def _holding(
     held, places = flat(held, every)
     first = np.array([one[0] for one in sought], dtype=basetypes.NODE_ID)
     sought = np.column_stack(flat(sought, every)[::-1])
-    return _lie_over(cg, held, places, first, sought)
+    return _lie_over(cg, held, places, first, sought, stored)
 
 
 def _lines(
@@ -386,7 +403,9 @@ def _lost_names(
 
 def _holds_none(cg, name: int, partners: np.ndarray, parent_ts) -> bool:
     """
-    Whether no supervoxel of the stale node `name` lies under one of `partners`.
+    Whether no supervoxel of the stale node `name` lies under one of `partners`, by the
+    parents the open edit leaves or by storage's. An edit builds a layer at a time: a node
+    it has yet to replace is current until then, though no node it made leads to it.
 
     The subtree of `name` is read a level at a time, each node by its first supervoxel.
     A current node no higher than any of `partners` is read no further: all its supervoxels
@@ -401,8 +420,10 @@ def _holds_none(cg, name: int, partners: np.ndarray, parent_ts) -> bool:
         layers = cg.get_chunk_layers(children)
         firsts = children.copy()
         firsts[layers > 1] = cg.get_single_leaf_multiple(children[layers > 1])
-        lines = _lines(cg, firsts, max(name_layers.max(), layers.max()), parent_ts)
-        if np.isin(lines, partners).any():
+        top = max(name_layers.max(), layers.max())
+        lines = _lines(cg, firsts, top, parent_ts)
+        stored = _lines(cg, firsts, top, parent_ts, stored=True)
+        if np.isin(lines, partners).any() or np.isin(stored, partners).any():
             return False
         current = (lines == children).any(axis=0)
         frontier = children[~(current & (layers <= name_layers.min()))]
@@ -410,58 +431,74 @@ def _holds_none(cg, name: int, partners: np.ndarray, parent_ts) -> bool:
     return True
 
 
-def _joined(
-    cg, far: np.ndarray, nodes: np.ndarray, parent_ts=None, *, replaced: bool = False
-) -> np.ndarray:
+def _joined(cg, far: np.ndarray, nodes: np.ndarray, parent_ts=None) -> np.ndarray:
     """
-    For each of the supervoxels `far`, the one of `nodes` it lies under, 0 for none: a
-    supervoxel edge stands behind a cx partner only when its far end does. Live nodes are
-    read as of `parent_ts`, through the parents an open edit stated; `replaced` says they
-    are replaced ones, each read where its subtree is whole.
+    For each of the supervoxels `far`, the lowest of the live `nodes` it lies under, 0 for
+    none, as of `parent_ts`, through the parents an open edit stated: one climb to the
+    highest of `nodes`' layers.
     """
     under = np.zeros(len(far), dtype=basetypes.NODE_ID)
     if len(far) == 0 or len(nodes) == 0:
         return under
-    layers = cg.get_chunk_layers(nodes)
-    if not replaced:
-        # One climb to the highest of `nodes`' layers: each supervoxel's lowest
-        # ancestor among them, as a climb to each layer in turn, lowest first, found.
-        start = np.isin(far, nodes)
-        under[start] = far[start]
-        for places, parents in _climb(cg, far, layers.max(), parent_ts, False):
-            free = under[places] == 0
-            held = free & np.isin(parents, nodes)
-            under[places[held]] = parents[held]
-        return under
-    held = _under_replaced(cg, far, nodes, layers)
-    # Level 2 nodes first, then those above in the order given, each on far ends still free.
-    for column in np.concatenate(
-        [np.flatnonzero(layers == 2), np.flatnonzero(layers > 2)]
-    ):
-        under[(under == 0) & held[:, column]] = nodes[column]
+    start = np.isin(far, nodes)
+    under[start] = far[start]
+    top = cg.get_chunk_layers(nodes).max()
+    for places, parents in _climb(cg, far, top, parent_ts, False):
+        held = (under[places] == 0) & np.isin(parents, nodes)
+        under[places[held]] = parents[held]
     return under
 
 
-def _under_replaced(cg, far: np.ndarray, nodes: np.ndarray, layers) -> np.ndarray:
+def lay_under(cg, svs: np.ndarray, nodes: np.ndarray) -> np.ndarray:
     """
-    A mask, a row for each of the supervoxels `far` and a column for each of the replaced
-    `nodes`, true where the supervoxel lies under the node, each node read where its
-    subtree is whole: a level 2 node by its children, one above at its own time stamp.
+    Whether each of the supervoxels `svs` lay under the node in step in `nodes`, replaced
+    or live, as that was made: its subtree is whole then and never changes after. A level
+    2 node is read by its children, one above by the parents of its own time, one climb
+    for all.
     """
-    held = np.zeros((len(far), len(nodes)), dtype=bool)
-    level2 = np.flatnonzero(layers == 2)
-    children = _children(cg, np.unique(nodes[level2])) if level2.size else {}
-    for column in level2:
-        held[:, column] = np.isin(far, children[nodes[column]])
-    upper = np.flatnonzero(layers > 2)
-    # A node's subtree is whole at its own time stamp, and never changes after.
-    created_at = (
-        cg.get_node_timestamps(nodes[upper], return_numpy=False) if upper.size else []
+    own, coords = cg.get_chunk_layers_and_coordinates(svs)
+    layers, corners = cg.get_chunk_layers_and_coordinates(nodes)
+    # Chunks nest: no node of another chunk was over it.
+    under = (get_chunk_coords_over(cg.meta, coords, own, layers) == corners).all(axis=1)
+    low = np.flatnonzero(under & (layers == 2))
+    if low.size:
+        lists = _children(cg, np.unique(nodes[low]))
+        owners = np.array(list(lists), dtype=basetypes.NODE_ID)
+        listed = np.column_stack(flat(lists.values(), owners))
+        under[low] = in2d(np.column_stack([svs[low], nodes[low]]), listed)
+    upper = np.flatnonzero(under & (layers > 2))
+    if upper.size == 0:
+        return under
+    tops, top = np.unique(nodes[upper], return_inverse=True)
+    made = cg.get_node_timestamps(tops, return_numpy=False)
+    made = np.array([when.timestamp() for when in made])[top]
+    at, climbing = svs[upper], np.arange(upper.size)
+    while climbing.size:
+        parents = _parents_at(cg, at[climbing], made[climbing])
+        up = (parents != 0) & (cg.get_chunk_layers(parents) <= layers[upper[climbing]])
+        climbing, parents = climbing[up], parents[up]
+        at[climbing] = parents
+    under[upper] = at == nodes[upper]
+    return under
+
+
+def _parents_at(cg, nodes: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """The parent storage held for each of `nodes` at the time in step in `times`, seconds
+    since the epoch; 0 for none. One read for all."""
+    asked, at = np.unique(nodes, return_inverse=True)
+    lives = cg.get_parents(asked, current=False, fail_to_zero=True)
+    owners = np.repeat(np.arange(len(lives)), [len(life) for life in lives])
+    held = [one for life in lives for one in reversed(life)]
+    parents = np.array([parent for parent, _ in held], dtype=basetypes.NODE_ID)
+    since = np.array([when.timestamp() for _, when in held])
+    # The parents of all in one order: by node, then by the time each began.
+    stamps, rank = np.unique(np.concatenate([since, times]), return_inverse=True)
+    began, asked_at = np.split(rank, [since.size])
+    place = np.searchsorted(
+        owners * stamps.size + began, at * stamps.size + asked_at, side="right"
     )
-    for column, created in zip(upper, created_at):
-        line = get_new_nodes(cg, far, layers[column], created, stored=True)
-        held[:, column] = line == nodes[column]
-    return held
+    found = np.where(place > 0, place - 1, 0)
+    return np.where((place > 0) & (owners[found] == at), parents[found], 0)
 
 
 def on_chain(
@@ -475,7 +512,7 @@ def on_chain(
     Live ones climb together, in the one climb: each far end to the highest of `nodes`'
     layers, meeting the held nodes over it, and each held node below a far end's layer
     to the highest of those, meeting the far ends over it. `replaced` nodes are read by
-    `_under_replaced`, as `_joined` reads them, each far end a supervoxel credited every one.
+    `lay_under`, each far end a supervoxel credited every one.
     The cell form: `ChunkedGraph.get_cross_chunk_edges`.
     """
     far = np.asarray(far, dtype=basetypes.NODE_ID).ravel()
@@ -485,7 +522,8 @@ def on_chain(
         return held
     layers = cg.get_chunk_layers(nodes)
     if replaced:
-        return held | _under_replaced(cg, far, nodes, layers)
+        each = np.repeat(far, nodes.size), np.tile(nodes, far.size)
+        return held | lay_under(cg, *each).reshape(held.shape)
     far_top = cg.get_chunk_layers(far).max()
     rise = np.flatnonzero(layers < far_top)
     climbing = np.concatenate([far, nodes[rise]])
@@ -551,8 +589,9 @@ def _left_apart(
 ) -> np.ndarray:
     """
     The far ends of those of a level 2 node's supervoxel `pairs`, of one layer, that are
-    edges of one object still, though they read inactive; `under` has a column for each of
-    the node's `stale_partners`, true where a pair lay under it. Such a pair was an edge
+    edges still, though they read inactive, their two ends apart in one live object or in
+    two; `under` has a column for each of the node's `stale_partners`, true where a pair
+    lay under it. Such a pair was an edge
     while that partner was current: the node holds the partner, and the level 2 node over
     the pair's far end at the partner's own time held the node back, one of the two by a
     level 2 node. A cx partner above level 2 lies over other nodes too, so two of those
@@ -562,8 +601,10 @@ def _left_apart(
     roots = cg.get_roots(
         pairs.ravel(), time_stamp=parent_ts, stored=True, fail_to_zero=True
     ).reshape(-1, 2)
-    one = (roots[:, 0] == roots[:, 1]) & (roots[:, 0] != 0)
-    pairs, under = pairs[one], under[one]
+    asked = np.unique(roots[roots != 0])
+    live = asked[cg.is_latest_roots(asked, time_stamp=parent_ts)]
+    held = np.isin(roots, live).all(axis=1)
+    pairs, under = pairs[held], under[held]
     if len(pairs) == 0:
         return types.empty_1d
     layer = int(cg.get_cross_chunk_edges_layer(pairs[:1])[0])

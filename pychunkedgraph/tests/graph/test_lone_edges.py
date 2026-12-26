@@ -3,7 +3,8 @@ A cross edge with nothing behind it that a stored node holds and the node across
 on a node above level 2 none of whose children holds it, or on a level 2 node no active
 supervoxel edge backs it for. An edit that makes both its ends anew meets it as a new node
 holding an edge its own children do not; the stored node it stands on is what the gate
-names and the repair replaces.
+names and the repair replaces. So is it when both ends stay as they are, and the edge
+alone holds together what a repair puts under one new node.
 """
 
 from types import SimpleNamespace
@@ -12,7 +13,9 @@ import numpy as np
 import pytest
 
 from ..helpers import SV, above, build_graph, edges, partners, write_cell
-from .test_repair import _assert_one_parent_each, _runs
+from .test_check import _listed
+from .test_repair import _PARENT, _assert_one_parent_each, _false_name, _named
+from .test_repair import _runs, _split, _two_objects
 from .test_repair import applied, dumps  # pylint: disable=unused-import
 from .test_rejoin import _objects
 from ...graph import attributes
@@ -131,3 +134,55 @@ def test_a_holder_whose_proof_cannot_be_read_is_not_named(
     with pytest.raises(RuntimeError, match="could not prove sure"):
         _split_at_both_ends(graph)
     assert {one.kind for one in named[0]} == {Damage.CROSS_EDGES_NOT_LIFTED}
+
+
+def _held_by_a_false_edge(gen_graph) -> SimpleNamespace:
+    """
+    Damage `_two_objects`: the root over `q` lists the layer 3 node over `w` and `v`,
+    which a false cross edge alone, in the cells of both, holds to the one over `u` and
+    `t`; and `s`'s level 2 node holds another false one, which a split at `r` meets.
+    """
+    cg, sv = _two_objects(gen_graph)
+    _false_name(cg, sv["s"], sv["u"], sv["u1"])
+    root, gone = cg.get_root(sv["q"]), cg.get_root(sv["w"])
+    one, other = above(cg, sv["w"]), above(cg, sv["u"])
+    _listed(cg, root, one)
+    write_cell(cg, one, _PARENT, root)
+    write_cell(cg, gone, attributes.Hierarchy.NewParent, np.array([root]))
+    write_cell(cg, one, _CX[3], edges([one, other]))
+    _named(cg, other, 3, one)
+    return SimpleNamespace(cg=cg, sv=sv, ends=(int(one), int(other)))
+
+
+@pytest.mark.timeout(180)
+def test_parts_a_false_edge_between_kept_nodes_holds_together_come_apart(
+    gen_graph, applied, named
+):
+    """The split keeps both nodes, and its first repaired run puts them under one root:
+    the next makes them anew without the edge."""
+    graph = _held_by_a_false_edge(gen_graph)
+    cg, sv = graph.cg, graph.sv
+    del applied[:]
+    _split(cg, sv["r"], sv["r1"])
+    assert _runs(applied) == ["strict", "retry", "retry"]
+    told = {(one.kind, one.layer, one.nodes) for one in named[-1]}
+    ends = graph.ends
+    assert told == {(Damage.NO_CHILD_EDGE, 3, pair) for pair in (ends, ends[::-1])}
+    apart = [{"v", "w"}, {"r1"}, {"u1"}]
+    assert _objects(cg, sv) == [set(sv) - set().union(*apart), *apart]
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+def test_a_false_edge_told_of_no_stored_node_fails_the_edit(
+    gen_graph, named, monkeypatch
+):
+    """The new root whose children it holds together is all there is to tell."""
+    graph = _held_by_a_false_edge(gen_graph)
+    cg, sv = graph.cg, graph.sv
+    before = {name: int(cg.get_root(one)) for name, one in sv.items()}
+    monkeypatch.setattr(check, "_false_edge", lambda *_: [])
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        _split(cg, sv["r"], sv["r1"])
+    assert [one.kind for one in named[-1]] == [Damage.GROUP_APART]
+    assert {name: int(cg.get_root(one)) for name, one in sv.items()} == before

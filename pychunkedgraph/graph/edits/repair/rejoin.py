@@ -1,8 +1,8 @@
 """
-Where a damaged tree's own rows say its parents are wrong: the nodes an edit left apart
-over the children of one node, told by the cx edges both ends hold, and the supervoxels a
-replaced level 2 node lists that live trees hold already. Both are read from storage
-alone; what they find, `rebuild.py` states as corrections of storage.
+Where damaged trees' own rows say their parents are wrong: the nodes an edit left apart
+over the children of one node, told by the cx edges a supervoxel edge stands behind, and
+the supervoxels a replaced level 2 node lists that live trees hold already. Both are read
+from storage alone; what they find, `rebuild.py` states as corrections of storage.
 """
 
 from dataclasses import replace
@@ -12,9 +12,10 @@ import numpy as np
 
 from ... import basetypes
 from ... import types
+from ...chunks.hierarchy import get_chunk_coords_over
 from ...edges.utils import listing_index
 from .check import PATH, Tree, listed_root, live, own_groups, settled
-from .proof import _unjoined
+from .proof import backed
 
 NODE_ID = basetypes.NODE_ID
 
@@ -107,6 +108,9 @@ class _Parents:
                 gone, kept = sorted((low, high), key=lambda at: (self._size[at], at))
                 self.into[gone] = kept
                 self._size[kept] += self._size[gone]
+                if min(over) < 0:
+                    # Two roots: nothing is over one object's.
+                    return
                 low, high = self._by_layer(*over)
                 self._given[kept] = low
             elif self._layers[over[0]] <= self._layers[high]:
@@ -123,14 +127,24 @@ class _Parents:
         return {child: at for child, at in over.items() if at != self._up[child]}
 
 
+def _part_at(cg, nodes: np.ndarray, layers: np.ndarray) -> np.ndarray:
+    """Whether the chunks of the two nodes of each row of `nodes`, none above its layer in
+    `layers`, part there and share the one over them, as those of the ends of a cx edge
+    at that layer do."""
+    one, other = (
+        get_chunk_coords_over(cg.meta, coords, own, layers)
+        for own, coords in map(cg.get_chunk_layers_and_coordinates, nodes.T)
+    )
+    fanout = cg.meta.graph_config.FANOUT
+    return (one != other).any(axis=1) & (one // fanout == other // fanout).all(axis=1)
+
+
 def _parted(cg, tree: Tree, by_own: Tree, parents: _Parents, parent_ts) -> np.ndarray:
     """
-    The cx edges of `tree` between two nodes of one object that `parents` leaves under two
-    parents, each of which both ends hold and a supervoxel edge stands behind: rows of a
-    layer and the two ends, each the highest node at or below it, the lowest layer first.
-    An edit replaces the level 2 node at each end of a pair it cuts, so two nodes both
-    current whose cells still hold each other were not cut apart: their parents are
-    wrong. `Asked.named_now` gives an edge one cell holds by a replaced node both ends.
+    The cx edges of `tree` between two nodes that `parents` leaves under two parents, of
+    one object or of two, each of which a supervoxel edge stands behind, whichever end
+    holds it: rows of a layer and the two ends, each the highest node at or below it, the
+    lowest layer first. What such an edge joins is one object, so the parents are wrong.
     """
     inside = tree.partner_at >= 0
     layer = tree.cx_layer[inside].astype(np.int64)
@@ -140,23 +154,21 @@ def _parted(cg, tree: Tree, by_own: Tree, parents: _Parents, parent_ts) -> np.nd
     ends = [now.lift(into[at], layer) for at in stored]
     over = np.column_stack([now.climb(at, layer + 1) for at in ends])
     tops = np.column_stack([by_own.climb(at, cg.meta.layer_count) for at in stored])
-    rows = (over[:, 0] != over[:, 1]) & (tops[:, 0] == tops[:, 1]) & (tops[:, 0] >= 0)
+    rows = (over[:, 0] != over[:, 1]) & (tops >= 0).all(axis=1)
     # Only below a path node was each child's parent cell read.
     rows &= (tree.kind[over] == PATH).all(axis=1)
     edges = np.unique(np.column_stack([layer, *ends, *stored])[rows], axis=0)
-    # Each edge once, its lower end first, kept when both ends' cells hold it.
+    # Each edge once, its lower end first.
     back = edges[:, 1] > edges[:, 2]
     edges[back] = edges[back][:, [0, 2, 1, 4, 3]]
-    _, edge = np.unique(edges[:, :3], axis=0, return_inverse=True)
-    edge = edge.reshape(-1)
-    held = np.isin(edge, edge[back]) & np.isin(edge, edge[~back])
-    edges = np.unique(edges[held], axis=0)
-    nodes, joined = tree.nodes[edges[:, 3:]], np.zeros(len(edges), dtype=bool)
-    for node in np.unique(nodes[:, 0]):
-        at = nodes[:, 0] == node
-        apart = _unjoined(cg, node, np.unique(nodes[at, 1]), parent_ts)
-        joined[at] = ~np.isin(nodes[at, 1], apart)
-    return np.unique(edges[joined, :3], axis=0)
+    edges = np.unique(edges, axis=0)
+    # A supervoxel edge joins its ends' nodes at the one layer their chunks part at.
+    edges = edges[_part_at(cg, tree.nodes[edges[:, 3:]], edges[:, 0])]
+    asked, at = np.unique(edges[:, [0, 3, 4]], axis=0, return_inverse=True)
+    layer, node, partner = asked.T
+    asked = [tree.nodes[node], layer.astype(NODE_ID), tree.nodes[partner]]
+    joined = backed(cg, np.column_stack(asked), parent_ts)
+    return np.unique(edges[joined[at.reshape(-1)], :3], axis=0)
 
 
 class Rejoined(NamedTuple):

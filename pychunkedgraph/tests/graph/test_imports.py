@@ -16,7 +16,9 @@ from ...graph.edits import edits
 _GRAPH = Path(edits.__file__).resolve().parent.parent
 _EDITS = "pychunkedgraph.graph.edits"
 _REPAIR = f"{_EDITS}.repair"
-_LEAVES = tuple(f"{_REPAIR}.{leaf}" for leaf in ("exceptions", "records", "proof"))
+#: What edit code takes from repair, and with it all these import from repair.
+_TAKEN = tuple(f"{_REPAIR}.{one}" for one in ("exceptions", "records", "proof"))
+_LEAVES = (*_TAKEN, f"{_REPAIR}.history")
 _WAITING = "pychunkedgraph.graph.waiting_edits"
 
 
@@ -61,7 +63,7 @@ def test_edit_code_imports_only_the_repair_packages_leaves():
     for path in sorted((_GRAPH / "edits").rglob("*.py")):
         if _under(_module(path), (_REPAIR,)):
             continue
-        beyond = sorted(n for n in _repair_taken(path) if not _under(n, _LEAVES))
+        beyond = sorted(n for n in _repair_taken(path) if not _under(n, _TAKEN))
         if beyond:
             found[_module(path)] = beyond
     assert found == {}
@@ -108,7 +110,8 @@ def test_the_reader_of_imports_sees_operation_import_the_repair_package():
 
 
 def test_repairs_leaves_import_nothing_else_of_repair():
-    """The records, the exception and the proof import from repair each other alone."""
+    """The records, the exception, the history and the proof import from repair each
+    other alone."""
     found = {}
     for leaf in _LEAVES:
         path = _GRAPH / "edits" / "repair" / f"{leaf.rpartition('.')[2]}.py"

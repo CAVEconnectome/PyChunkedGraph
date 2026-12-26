@@ -5,7 +5,7 @@ from warnings import warn
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph, assert_graph_unchanged
+from ...helpers import SV, build_graph, assert_graph_unchanged, partners
 from ....graph import attributes
 
 
@@ -558,3 +558,43 @@ class TestGraphMergeSkipConnections:
         # Root should be at layer 3 (the top layer), since the two L2 nodes
         # are siblings at layer 3
         assert cg.get_chunk_layer(new_root) == 3
+
+    @pytest.mark.timeout(180)
+    def test_merges_in_a_row_at_one_node_go_through(self, gen_graph, unrepaired):
+        """
+        Three objects of `a`'s chunk are merged with it one after another. Between `a` and
+        `b` lies the edge of the highest layer, 6, and three nodes are stacked over `b`:
+
+            x=14  x=15          x=16
+            c━━━━━a ┅┅┅┅┅┅┅┅┅┅┅ b      z=3
+                                ┃
+                                f━━g   z=4, g at y=8
+
+        The second merge leaves the nodes of layers 4 and 5 over `b` its new level 2 node
+        for `a`'s side, where `b`'s own cell holds the layer 3 node over `c` and `a`. The
+        third replaces both, the first of the two a layer before the other: until then the
+        other stands for it, by storage's parents alone.
+        """
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=7,
+            supervoxels={
+                "c": SV(x=14, y=7, z=3),
+                "a": SV(x=15, y=7, z=3),
+                "b": SV(x=16, y=7, z=3),
+                "f": SV(x=16, y=7, z=4),
+                "g": SV(x=16, y=8, z=4),
+                **{f"a{n}": SV(x=15, y=7, z=3, seg=n) for n in (1, 2, 3)},
+            },
+            edges=[(*pair, 0.5) for pair in ("ca", "ab", "bf", "fg")],
+        )
+        for name in ("a1", "a2", "a3"):
+            stale = cg.get_parent(sv["a"])
+            made = cg.add_edges("user", [sv["a"], sv[name]], affinities=[0.3])
+            assert len(made.new_root_ids) == 1
+        over = [cg.get_parent(sv["b"])]
+        while len(over) < 4:
+            over.append(cg.get_parent(over[-1]))
+        assert [cg.get_chunk_layer(node) for node in over] == [2, 4, 5, 6]
+        assert not any(stale in partners(cg, node, 6) for node in over)
+        assert np.unique(cg.get_roots(list(sv.values()))).size == 1

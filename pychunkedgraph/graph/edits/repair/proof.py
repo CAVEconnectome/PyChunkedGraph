@@ -5,7 +5,8 @@ supervoxel edge joins two sides, and the edit's answer to what resolution cannot
 
 import datetime
 from contextlib import suppress
-from typing import Iterator
+from functools import partial
+from typing import NamedTuple
 
 import numpy as np
 from kvdbclient.overlap import Begun
@@ -14,13 +15,15 @@ from .... import get_logger
 from ... import basetypes
 from ... import types
 from ...cache import added_pairs, beside, new_nodes
+from ...chunks.hierarchy import get_chunk_coords_over
 from ...edges.stale import Unresolved, UnresolvedFn
-from ...edges.stale import _joined, _lines
-from ...edges.utils import active_pairs, both_ways, cx_rows, edge_file_pairs
+from ...edges.stale import _lines, get_new_nodes, lay_under
+from ...edges.utils import active_pairs, both_ways, cx_rows, edge_file_pairs, flat
 from ...edges.utils import in2d, in2d_either_way, sole_listers
 from ...utils import find_sorted
 
 from .exceptions import DamagedHierarchy
+from .history import still_edges, untouched_joins
 from .records import UNRESOLVED, Damage, Finding
 
 logger = get_logger(__name__)
@@ -58,18 +61,16 @@ def _near(cg, level2: np.ndarray, others: np.ndarray) -> np.ndarray:
     """
     if level2.size == 0 or others.size == 0:
         return types.empty_1d
-    mine = cg.get_chunk_coordinates_multiple(level2)
-    theirs = np.unique(cg.get_chunk_coordinates_multiple(others), axis=0)
+    mine, theirs = map(cg.get_chunk_coordinates_multiple, (level2, others))
+    # A chunk as one number: along an axis they count from 1, 0 left for one beside them.
+    span = max(mine.max(), theirs.max()) + 3
+    unit = np.array([span * span, span, 1])
     # Every offset of at most one on each axis, the chunk itself included.
-    steps = np.indices((3, 3, 3)).reshape(3, -1).T - 1
-    around = (theirs[:, None] + steps).reshape(-1, 3)
-    every = np.concatenate([mine, theirs, around])
-    _, chunk = np.unique(every, axis=0, return_inverse=True)
-    split_at = [len(mine), len(mine) + len(theirs)]
-    mine_at, theirs_at, around_at = np.split(chunk.reshape(-1), split_at)
+    steps = (np.indices((3, 3, 3)).reshape(3, -1).T - 1) @ unit
+    mine, theirs = (mine + 1) @ unit, np.unique((theirs + 1) @ unit)
     # A chunk's distance from `others`: 0 in one of their chunks, 1 beside one, 2 beyond.
-    beside = np.where(np.isin(mine_at, around_at), 1, 2)
-    distance = np.where(np.isin(mine_at, theirs_at), 0, beside)
+    beside = np.where(np.isin(mine, theirs[:, None] + steps), 1, 2)
+    distance = np.where(np.isin(mine, theirs), 0, beside)
     order = np.argsort(distance, kind="stable")
     return level2[order[distance[order] < 2]]
 
@@ -94,58 +95,122 @@ def _edited(cg, level2: np.ndarray, parent_ts) -> np.ndarray:
     return level2[stored | added]
 
 
-def _batches(
-    cg, level2: np.ndarray, others: np.ndarray, parent_ts
-) -> Iterator[np.ndarray]:
+def _batches(cg, level2: np.ndarray, others: np.ndarray) -> list[np.ndarray]:
     """
-    The level 2 nodes of `level2` a proof reads against the level 2 nodes `others`, a
-    read at a time: those `_near` them by whole chunks, nearest first, `_FIRST_BATCH`
-    chunks and then twice as many each read, then those of the rest `_edited` returns.
+    Those of the level 2 nodes `level2` `_near` the level 2 nodes `others`, a read at a
+    time: by whole chunks, nearest first, `_FIRST_BATCH` chunks and then twice as many
+    each read.
     """
     slab = _near(cg, level2, others)
     chunks = cg.get_chunk_ids_from_node_ids(slab)
     _, first, inverse = np.unique(chunks, return_index=True, return_inverse=True)
     # Each slab node's chunk by its place in the slab's order, nearest first.
     rank = np.argsort(np.argsort(first))[inverse.reshape(-1)]
-    start, size = 0, _FIRST_BATCH
+    batches, start, size = [], 0, _FIRST_BATCH
     while start < first.size:
-        yield slab[(rank >= start) & (rank < start + size)]
+        batches.append(slab[(rank >= start) & (rank < start + size)])
         start, size = start + size, 2 * size
-    edited = _edited(cg, level2[~np.isin(level2, slab)], parent_ts)
-    if edited.size:
-        yield edited
+    return batches
 
 
-def _far_ends(
-    cg, level2: np.ndarray, others: np.ndarray, parent_ts
-) -> Iterator[np.ndarray | None]:
+class _Sides(NamedTuple):
     """
-    The far ends of the supervoxel edges of the level 2 nodes `level2` that can reach the
-    level 2 nodes `others`, a batch for each read of `_batches`: every pair `_edge_pairs`
-    gives for its nodes. A batch is None, undecided, when `_edge_pairs` raises
-    `ValueError`, as on a supervoxel two level 2 nodes list.
+    What one proof asks: whether a supervoxel edge joins two sides. `read`, level 2 nodes,
+    is the side whose edges are read, the one with fewer of them, and `others` the level 2
+    nodes of the other; an edge joins them when it leads under one of `onto`, the nodes
+    over `others`: one alone, as it was made, with `as_made`, else as the open edit leaves
+    them.
     """
-    for batch in _batches(cg, level2, others, parent_ts):
-        try:
-            pairs = _edge_pairs(cg, batch, parent_ts)
-        except ValueError:
-            yield None
-        else:
-            far = [types.empty_1d, *[each[:, 1] for each in pairs.values()]]
-            yield np.concatenate(far).astype(basetypes.NODE_ID)
+
+    read: np.ndarray
+    others: np.ndarray
+    onto: np.ndarray
+    as_made: bool = False
+
+
+def _leading(cg, svs, at, asked: list[_Sides], parent_ts) -> np.ndarray:
+    """Whether each of the supervoxels `svs` lies under one of the nodes `onto` of the one
+    of `asked` whose place is in step in `at`: at most two climbs for all."""
+    under = np.zeros(len(svs), dtype=bool)
+    as_made = np.array([one.as_made for one in asked])[at]
+    if as_made.any():
+        onto = np.array([one.onto[0] for one in asked], dtype=NODE_ID)
+        under[as_made] = lay_under(cg, svs[as_made], onto[at[as_made]])
+    if not as_made.all():
+        left = [one.onto if not one.as_made else types.empty_1d for one in asked]
+        onto = np.column_stack(flat(left, np.arange(len(asked), dtype=NODE_ID)))
+        ends, place = np.unique(svs[~as_made], return_inverse=True)
+        lines = _lines(cg, ends, cg.get_chunk_layers(onto[:, 0]).max(), parent_ts)
+        for line in lines:
+            under[~as_made] |= in2d(np.column_stack([line[place], at[~as_made]]), onto)
+    return under
+
+
+def _joining(
+    cg, asked: list[_Sides], batch: dict[int, np.ndarray], parent_ts, removed
+) -> list[int]:
+    """
+    The places in `asked` of those an edge that counts joins, among the edges of the level
+    2 nodes `batch` holds for each, by one read of them all; and of those that cannot be
+    told, `_edge_pairs` raising `ValueError` on their nodes alone, as on a supervoxel two
+    of them list.
+    """
+    nodes = np.unique(np.concatenate([types.empty_1d, *batch.values()]))
+    if nodes.size == 0:
+        return []
+    try:
+        pairs = _edge_pairs(cg, nodes, parent_ts)
+    except ValueError:
+        if len(batch) == 1:
+            return list(batch)
+        each = [
+            _joining(cg, asked, {at: batch[at]}, parent_ts, removed) for at in batch
+        ]
+        return [at for one in each for at in one]
+    held = [(at, pairs[node]) for at, side in batch.items() for node in side.tolist()]
+    # An id's type: beside ids, a place of another would turn them to floats.
+    at = np.array([at for at, _ in held], dtype=NODE_ID)
+    at = np.repeat(at, [len(one) for _, one in held])
+    pairs = np.concatenate([one for _, one in held]).astype(NODE_ID)
+    leading = _leading(cg, pairs[:, 1], at, asked, parent_ts)
+    pairs, at = pairs[leading], at[leading]
+    return np.unique(at[_counted(cg, pairs, parent_ts, removed)]).tolist()
 
 
 def _none_joined(
-    cg, batches: Iterator[np.ndarray | None], onto: np.ndarray, parent_ts
-) -> bool:
+    cg, asked: list[_Sides], parent_ts, removed: np.ndarray = types.empty_2d
+) -> np.ndarray:
     """
-    Whether no far end of `batches` lies under one of `onto`, read a batch at a time:
-    reading stops at the first batch with one that does, and at a None batch, undecided.
+    Whether no supervoxel edge that counts joins the two sides of each of `asked`, all of
+    them read together: a batch of `_batches` each at a time, until one of its edges joins
+    them, then, of those none did, the nodes `_edited` gives of the rest. One that cannot
+    be told is not proved.
     """
-    for far in batches:
-        if far is None or _joined(cg, far, onto, parent_ts).any():
-            return False
-    return True
+    apart = np.ones(len(asked), dtype=bool)
+    batches = [_batches(cg, one.read, one.others) for one in asked]
+    for step in range(max(map(len, batches), default=0)):
+        left = [at for at in np.flatnonzero(apart) if step < len(batches[at])]
+        batch = {at: batches[at][step] for at in left}
+        apart[_joining(cg, asked, batch, parent_ts, removed)] = False
+    left = np.flatnonzero(apart).tolist()
+    read = [np.concatenate([types.empty_1d, *batches[at]]) for at in left]
+    rest = [np.setdiff1d(asked[at].read, one) for at, one in zip(left, read)]
+    edited = _edited(cg, np.unique(np.concatenate([types.empty_1d, *rest])), parent_ts)
+    batch = {at: one[np.isin(one, edited)] for at, one in zip(left, rest)}
+    batch = {at: one for at, one in batch.items() if one.size}
+    apart[_joining(cg, asked, batch, parent_ts, removed)] = False
+    return apart
+
+
+def _counted(cg, pairs: np.ndarray, parent_ts, removed: np.ndarray) -> np.ndarray:
+    """Whether each of the supervoxel cross `pairs` counts as an edge of an object: one by
+    its history, `still_edges`, or one the open edit adds, and none it cuts, `removed`.
+    """
+    if len(pairs) == 0:
+        return np.zeros(0, dtype=bool)
+    added = np.asarray(added_pairs(cg), dtype=NODE_ID).reshape(-1, 2)
+    counted = in2d(pairs, both_ways(added)) | still_edges(cg, pairs, parent_ts)
+    return counted & ~in2d_either_way(pairs, removed)
 
 
 def _reads(one: np.ndarray, other: np.ndarray) -> bool:
@@ -154,90 +219,176 @@ def _reads(one: np.ndarray, other: np.ndarray) -> bool:
     return one.size <= other.size
 
 
-def _unjoined(cg, node: int, partners: np.ndarray, parent_ts) -> np.ndarray:
+def _unjoined(
+    cg, edges: np.ndarray, parent_ts, removed: np.ndarray = types.empty_2d
+) -> np.ndarray:
     """
-    Those of `partners`, replaced or live, that no supervoxel edge joins to `node`: such
-    a cx edge is proved false, whatever any cx edges say. Every edge joining two subtrees
-    is among the cross edges of either one's level 2 nodes, so the side with fewer of
-    them, `node`'s on a tie, is read; a reader `ValueError` is undecided. A partner the
-    open edit made has no stored time and is read as the edit leaves it, and a read stops
-    once each partner it serves has a joining end.
+    Whether each of the cx edges `edges`, rows of a node and a cx partner of it, replaced
+    or live, is proved false: no supervoxel edge joins the two, less `removed`, those the
+    open edit cuts, whatever any cx edges above level 2 say. Every edge joining two
+    subtrees is among the cross edges of either one's level 2 nodes, so the side with
+    fewer of them, the node's on a tie, is read, those of all of `edges` together. A
+    partner the open edit made has no stored time and is read as the edit leaves it; a
+    reader `ValueError` is undecided, and not proved.
     """
-    mine = _level2_under(cg, np.array([node]))
-    sides = [_level2_under(cg, np.array([partner])) for partner in partners]
-    mine_read = [_reads(mine, theirs) for theirs in sides]
-    made = np.isin(partners, new_nodes(cg))
-    # The partners the read of `node`'s side serves that no batch read so far joins.
-    waiting = {index for index, read in enumerate(mine_read) if read}
-    if waiting:
-        larger = [sides[index] for index in waiting]
-        union = np.unique(np.concatenate([types.empty_1d, *larger]))
-        for far in _far_ends(cg, mine, union, parent_ts):
-            if far is None:
-                waiting = set()
-                break
-            waiting = {
-                index
-                for index in waiting
-                if not _joined(
-                    cg,
-                    far,
-                    np.array([partners[index]], dtype=basetypes.NODE_ID),
-                    parent_ts,
-                    replaced=not made[index],
-                ).any()
-            }
-            if not waiting:
-                break
-    onto = np.array([node], dtype=basetypes.NODE_ID)
-    apart = []
-    for index, partner in enumerate(partners):
-        if mine_read[index]:
-            proved = index in waiting
+    edges = np.asarray(edges, dtype=NODE_ID).reshape(-1, 2)
+    # One walk of all fills the request's cache for the walk of each.
+    _level2_under(cg, np.unique(edges))
+    under = {node: _level2_under(cg, node[None]) for node in np.unique(edges)}
+    as_made = ~np.isin(edges[:, 1], new_nodes(cg))
+    asked = []
+    for (node, partner), stored in zip(edges, as_made.tolist()):
+        mine, theirs = under[node], under[partner]
+        if _reads(mine, theirs):
+            asked.append(_Sides(mine, theirs, partner[None], stored))
         else:
-            proved = _apart_level2(cg, sides[index], mine, onto, parent_ts)
-        if proved:
-            apart.append(partner)
-    return np.array(apart, dtype=basetypes.NODE_ID)
+            asked.append(_Sides(theirs, mine, node[None]))
+    return _none_joined(cg, asked, parent_ts, removed)
 
 
-def _apart_level2(
-    cg, one: np.ndarray, other: np.ndarray, onto: np.ndarray, parent_ts
-) -> bool:
+def _led_there(
+    cg, nodes: np.ndarray, edges: np.ndarray, parent_ts
+) -> tuple[np.ndarray, np.ndarray]:
     """
-    Whether no far end of the supervoxel edges of the level 2 nodes `one` that can reach
-    the level 2 nodes `other` lies under one of `onto`, the nodes over `other`: `one` is
-    read up to its first joining edge. A reader `ValueError` is undecided, and not apart.
+    The cx partners the cells of `nodes` hold at the layer of the edge in step in `edges`,
+    rows of a node, a layer and a cx partner, that lead to that partner: one that lies
+    under it now, or whose first supervoxel does; and the place of each one's holder.
     """
-    return _none_joined(cg, _far_ends(cg, one, other, parent_ts), onto, parent_ts)
+    cells = cg.get_cross_chunk_edges(np.unique(nodes), time_stamp=parent_ts)
+    held = [
+        cells[node].get(int(layer), types.empty_2d)[:, 1]
+        for node, layer in zip(nodes, edges[:, 1])
+    ]
+    partners, place = flat(held, np.arange(len(nodes)))
+    if partners.size == 0:
+        return partners, place
+    onto = edges[place, 2]
+    layers, coords = cg.get_chunk_layers_and_coordinates(partners)
+    tops, corners = cg.get_chunk_layers_and_coordinates(onto)
+    # Chunks nest: a partner whose chunk lies apart from `onto`'s has nothing under it.
+    near = (
+        get_chunk_coords_over(cg.meta, coords, layers, tops)
+        == get_chunk_coords_over(cg.meta, corners, tops, layers)
+    ).all(axis=1)
+    partners, place, onto, tops = partners[near], place[near], onto[near], tops[near]
+    leads = get_new_nodes(cg, partners, tops, parent_ts) == onto
+    # A replaced partner's own parents lead away: its first supervoxel is where it went.
+    left = np.flatnonzero(~leads)
+    lists = cg.get_children(np.unique(partners[left])) if left.size else {}
+    left = left[np.array([len(lists[one]) > 0 for one in partners[left]], dtype=bool)]
+    if left.size:
+        stale, at = np.unique(partners[left], return_inverse=True)
+        first = cg.get_single_leaf_multiple(stale)[at]
+        leads[left] = get_new_nodes(cg, first, tops[left], parent_ts) == onto[left]
+    return partners[leads], place[leads]
 
 
-def _apart(cg, nodes: np.ndarray, others: np.ndarray, parent_ts) -> bool:
+def backed(
+    cg, edges: np.ndarray, parent_ts, removed: np.ndarray = types.empty_2d
+) -> np.ndarray:
     """
-    Whether no supervoxel edge joins a level 2 node under `nodes` to one under `others`,
-    all live: the side with fewer level 2 nodes, `nodes` on a tie, is read, up to its
-    first joining edge. A reader `ValueError` is undecided, and not apart.
+    Whether a supervoxel edge that counts stands behind each of `edges`, rows of a node, a
+    layer and a cx partner of it there: most that are true `_met_below` meets in a few
+    reads, and `_unjoined` tells the rest.
     """
-    one, other = _level2_under(cg, nodes), _level2_under(cg, others)
-    if _reads(one, other):
-        return _apart_level2(cg, one, other, others, parent_ts)
-    return _apart_level2(cg, other, one, nodes, parent_ts)
+    if len(edges) == 0:
+        return np.zeros(0, dtype=bool)
+    met = _met_below(cg, edges, parent_ts, removed)
+    met[~met] = ~_unjoined(cg, edges[~met][:, [0, 2]], parent_ts, removed)
+    return met
+
+
+def _met_below(cg, edges: np.ndarray, parent_ts, removed: np.ndarray) -> np.ndarray:
+    """
+    Whether a supervoxel edge that counts is met behind each of `edges`, as `backed` takes
+    them, down one chain of children whose own cx edges lead to the partner. At level 2
+    an edge of the ingest no edit has touched is met with no edge file read. It proves
+    none false.
+    """
+    met = np.zeros(len(edges), dtype=bool)
+    nodes, at = edges[:, 0], np.arange(len(edges))
+    while (upper := cg.get_chunk_layers(nodes) > 2).any():
+        lists = cg.get_children(np.unique(nodes[upper]))
+        listed, place = flat([lists[node] for node in nodes[upper]], at[upper])
+        leads = np.unique(_led_there(cg, listed, edges[place], parent_ts)[1])
+        place, first = np.unique(place[leads], return_index=True)
+        nodes = np.concatenate([nodes[~upper], listed[leads][first]])
+        at = np.concatenate([at[~upper], place])
+    partners, place = _led_there(cg, nodes, edges[at], parent_ts)
+    low = cg.get_chunk_layers(partners) == 2
+    partners, place = partners[low], place[low]
+    layers = edges[at[place], 1]
+    known = untouched_joins(cg, nodes[place], layers, partners, parent_ts)
+    met[at[place[known]]] = True
+    left = ~met[at]
+    nodes, at = nodes[left], at[left]
+    if nodes.size == 0:
+        return met
+    try:
+        of_node = _edge_pairs(cg, np.unique(nodes), parent_ts)
+    except ValueError:
+        return met
+    held = [of_node[node] for node in nodes]
+    pairs = np.concatenate([types.empty_2d, *held]).astype(NODE_ID)
+    at = np.repeat(at, [len(one) for one in held])
+    across = np.asarray(cg.get_cross_chunk_edges_layer(pairs)) == edges[at, 1]
+    pairs, at = pairs[across], at[across]
+    onto = edges[at, 2]
+    under = get_new_nodes(cg, pairs[:, 1], cg.get_chunk_layers(onto), parent_ts) == onto
+    pairs, at = pairs[under], at[under]
+    # One pair tells an edge, and nearly any of a true one's does: the first of each is
+    # asked before the rest.
+    _, first = np.unique(at, return_index=True)
+    met[at[first[_counted(cg, pairs[first], parent_ts, removed)]]] = True
+    left = ~met[at]
+    met[at[left][_counted(cg, pairs[left], parent_ts, removed)]] = True
+    return met
+
+
+def _apart(cg, sides: list[tuple[np.ndarray, np.ndarray]], parent_ts) -> np.ndarray:
+    """
+    Of each of `sides`, two arrays of live nodes, whether no supervoxel edge joins a level
+    2 node under one to one under the other: the side with fewer level 2 nodes, the first
+    on a tie, is read up to its first joining edge, those of all of `sides` together. A
+    reader `ValueError` is undecided, and not apart.
+    """
+    if not sides:
+        return np.zeros(0, dtype=bool)
+    # One walk of all fills the request's cache for the walk of each.
+    _level2_under(
+        cg, np.unique(np.concatenate([one for both in sides for one in both]))
+    )
+    asked = []
+    for nodes, others in sides:
+        one, other = _level2_under(cg, nodes), _level2_under(cg, others)
+        if _reads(one, other):
+            asked.append(_Sides(one, other, others))
+        else:
+            asked.append(_Sides(other, one, nodes))
+    return _none_joined(cg, asked, parent_ts)
 
 
 class Evidence:
     """
     The supervoxel edges that count for level 2 nodes in one edit, each node's worked out
-    once: its chunk's edges active at `time_stamp`, and the pairs the open edit adds,
-    which storage does not hold yet, less `removed`, the pairs the edit cuts. None of them
-    depends on what the edit states after its pairs, so they can be worked out beside it.
+    once: its chunk's edges active at `time_stamp`, or in a repair, which mends the
+    parents that tells by, those still edges by their history; and the pairs the open edit
+    adds, which storage does not hold yet, less `removed`, the pairs the edit cuts. None
+    of them depends on what the edit states after its pairs, so they can be worked out
+    beside it.
     """
 
     def __init__(
-        self, cg, time_stamp: datetime.datetime | None, removed: np.ndarray
+        self,
+        cg,
+        time_stamp: datetime.datetime | None,
+        removed: np.ndarray,
+        repaired: bool = False,
     ) -> None:
-        self.time_stamp = time_stamp
+        self.time_stamp, self.repaired = time_stamp, repaired
+        self._counts = still_edges if repaired else partial(active_pairs, stored=True)
         self._cg = cg
-        self._removed = np.asarray(removed, dtype=basetypes.NODE_ID).reshape(-1, 2)
+        self.removed = np.asarray(removed, dtype=basetypes.NODE_ID).reshape(-1, 2)
         self._pairs: dict[int, np.ndarray] = {}
         self._begun: list[tuple[set[int], Begun]] = []
 
@@ -284,10 +435,10 @@ class Evidence:
         holders = np.repeat(np.arange(len(new)), [len(owns[node]) for node in new])
         pairs = np.concatenate([types.empty_2d, *(owns[node] for node in new)])
         pairs = pairs.astype(NODE_ID)
-        left = ~in2d_either_way(pairs, self._removed)
+        left = ~in2d_either_way(pairs, self.removed)
         pairs, holders = pairs[left], holders[left]
         added = np.asarray(added_pairs(cg), dtype=NODE_ID).reshape(-1, 2)
-        counted = active_pairs(cg, pairs, self.time_stamp, stored=True)
+        counted = self._counts(cg, pairs, self.time_stamp)
         counted |= in2d(pairs, both_ways(added))
         ends = np.searchsorted(holders[counted], np.arange(len(new) + 1))
         for node, pairs_ in zip(new, np.split(pairs[counted], ends[1:-1])):

@@ -3,10 +3,13 @@ What a repair judges: how far a round reads the stored trees the damage leads to
 takes from each run's raise, and what the rebuild is then held to.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
-from ..helpers import SV, StorageReads, above, build_graph, partners, spy, write_cell
+from ..helpers import SV, StorageReads, above, build_graph, edges, partners, spy
+from ..helpers import write_cell
 from ...graph import attributes, cache, operation
 from ...graph.edits import edits
 from ...graph.edits.repair import check, gate, judging, rebuild
@@ -79,7 +82,7 @@ class TestMet:
         one, two = (Finding(Damage.PARENT_LINK, 2, [node]) for node in (own, other))
         met = judging.Met(cg, _raised(), None)
         scopes = [
-            judging.Scope([], list(found), [np.array([own])], np.array([own]))
+            judging.Scope(None, list(found), np.array([own]), np.array([own]))
             for found in ([], [one], [one], [one, two], [two])
         ]
         assert [met.judged(scope) for scope in scopes] == [
@@ -131,14 +134,14 @@ def test_a_later_round_reads_an_object_the_damage_led_to_as_the_first_did(
 ):
     """
     `w`'s level 2 node names `a`'s, of the other object, which the rules of a whole tree
-    alone find. The second round's rules come to it late as well: with nothing under
-    `a`'s root to read it for till then, that object is read whole, its far part with it.
+    alone find. The second round begins from both objects' roots, with what the first read
+    `a`'s for: with nothing to read it for, its far part would be read with it.
     """
     cg, sv, shut = _interior(gen_graph)
     holder, false = int(cg.get_parent(sv["w"])), int(cg.get_parent(sv["a"]))
     _named(cg, holder, 5, false)
     deep = {int(cg.get_parent(sv[name])) for name in ("c", "k1", "k2")}
-    found = Finding(Damage.PARTNER_ELSEWHERE, 5, [holder, false])
+    found = Finding(Damage.PARTNER_APART, 5, [holder, false])
     reads = StorageReads(monkeypatch, cg.client)
     met = judging.Met(cg, _raised(level2=[holder]), None)
     own, read = np.array([cg.get_root(sv["w"])], dtype=np.uint64), []
@@ -149,7 +152,7 @@ def test_a_later_round_reads_an_object_the_damage_led_to_as_the_first_did(
         assert scope.findings == [found]
         assert set(scope.roots) == {cg.get_root(sv["w"]), cg.get_root(sv["a"])}
         assert not reads.asked[number] & {shut, *deep}
-        read.append(set().union(*(tree.nodes.tolist() for tree in scope.trees)))
+        read.append(scope.tree.nodes.tolist())
     assert read[0] == read[1]
 
 
@@ -192,7 +195,7 @@ def test_a_stale_node_above_level_2_leads_to_the_level_2_nodes_it_is_stale_by(
     stale = [found for found in scope.findings if found.kind is Damage.STALE_NODE]
     assert [set(found.nodes) for found in stale] == [under]
     assert all(found.layer == 2 for found in stale)
-    (tree,) = scope.trees
+    tree = scope.tree
     assert tree.kind[tree.find([dead, *under])].tolist() == [check.PATH] * 3
 
 
@@ -243,15 +246,14 @@ def test_a_node_off_the_path_is_none_a_repair_decides_on(gen_graph):
     with it; a judging that left one off fails the edit."""
     cg, sv, shut = _interior(gen_graph)
     found = Finding(Damage.PARENT_LINK, 3, [shut])
-    scope = _judged(cg, sv["a"], found)
-    (tree,) = scope.trees
+    tree = _judged(cg, sv["a"], found).tree
     assert tree.kind[tree.find([shut])].tolist() == [check.PATH]
     root = np.array([cg.get_root(sv["a"])], dtype=np.uint64)
     line = [cg.get_parent(sv["a"])]
     while line[-1] != root[0]:
         line.append(cg.get_parent(line[-1]))
     short = check.read_tree(cg, root, line)
-    left = judging.Scope([short], [found], [root], root)
+    left = judging.Scope(short, [found], root, root)
     edit = {"operation_id": 1, "time_stamp": None, "check": gate.check_edit}
     cut = np.array([[sv["a2"], sv["a1"]]], dtype=np.uint64)
     with cache.edit_scope(cg), pytest.raises(AssertionError, match="not judged"):
@@ -259,23 +261,73 @@ def test_a_node_off_the_path_is_none_a_repair_decides_on(gen_graph):
 
 
 @pytest.mark.timeout(120)
-def test_children_a_supervoxel_edge_joins_are_never_proved_apart(gen_graph):
-    """A parent whose two children hold no cross edge of each other, though the supervoxel
-    edge between them is there: a repair would cut the object in two."""
+@pytest.mark.parametrize("held", ["a", "b", ""])
+def test_children_an_edge_one_of_them_holds_joins_are_never_proved_apart(
+    gen_graph, held
+):
+    """
+    A parent said to hold two children nothing joins, one of which still holds the other:
+    a repair would cut the object in two. With neither holding it, the supervoxel edge
+    between them is one that only touches.
+    """
     cg, sv = build_graph(
         gen_graph,
         n_layers=4,
         supervoxels={"a": SV(), "b": SV(x=1)},
         edges=[("a", "b", 0.5)],
     )
-    none = np.zeros((0, 2), dtype=np.uint64)
-    for name in "ab":
-        column = attributes.Connectivity.CrossChunkEdge[2]
-        write_cell(cg, cg.get_parent(sv[name]), column, none)
     parted = Finding(Damage.GROUP_APART, 3, [above(cg, sv["a"])])
-    scope = _judged(cg, sv["a"], parted)
-    scope = judging.Scope(scope.trees, [parted], scope.groups, scope.seeds)
-    assert judging.sort_findings(cg, scope, None) == ([], [parted])
+    column, none = attributes.Connectivity.CrossChunkEdge[2], edges()
+    for name in "ab":
+        write_cell(cg, cg.get_parent(sv[name]), column, none)
+    scope = replace(_judged(cg, sv["a"], parted), findings=[parted])
+    if held:
+        node, other = (cg.get_parent(sv[name]) for name in (held, "ab".strip(held)))
+        write_cell(cg, node, column, edges([node, other]))
+    told = ([], [parted]) if held else ([parted], [])
+    assert judging.sort_findings(cg, scope, None) == told
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("held", ["ab", "cd"])
+def test_a_finding_is_proved_by_the_children_of_its_own_parents(gen_graph, held):
+    """
+    Two layer 4 parents of one object, each over two layer 3 children whose own cells lost
+    the edge between them, and under one of the two a level 2 node still holds it: that
+    parent's children are not apart, the other's are, whichever finding comes first, and
+    one of both parents is not sure.
+
+        y=4   c━c1 ━━ d━d1
+              ┃
+        y=0   a━a1 ━━ b━b1
+              x=0,1   x=2,3
+    """
+    places = {"a": SV(), "b": SV(x=2), "c": SV(y=4), "d": SV(x=2, y=4)}
+    beside = {f"{name}1": at._replace(x=at.x + 1) for name, at in places.items()}
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=6,
+        supervoxels=places | beside,
+        edges=[(name, f"{name}1", 0.5) for name in places]
+        + [("a1", "b", 0.5), ("c1", "d", 0.5), ("a", "c", 0.5)],
+    )
+    parents, column = {}, attributes.Connectivity.CrossChunkEdge[3]
+    for pair in ("ab", "cd"):
+        children = [above(cg, sv[name]) for name in pair]
+        parents[pair] = cg.get_parent(children[0])
+        assert set(cg.get_children(parents[pair])) == set(children)
+        below = [cg.get_parent(sv[name]) for name in (f"{pair[0]}1", pair[1])]
+        for node in children + (below if pair != held else []):
+            write_cell(cg, node, column, edges())
+    joined = Finding(Damage.GROUP_APART, 4, [parents.pop(held)])
+    (alone,) = parents.values()
+    apart = Finding(Damage.GROUP_APART, 4, [alone])
+    both = Finding(Damage.GROUP_APART, 4, [*joined.nodes, *apart.nodes])
+    scope = _judged(cg, sv["a"], joined, apart)
+    for found in ([joined, apart, both], [both, apart, joined]):
+        scope = replace(scope, findings=found)
+        left = [one for one in found if one is not apart]
+        assert judging.sort_findings(cg, scope, None) == ([apart], left)
 
 
 @pytest.mark.timeout(120)
@@ -284,7 +336,7 @@ def test_a_parent_whose_children_are_one_group_now_is_not_proved_apart(gen_graph
     cg, sv = _two_objects(gen_graph)
     whole = Finding(Damage.GROUP_APART, 3, [above(cg, sv["u"])])
     scope = _judged(cg, sv["u"], whole)
-    scope = judging.Scope(scope.trees, [whole], scope.groups, scope.seeds)
+    scope = replace(scope, findings=[whole])
     assert judging.sort_findings(cg, scope, None) == ([], [whole])
 
 
@@ -305,7 +357,7 @@ def test_a_kind_that_judges_a_run_s_own_result_is_never_sure(gen_graph):
     apart = Finding(Damage.GROUP_APART, 3, [over])
     shown = Finding(Damage.DETACHED, 3, [over])
     scope = _judged(cg, sv["a"], apart)
-    scope = judging.Scope(scope.trees, [apart, shown], scope.groups, scope.seeds)
+    scope = replace(scope, findings=[apart, shown])
     assert judging.sort_findings(cg, scope, None) == ([apart], [shown])
 
 
