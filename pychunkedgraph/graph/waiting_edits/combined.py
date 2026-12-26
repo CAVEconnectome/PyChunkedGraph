@@ -18,7 +18,7 @@ other. The rows of the roots name the combined operation, which made or replaced
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -105,7 +105,7 @@ class CombinedMergeOperation(MergeOperation):
         return np.concatenate([one.edges for one in activated]), rows
 
     @contextmanager
-    def _failure_logged(self, lock: RootLock, timestamp: datetime) -> Iterator[None]:
+    def _failure_logged(self, lock: RootLock, timestamp: datetime) -> Generator[None]:
         """What fails within it before a row of a tree is written is told in its log row,
         whatever that is: the row of each merge tells what becomes of that merge alone.
         """
@@ -161,11 +161,11 @@ class CombinedMergeOperation(MergeOperation):
 
     def _log_done(self, result: GraphEditOperation.Result, elapsed: float) -> None:
         """One line: its table and ID, those of its merges, how many roots there were
-        before and are after, and its time."""
+        before, the root it made, and its time."""
         merges = ",".join(map(str, self.merges))
+        new = ",".join(map(str, result.new_root_ids))
         named = f"{self.cg.graph_id} {result.operation_id} ({merges}) merge"
-        counts = f"{len(result.old_root_ids)} -> {len(result.new_root_ids)}"
-        logger.note(f"{named} {counts} {elapsed:.2f}s")
+        logger.note(f"{named} {len(result.old_root_ids)} -> {new} {elapsed:.2f}s")
 
     def invert(self) -> SplitOperation:
         """The cut of all that its merges made active, for one read from its log row."""
