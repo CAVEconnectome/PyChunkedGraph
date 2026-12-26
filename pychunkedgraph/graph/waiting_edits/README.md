@@ -1,6 +1,6 @@
 # Edits that wait
 
-[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [What happens to an edit on a busy object](#what-happens-to-an-edit-on-a-busy-object) · [Which edits go together](#which-edits-go-together) · [What if merges overlap](#what-if-merges-overlap) · [What does each person get back](#what-does-each-person-get-back) · [What if there are many servers](#what-if-there-are-many-servers) · [What if something fails](#what-if-something-fails) · [What does the log hold](#what-does-the-log-hold) · [How is it turned off](#how-is-it-turned-off) · [Where does each part live](#where-does-each-part-live)
+[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [What happens to an edit on a busy object](#what-happens-to-an-edit-on-a-busy-object) · [Which edits go together](#which-edits-go-together) · [What if merges overlap](#what-if-merges-overlap) · [What does each person get back](#what-does-each-person-get-back) · [What if there are many servers](#what-if-there-are-many-servers) · [What if something fails](#what-if-something-fails) · [What always holds](#what-always-holds) · [What does the log hold](#what-does-the-log-hold) · [How is it turned off](#how-is-it-turned-off) · [Where does each part live](#where-does-each-part-live)
 
 ### What is this for
 - Only one edit at a time can change an object, so two people who edit one object at once meet.
@@ -80,6 +80,17 @@ A ── B ── C          D ── E ── F
 | the server that makes a set dies before it writes | its locks run out after 3 minutes, and the merges it took along go by themselves |
 | the server that makes a set dies while it writes | the next edit on those objects finishes the whole set, as it does any edit that died so |
 | an edit gets no turn in 10 seconds | its person sees the error of a locked object, and nothing was changed |
+
+### What always holds
+| what always holds | why | kept by |
+|---|---|---|
+| a merge is made once at most, whichever servers see it wait and whichever die | every server can see the same merge wait | the claim on its log row, which only one can take, `locked.py` |
+| whoever makes a merge holds both its objects, from before it decides to until the merge is written | another edit can change them between a look and a lock | `waiting.py` |
+| nobody is told that their merge failed while another edit makes it | they would ask for it again | `waiting.py` |
+| servers share storage and nothing else: there is no list of who waits, no order and no server in charge | any of them can stop at any moment | each look reads the log and the objects again |
+| nothing is read from the order of operation IDs, or from the clock of a server | how IDs are handed out can change, and clocks differ | the claims and the locks, which storage itself checks |
+| an edit that meets nobody asks storage for nothing more than it would without this | most edits meet nobody | `execute` in `waiting.py` |
+| the code of edits knows nothing of waiting | it can be turned off, and no fault in it reaches an edit that goes alone | `pychunkedgraph/tests/graph/test_imports.py` |
 
 ### What does the log hold
 | row | holds |
