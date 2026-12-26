@@ -45,7 +45,7 @@ from ...utils import find_sorted, flatgraph
 from ..edits import EditFacts
 from ..utils import _reaching
 from .exceptions import DamagedHierarchy
-from .proof import Evidence, _unjoined, unbacked
+from .proof import Evidence, _unjoined, backed, unbacked
 from .records import UNRESOLVED, Damage, Finding
 
 NODE_ID = basetypes.NODE_ID
@@ -1029,6 +1029,69 @@ def lone_holders(
     return list(dict.fromkeys(found))
 
 
+def false_joins(
+    cg, tree: Tree, new: np.ndarray, judged: Staleness, evidence: Evidence
+) -> list[Finding]:
+    """
+    Where the children of a parent of `new` are one group by their cx edges and not by the
+    supervoxel edges behind these: the stored nodes the false ones come from, told as
+    `lone_holders` tells them, or the parent itself when none can be.
+    """
+    made = tree.marked(new) & (tree.layers > 2)
+    joins = np.unique(_sibling_joins(tree, tree.up, made), axis=0)
+    joins = joins[joins[:, 0] != joins[:, 1]]
+    if len(joins) == 0:
+        return []
+    parents = tree.up[joins[:, 0]]
+    layers = (tree.layers[parents] - 1).astype(NODE_ID)
+    node, onto = tree.nodes[joins].T
+    edges = np.column_stack([node, layers, onto])
+    proved: dict[int, bool] = {}
+    while (needed := _still_needed(joins, proved)).size:
+        asked = edges[needed], evidence.time_stamp, evidence.removed
+        proved.update(zip(needed.tolist(), backed(cg, *asked).tolist()))
+    true = [at for at, held in proved.items() if held]
+    groups = grouped(joins[true], np.unique(joins))
+    held_by, count = np.unique(
+        tree.up[[group[0] for group in groups]], return_counts=True
+    )
+    found = []
+    for parent in held_by[count > 1]:
+        told = []
+        for at in np.flatnonzero(parents == parent):
+            if proved.get(at, True):
+                continue
+            node, layer, onto = edges[at]
+            for holder in _lowest_leading(
+                cg, np.array([node]), int(layer), onto, judged, evidence.time_stamp
+            ):
+                told += _false_edge(cg, holder, int(layer), onto, evidence)
+        apart = Finding(Damage.GROUP_APART, tree.layers[parent], [tree.nodes[parent]])
+        found += told or [apart]
+    return list(dict.fromkeys(found))
+
+
+def _still_needed(joins: np.ndarray, proved: dict[int, bool]) -> np.ndarray:
+    """The places of those of `joins`, rows of two nodes, still to prove for the groups
+    they make to be told: with those `proved` says are true, no loop."""
+    group: dict[int, int] = {}
+
+    def of(node: int) -> int:
+        while node in group:
+            node = group[node]
+        return node
+
+    needed = []
+    # Those proved come first, so no other is asked for what they join.
+    for at in sorted(range(len(joins)), key=lambda at: not proved.get(at, False)):
+        one, other = map(of, joins[at].tolist())
+        if one != other and proved.get(at, True):
+            group[one] = other
+            if at not in proved:
+                needed.append(at)
+    return np.array(needed, dtype=np.int64)
+
+
 def _lowest_leading(
     cg, nodes: np.ndarray, layer: int, onto: np.uint64, judged: Staleness, time_stamp
 ) -> np.ndarray:
@@ -1078,8 +1141,8 @@ def _false_edge(
         false = bool(unbacked(cg, [holder], [layer], [onto], evidence))
     else:
         kind = Damage.NO_CHILD_EDGE
-        apart = _unjoined(cg, holder, partners, time_stamp)
-        false = apart.size == partners.size
+        asked = cx_rows(holder, partners)
+        false = _unjoined(cg, asked, time_stamp, evidence.removed).all()
     if partners.size == 0 or not false:
         return []
     return [Finding(kind, layer, [holder, *partners])]
@@ -1260,6 +1323,12 @@ def no_supervoxel_edge(
     in its cx edges at a layer that no supervoxel edge of the node at that layer leads
     to, as `unbacked` decides it from those `evidence` counts. An edge with no cx edge is
     no finding.
+
+    A repair counts them by their history. A split can cut a pair and leave its object
+    whole: the pair's ends share their parents still, and the nodes over them go on
+    holding each other, as any edit has it. So at a node the edit keeps an edge the
+    parents call one is no finding, and its history is asked only where they do not. That
+    such an edge holds no two parts of a new parent together is `false_joins`'.
     """
     judged = np.unique(writes.cx_cells[:, 0]).astype(NODE_ID)
     if judged.size == 0:
@@ -1267,7 +1336,15 @@ def no_supervoxel_edge(
     held = np.isin(tree.nodes[tree.cx_node], judged[cg.get_chunk_layers(judged) == 2])
     held &= tree.partner_at >= 0
     nodes = tree.nodes[tree.cx_node[held]]
-    return unbacked(cg, nodes, tree.cx_layer[held], tree.cx_partner[held], evidence)
+    layers, partners = tree.cx_layer[held], tree.cx_partner[held]
+    if not evidence.repaired:
+        return unbacked(cg, nodes, layers, partners, evidence)
+    kept = ~np.isin(nodes, new_nodes(cg))
+    by_parents = Evidence(cg, evidence.time_stamp, evidence.removed)
+    left = unbacked(cg, nodes[kept], layers[kept], partners[kept], by_parents)
+    left = [(one.nodes[0], one.layer, to) for one in left for to in one.nodes[1:]]
+    found = unbacked(cg, nodes[~kept], layers[~kept], partners[~kept], evidence)
+    return found + (unbacked(cg, *zip(*left), evidence) if left else [])
 
 
 def _stored_rules(cg, tree: Tree, judged: Staleness) -> list[Finding]:
@@ -1310,6 +1387,7 @@ def judge(
         *lineage(cg, tree, new, edit.repaired),
         *no_supervoxel_edge(cg, tree, writes, evidence),
         *detached(cg, tree, edit),
+        *(false_joins(cg, tree, new, judged, evidence) if edit.repaired else ()),
     ]
 
 

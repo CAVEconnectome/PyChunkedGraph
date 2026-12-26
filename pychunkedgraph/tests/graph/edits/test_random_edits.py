@@ -239,16 +239,11 @@ def _random_edits(cg, rng, objects: list[set[int]]) -> Iterator[_Made]:
         yield _Made(made, found, parts, objects)
 
 
-# In 1 a merge's new level 2 node starts with a partner the merge replaces further up; in
-# 20 a sibling's stale partner is resolved to one the edit replaces a layer later.
-@pytest.mark.timeout(300)
-@pytest.mark.parametrize("seed", [0, 1, 20])
-def test_random_edits_make_the_objects_asked_in_sound_trees(
-    gen_graph, unrepaired, last_stated, seed
-):
-    rng = np.random.default_rng(seed)
-    cg, objects = _random_graph(gen_graph, rng)
-    for number, edit in enumerate(_random_edits(cg, rng, objects)):
+def _assert_each_sound(cg, made: Iterator[_Made], last_stated, seed: int) -> None:
+    """Each edit of `made`, once done, leaves every object under one root of its own and
+    the parts asked under its new ones, whose trees break no rule and are as it last
+    stated them."""
+    for number, edit in enumerate(made):
         roots = [np.unique(cg.get_roots(sorted(one))) for one in edit.objects]
         assert [one.size for one in roots] == [1] * len(roots), (seed, number)
         roots = np.concatenate([types.empty_1d, *roots])
@@ -260,6 +255,87 @@ def test_random_edits_make_the_objects_asked_in_sound_trees(
         )
         assert _breaches(cg, new) == [], (seed, number)
         assert _cx_edges(cg, last_stated) == last_stated, (seed, number)
+
+
+# In 1 a merge's new level 2 node starts with a partner the merge replaces further up; in
+# 20 a sibling's stale partner is resolved to one the edit replaces a layer later.
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("seed", [0, 1, 20])
+def test_random_edits_make_the_objects_asked_in_sound_trees(
+    gen_graph, unrepaired, last_stated, seed
+):
+    rng = np.random.default_rng(seed)
+    cg, objects = _random_graph(gen_graph, rng)
+    _assert_each_sound(cg, _random_edits(cg, rng, objects), last_stated, seed)
+
+
+def _two_sides(gen_graph, rng) -> tuple[object, dict[str, int], str]:
+    """
+    `a` and `b`, joined across the middle of a seven layer graph, and four more of either
+    one's chunk, objects of their own, `a-0` and on. The one named last lies mostly beside
+    a supervoxel under its own layer 3 node, the other mostly beside two whose chunks part
+    from its own at layers above: the parents over each pass over layers where the other
+    has a node.
+    """
+    places, pairs, near = {}, [("a", "b")], "ab"[rng.integers(2)]
+    up = rng.permutation([1, 3, 7])[:2]
+    for name, x, inward in (("a", 15, -1), ("b", 16, 1)):
+        chunk = np.array([x, *up])
+        inside = [(0, inward), (1, -1), (2, -1)][rng.integers(3)]
+        for key, (axis, step) in {"in": inside, "y": (1, 1), "z": (2, 1)}.items():
+            if rng.random() < (0.75 if (key == "in") == (name == near) else 0.25):
+                at = chunk.copy()
+                at[axis] += step
+                places[name + key] = SV(*map(int, at), seg=9)
+                pairs.append((name, name + key))
+        own = rng.integers(5)
+        for seg in range(5):
+            of_chunk = name if seg == own else f"{name}-{seg}"
+            places[of_chunk] = SV(*map(int, chunk), seg=seg)
+    joined = [(*pair, 0.5) for pair in pairs]
+    cg, sv = build_graph(gen_graph, n_layers=7, supervoxels=places, edges=joined)
+    return cg, {name: int(one) for name, one in sv.items()}, near
+
+
+def _edits_in_a_row(cg, rng, sv: dict[str, int], side: str) -> Iterator[_Made]:
+    """Four runs of three merges or three splits, the first at `side`, the next at the
+    other and so on, one done at each step: with a lone supervoxel of its chunk, or from
+    one it was merged with."""
+    whole = {one for name, one in sv.items() if "-" not in name}
+    lone, taken = {}, {"a": [], "b": []}
+    for end in taken:
+        lone[end] = [one for name, one in sv.items() if name.startswith(f"{end}-")]
+    for _ in range(4):
+        cut = len(taken[side]) > 1 and rng.random() < 0.5
+        source, sink = (taken, lone) if cut else (lone, taken)
+        for _ in range(min(3, len(source[side]))):
+            one = source[side].pop(rng.integers(len(source[side])))
+            sink[side].append(one)
+            pair, found = [sv[side], one], cg.mock_edges
+            if cut:
+                parts = [whole - {one}, {one}]
+                made = cg.remove_edges("user", atomic_edges=[pair], mincut=False)
+            else:
+                parts = [whole | {one}]
+                made = cg.add_edges("user", pair, affinities=[0.3])
+            whole = parts[0]
+            left = [
+                {other} for end in lone for other in lone[end] if {other} not in parts
+            ]
+            yield _Made(made, found, parts, left + parts)
+        side = "ab".strip(side)
+
+
+# In each a merge replaces a node that two nodes across hold, one over the other, while
+# the node over it that stands for it there is still to be replaced.
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("seed", [24, 34])
+def test_edits_in_a_row_at_one_node_stand_on_what_the_last_left_across(
+    gen_graph, unrepaired, last_stated, seed
+):
+    rng = np.random.default_rng(seed)
+    cg, sv, side = _two_sides(gen_graph, rng)
+    _assert_each_sound(cg, _edits_in_a_row(cg, rng, sv, side), last_stated, seed)
 
 
 @pytest.mark.timeout(300)

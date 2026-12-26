@@ -2,16 +2,19 @@
 What a repair makes of a tree an edit left with two nodes over the children of one, or
 with a replaced branch beside its replacement: one node, one branch, and the objects the
 same edit leaves on the graph undamaged, whether a cell holds a node as it is now or one
-it took the place of. And what it does not take for that: a cross edge one end holds, one
-no supervoxel edge stands behind, and one between two objects.
+it took the place of, whether one end alone holds the edge between them or both, and
+whether the two are in one object or in two. And what it does not take for that: a cross
+edge no supervoxel edge stands behind, and one at another layer than theirs.
 """
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from ..helpers import SV, above, build_graph, edges, partners, write_cell
+from ..helpers import SV, above, build_graph, edges, fake_timestamp, partners
+from ..helpers import write_cell
 from .test_repair import _assert_one_parent_each, _runs, _split
 from .test_repair import applied, dumps  # pylint: disable=unused-import
 from ...graph import attributes, get_valid_timestamp
@@ -46,10 +49,19 @@ def _listed(cg, parent: int, child: int, at) -> None:
 
 
 def _before(cg, *nodes: int) -> int:
-    """The node `nodes`, level 2 nodes of one chunk, took the place of."""
+    """The node `nodes`, level 2 nodes of one chunk, took the place of: over their
+    supervoxels a day before the graph was built, with the cx edges they hold and the
+    parent of the first."""
+    at = fake_timestamp() - timedelta(days=1)
     old = cg.id_client.create_node_id(cg.get_chunk_id(nodes[0]))
-    held = np.concatenate([cg.get_children(node) for node in nodes])
-    write_cell(cg, old, _CHILD, np.sort(held))
+    under = np.sort(np.concatenate([cg.get_children(node) for node in nodes]))
+    write_cell(cg, old, _CHILD, under, at)
+    write_cell(cg, old, _PARENT, cg.get_parent(nodes[0]), at)
+    for one in under:
+        write_cell(cg, one, _PARENT, old, at)
+    for cells in cg.get_cross_chunk_edges(nodes).values():
+        for layer, held in cells.items():
+            write_cell(cg, old, _CX[layer], edges(*([old, one] for _, one in held)), at)
     return old
 
 
@@ -96,16 +108,17 @@ def _parted(gen_graph, *, with_m=True, wide=False) -> SimpleNamespace:
 def _parted_by_a_missed_name(gen_graph, holds: str) -> SimpleNamespace:
     """
     `_parted`'s wide object, X and Y made by one edit that missed what `a`'s cell holds: X
-    lists `a` and `b2` alone. `a`'s cell holds the node before `b`'s or, for "two", the
-    one before both `b`'s and `b2`'s; `b`'s holds `a`'s node, for "both" the one before
-    it, and for "alone" neither.
+    lists `a` and `b2` alone. `a`'s cell holds the node before `b`'s, for "two" the one
+    before both `b`'s and `b2`'s, or for "now" `b`'s own; `b`'s holds `a`'s node, for
+    "both" the one before it, and for "alone" and "now" neither.
     """
     graph = _parted(gen_graph, wide=True)
     cg, sv = graph.cg, graph.sv
     a, b, b2, c = (cg.get_parent(sv[name]) for name in ("a", "b", "b2", "c"))
-    held = [_before(cg, b, b2)] if holds == "two" else [_before(cg, b), b2]
+    held = [b, b2] if holds == "now" else [_before(cg, b), b2]
+    held = [_before(cg, b, b2)] if holds == "two" else held
     write_cell(cg, a, _CX[2], edges(*[[a, one] for one in held]))
-    if holds in ("both", "alone"):
+    if holds in ("both", "alone", "now"):
         back = [[b, _before(cg, a)]] if holds == "both" else []
         write_cell(cg, b, _CX[2], edges([b, c], *back))
     write_cell(cg, graph.x, _CHILD, np.sort(np.array([a, b2], dtype=np.uint64)))
@@ -221,7 +234,7 @@ def test_a_split_drops_no_edge_a_wrong_parent_hides(gen_graph, applied):
 @pytest.mark.parametrize(
     "holds, edit",
     [(holds, edit) for holds in ("one", "both", "two") for edit in ("merge", "split")]
-    + [("alone", "split")],
+    + [("alone", "split"), ("now", "merge"), ("now", "split")],
 )
 def test_no_edit_drops_an_edge_a_cell_holds_by_a_replaced_node(gen_graph, holds, edit):
     """
@@ -247,10 +260,11 @@ def test_no_edit_drops_an_edge_a_cell_holds_by_a_replaced_node(gen_graph, holds,
 @pytest.mark.timeout(180)
 def test_ends_whose_parents_sit_higher_than_their_edge_come_under_one(gen_graph):
     """
-    An edit left out the edge of `a` and `b` at layer 2, though `a`'s cell still holds the
-    node `b`'s took the place of. Each has its parent at the layer of its next cross edge,
-    `a`, to `m`, at layer 4, and `b`, to `n`, at layer 5; `m` and `n` keep the object
-    whole. A split of `a1` from `a` leaves `a` and `b` under one layer 3 node.
+    An edit left out the edge of `a` and `b` at layer 2, which its log row does not say,
+    and `a`'s cell still holds the node `b`'s took the place of. Each has its parent at
+    the layer of its next cross edge, `a`, to `m`, at layer 4, and `b`, to `n`, at layer
+    5; `m` and `n` keep the object whole. A split of `a1` from `a` leaves `a` and `b`
+    under one layer 3 node.
     """
     cg, sv = build_graph(
         gen_graph,
@@ -267,7 +281,10 @@ def test_ends_whose_parents_sit_higher_than_their_edge_come_under_one(gen_graph)
         ],
     )
     before = cg.get_parent(sv["b"])
-    cg.remove_edges("user", atomic_edges=[(sv["a"], sv["b"])], mincut=False)
+    cut = [(sv["a"], sv["b"])]
+    made = cg.remove_edges("user", atomic_edges=cut, mincut=False)
+    unsaid = edges([sv["a"], sv["m"]])
+    write_cell(cg, made.operation_id, attributes.OperationLogs.RemovedEdge, unsaid)
     assert [cg.get_chunk_layer(above(cg, sv[name])) for name in "ab"] == [4, 5]
     a = cg.get_parent(sv["a"])
     write_cell(cg, a, _CX[2], edges([a, before]))
@@ -335,13 +352,18 @@ def test_the_node_with_more_children_takes_the_others(gen_graph):
 
 
 @pytest.mark.timeout(120)
-def test_a_cross_edge_one_end_holds_puts_nothing_together(gen_graph):
+@pytest.mark.parametrize("layer", [2, 3])
+def test_a_cross_edge_one_end_holds_puts_its_ends_together(gen_graph, layer):
+    """At the layer its ends' chunks part at, 2: at another it is no edge of theirs."""
     graph = _parted(gen_graph)
     cg, sv = graph.cg, graph.sv
-    one, other = cg.get_parent(sv["b"]), cg.get_parent(sv["c"])
-    write_cell(cg, one, _CX[2], edges([one, other]))
-    assert partners(cg, cg.get_parent(sv["a"]), 2) == [one]
-    assert _taken(graph) == {}
+    a, b, c = (cg.get_parent(sv[name]) for name in "abc")
+    write_cell(cg, b, _CX[2], edges([b, c]))
+    if layer == 3:
+        write_cell(cg, a, _CX[2], edges())
+        write_cell(cg, a, _CX[3], edges([a, b]))
+    assert partners(cg, a, layer) == [b]
+    assert _taken(graph) == ({a: graph.y} if layer == 2 else {})
 
 
 @pytest.mark.timeout(120)
@@ -349,13 +371,13 @@ def test_a_cross_edge_with_no_supervoxel_edge_puts_nothing_together(
     gen_graph, monkeypatch
 ):
     graph = _parted(gen_graph)
-    monkeypatch.setattr(rejoin, "_unjoined", lambda cg, node, partners, ts: partners)
+    monkeypatch.setattr(rejoin, "backed", lambda cg, asked, ts: asked[:, 0] == 0)
     assert _taken(graph) == {}
 
 
 @pytest.mark.timeout(120)
-def test_a_cross_edge_between_two_objects_puts_nothing_together(gen_graph):
-    """Y under a root of its own: the two objects stay two."""
+def test_a_cross_edge_between_two_objects_puts_them_together(gen_graph):
+    """Y under a root of its own: an edit left it there, and none cut `a` from `b`."""
     graph = _parted(gen_graph)
     cg = graph.cg
     write_cell(cg, graph.root, _CHILD, np.array([graph.x, *graph.m]))
@@ -363,7 +385,8 @@ def test_a_cross_edge_between_two_objects_puts_nothing_together(gen_graph):
     judged = Staleness(cg, None)
     roots = [graph.root, other]
     tree = check.judge_stored(cg, roots, None, None, judged)[0]
-    assert rejoin.rejoined(cg, tree, None)[1] == {}
+    taken = rejoin.rejoined(cg, tree, None)[1]
+    assert taken == {cg.get_parent(graph.sv["a"]): graph.y, graph.y: graph.root}
 
 
 def _beside(gen_graph) -> SimpleNamespace:
@@ -372,8 +395,8 @@ def _beside(gen_graph) -> SimpleNamespace:
     beside the branch it made of the two and `e`:
 
         x=1          x=2
-        n━n1 ┅┅┅┅┅┅┅ c━c1━e
-        p ┅┅┅┅┅┅┅┅┅┅┅┘
+        n━n1 ┅┅┅┅┅┅┅ c━c1
+        p ┅┅┅┅┅┅┅┅┅┅┅┻━e
         d, an object of its own, at x=2
     """
     cg, sv = build_graph(
@@ -390,7 +413,7 @@ def _beside(gen_graph) -> SimpleNamespace:
         },
         edges=[("n", "n1", 0.5), ("n", "c", 0.5), ("p", "c", 0.5), ("c", "c1", 0.5)],
     )
-    cg.mock_edges += Edges([sv["c1"], sv["e"]], [sv["e"], sv["c1"]])
+    cg.mock_edges += Edges([sv["c"], sv["e"]], [sv["e"], sv["c"]])
     old, over, root = cg.get_parent(sv["c"]), above(cg, sv["c"]), cg.get_root(sv["c"])
     n, p = (cg.get_parent(sv[name]) for name in ("n", "p"))
     n3, p3 = above(cg, sv["n"]), above(cg, sv["p"])
@@ -504,34 +527,45 @@ def _elsewhere(gen_graph) -> SimpleNamespace:
 
 
 @pytest.mark.timeout(180)
-def test_a_root_that_loses_a_branch_keeps_its_other_children(gen_graph, applied):
+@pytest.mark.parametrize("joined", [True, False])
+def test_what_a_replaced_branch_joined_goes_with_its_replacement(
+    gen_graph, applied, joined
+):
     """
-    A split at `n` leaves `n` no cross edge, and `p`, whose root it replaces though no
-    new node stands beside `p`, has a root of its own.
+    A split at `n`: `n` and `p` come under one root with `c`, whose edges to them no edit
+    cut. With no supervoxel edge behind those, `n` is left no cross edge, and `p`, whose
+    root the split replaces though no new node stands beside `p`, has a root of its own.
     """
     graph = _elsewhere(gen_graph)
     cg, sv = graph.cg, graph.sv
+    if not joined:
+        ends = np.array([sv[name] for name in "npc"], dtype=np.uint64)
+        between = np.isin(cg.mock_edges.get_pairs(), ends).all(axis=1)
+        cg.mock_edges = cg.mock_edges[~between]
     del applied[:]
     _split(cg, sv["n"], sv["n1"])
     assert _runs(applied)[0] == "strict" and _runs(applied)[-1] == "retry"
-    tops = {name: int(cg.get_root(sv[name])) for name in ("n", "n1", "p", "c")}
-    assert len(set(tops.values())) == 4 and graph.root not in tops.values()
-    _assert_one_parent_each(cg, [sv[name] for name in tops])
+    left = {name: sv[name] for name in ("n", "n1", "p", "c")}
+    parted = [{"c", "n", "p"}, {"n1"}] if joined else [{"c"}, {"n"}, {"n1"}, {"p"}]
+    assert _objects(cg, left) == parted
+    assert graph.root not in cg.get_roots(list(left.values()))
+    _assert_one_parent_each(cg, left.values())
 
 
 @pytest.mark.timeout(180)
 def test_a_node_made_anew_takes_no_supervoxel_from_a_live_tree(gen_graph):
     """
     The replacement holds `c` and `e` alone, and no live tree but the replaced node's
-    holds `c1`: a split at `n` makes that node anew over `c1`, and `c` stays where it is.
+    holds `c1`: a split at `n` makes that node anew over `c1`, and `c` stays with `e`.
     """
     graph = _elsewhere(gen_graph)
     cg, sv = graph.cg, graph.sv
     write_cell(cg, graph.new, _CHILD, np.sort(np.array([sv["c"], sv["e"]])))
     write_cell(cg, sv["c1"], _PARENT, graph.old)
     _split(cg, sv["n"], sv["n1"])
-    assert cg.get_parent(sv["c"]) == cg.get_parent(sv["e"]) == graph.new
-    assert cg.get_parent(sv["c1"]) not in (graph.old, graph.new)
+    over = cg.get_parent(sv["c"])
+    assert over == cg.get_parent(sv["e"])
+    assert cg.get_parent(sv["c1"]) not in (graph.old, graph.new, over)
     _assert_one_parent_each(cg, sv.values())
 
 

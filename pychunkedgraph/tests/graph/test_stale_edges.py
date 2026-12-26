@@ -639,13 +639,19 @@ class TestStaleNamesReplaced:
         assert sorted(latest[4].tolist()) == sorted(expected)
 
     @pytest.mark.timeout(60)
-    def test_an_edge_between_two_objects_gives_no_name(self, gen_graph):
-        """Its ends share no node one layer above the edge's layer, nor a root."""
+    def test_an_edge_between_two_objects_gives_no_name_and_is_left_apart(
+        self, gen_graph
+    ):
+        """
+        Its ends share no node one layer above the edge's layer, nor a root. No edit cut
+        it: one makes the node at each end anew, and `a`'s holds the one once over `bz`.
+        """
         cg, sv, far, _ = _far_cut(gen_graph)
         pairs = edges([sv["a"], sv["bz"]])
         partners = np.array([far], dtype=np.uint64)
         found, lost, _, apart = stale._far_parents(cg, pairs, partners, None)
-        assert found.far.size == 0 and lost.tolist() == [far] and apart.size == 0
+        assert found.far.size == 0 and lost.tolist() == [far]
+        assert apart.tolist() == [cg.get_parent(sv["bz"])]
 
     @pytest.mark.timeout(60)
     def test_two_stale_partners_of_one_chain_are_one_partner_paired_once(
