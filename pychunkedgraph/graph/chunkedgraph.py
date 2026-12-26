@@ -1220,11 +1220,23 @@ class ChunkedGraph:
 
     def get_earliest_timestamp(self):
         """Half a second before the first edit or, with none yet, the end of the ingest."""
-        logs = self.client.read_log_entries(np.arange(100, dtype=np.uint64)).values()
-        if logs:
+        logs = attributes.OperationLogs
+        rows = self.client.read_nodes(
+            node_ids=np.arange(100, dtype=np.uint64),
+            properties=[logs.OperationTimeStamp, logs.RootID],
+        ).values()
+        if rows:
             # Of the first by time, not by number: an edit that waited for its turn is made
-            # after others that were asked later.
-            first = min(log["timestamp"] for log in logs)
+            # after others that were asked later. And by its first try, the last cell of a
+            # row: one finished after its process died logs a later time beside its own.
+            first = min(
+                (
+                    row[logs.OperationTimeStamp][-1].value
+                    if logs.OperationTimeStamp in row
+                    else row[logs.RootID][-1].timestamp
+                )
+                for row in rows
+            )
             return first - datetime.timedelta(milliseconds=500)
         # no ops: the ingest-completion boundary stamped during the root-layer build
         stamped = self.meta.custom_data.get("earliest_ts")

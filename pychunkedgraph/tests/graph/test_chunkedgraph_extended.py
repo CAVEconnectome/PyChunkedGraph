@@ -272,16 +272,18 @@ class TestTimestamps:
 
     @pytest.mark.timeout(30)
     def test_the_earliest_is_just_before_the_first_edit(self, merged):
-        """An edit asked before it that was made after it leaves that as it is."""
+        """An edit asked before it that was made after it leaves that as it is, and so does
+        another try at it, as one that finishes it after its process died."""
         cg, logs = merged.cg, attributes.OperationLogs
         ts = cg.get_earliest_timestamp()
         first = cg.client.read_log_entry(merged.operation_id)[0]
         first = first[logs.OperationTimeStamp]
         assert ts == first - timedelta(milliseconds=500)
         later = {logs.OperationTimeStamp: first + timedelta(seconds=8), logs.UserID: ""}
-        row = cg.client.mutate_row(serializers.serialize_uint64(np.uint64(0)), later)
-        cg.client.write([row])
-        assert cg.get_earliest_timestamp() == ts
+        for number in (0, merged.operation_id):
+            key = serializers.serialize_uint64(np.uint64(number))
+            cg.client.write([cg.client.mutate_row(key, later)])
+            assert cg.get_earliest_timestamp() == ts
 
     @pytest.mark.timeout(30)
     def test_with_no_edit_it_is_the_one_ingest_stamped_above_every_root(
