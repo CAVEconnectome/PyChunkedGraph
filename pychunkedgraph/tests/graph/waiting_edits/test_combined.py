@@ -11,7 +11,7 @@ from itertools import count
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph, spy
+from ...helpers import SV, _stored, build_graph, spy
 from ....graph import attributes, basetypes, serializers, waiting_edits
 from ....graph.edits import edits, unfinished
 from ....graph.edits.repair import gate
@@ -265,13 +265,9 @@ def test_one_that_fails_changes_nothing_and_its_log_row_says_why(
     asked = AskedTogether(cg, [[sv["a"], sv["b"]], [sv["b"], sv["c"]]])
     dumped, own = [], serializers.serialize_uint64(asked.combined_id)
 
-    def stored() -> dict[bytes, object]:
-        """Every row but the operation's own, and the operations' counter, whose older
-        versions the store drops when it likes."""
-        rows = cg.client.read_all_rows()
-        rows.consume_all()
-        left_out = (own, _LOGS.key)
-        return {key: row for key, row in rows.rows.items() if key not in left_out}
+    def stored() -> dict[tuple, list]:
+        """Every cell but those of the operation's own row."""
+        return {at: cells for at, cells in _stored(cg).items() if at[0] != own}
 
     def failing(*args, **named):
         raise found
@@ -290,9 +286,10 @@ def test_one_that_fails_changes_nothing_and_its_log_row_says_why(
 
 
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("first", dead_edits.SHARES)
 @pytest.mark.parametrize("tried", [False, True])
 def test_the_next_edit_finishes_one_whose_write_died_after_any_number_of_rows(
-    row, monkeypatch, tried
+    row, monkeypatch, tried, first
 ):
     """All its merges, whichever the next edit meets, also when a try at that died too."""
 
@@ -306,10 +303,10 @@ def test_the_next_edit_finishes_one_whose_write_died_after_any_number_of_rows(
             assert log[_LOGS.UserID] == f"user {number}"
 
     lease(row.cg, SHORT)
-    cg, rng, finished = row.server(), np.random.default_rng(3), 0
+    cg, rng, finished = row.server(), np.random.default_rng([3, first]), 0
     run, after = dead_edits._run, dead_edits._after
     lock, last = attributes.Concurrency.IndefiniteLock, row.ends("ef")
-    for rows in count():
+    for rows in count(first, len(dead_edits.SHARES)):
         for one, other in map(row.ends, ("ab", "bc", "cd", "de", "ef")):
             if cg.get_root(one) == cg.get_root(other):
                 cg.remove_edges("user", source_ids=one, sink_ids=other, mincut=False)
@@ -347,7 +344,7 @@ def test_the_next_edit_finishes_one_whose_write_died_after_any_number_of_rows(
             cg.undo_operation("user", asked.ids[1])
             parts = [set(part) for part in _parts(cg, row.ids)]
             assert parts == [{row.sv["a"]}, set(row.ids[1:].tolist())]
-    assert finished > 12
+    assert finished > 5
 
 
 @pytest.mark.timeout(60)

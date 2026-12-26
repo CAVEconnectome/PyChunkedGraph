@@ -18,8 +18,8 @@ from ....graph.waiting_edits.waiting import _Waiting
 from ..edits import test_random_edits as random_edits
 
 _LOGS, _LOCKS = attributes.OperationLogs, attributes.Concurrency
-#: A lock's time that no test outlasts, and one that a test can.
-LONG, SHORT = timedelta(minutes=3), timedelta(seconds=1)
+#: A lock's time that a test can outlast.
+SHORT = timedelta(seconds=1)
 
 
 class AskedTogether:
@@ -72,7 +72,6 @@ class Objects:
     def __init__(self, gen_graph, names: Sequence[str] = "abcdef") -> None:
         places = {name: SV(x=at % 8, y=at // 8) for at, name in enumerate(names)}
         self.cg, self.sv = build_graph(gen_graph, n_layers=5, supervoxels=places)
-        lease(self.cg, LONG)
         self.ids = np.array(list(self.sv.values()), dtype=basetypes.NODE_ID)
         pairs = np.column_stack([self.ids[:-1], self.ids[1:]])
         self.cg.mock_edges = Edges(*np.concatenate([pairs, pairs[:, ::-1]]).T)

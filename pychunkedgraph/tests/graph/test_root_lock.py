@@ -20,6 +20,7 @@ from ...graph.edits.locks import RootLock
 from ...graph.edits.unfinished import are_whole
 from ...graph.lineage import get_previous_root_ids, lineage_graph
 from .test_repair import _split
+from .waiting_edits.helpers import SHORT, lease
 
 #: An operation id no edit of these tests draws.
 _ANOTHER_EDIT = np.uint64(999_999)
@@ -93,12 +94,13 @@ class TestRootLock:
         """Its process stood still, between the renewal of its lock and its lock for good,
         for longer than the first holds."""
         cg, _, root_id = simple_graph
+        lease(cg, SHORT)
         kind, mine = type(cg.client), cg.id_client.create_operation_id()
         renew = kind.renew_locks
 
         def stands_still_then(self, root_ids, operation_id):
             renewed = renew(self, root_ids, operation_id)
-            time.sleep(cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds() + 0.1)
+            time.sleep(SHORT.total_seconds() + 0.1)
             assert self.lock_root(root_id, _ANOTHER_EDIT)
             if lets_go:
                 self.unlock_root(root_id, _ANOTHER_EDIT)

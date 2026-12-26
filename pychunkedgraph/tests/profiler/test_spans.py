@@ -105,9 +105,10 @@ def test_nested_wrapped_calls_nest_their_paths_and_only_coarse_ones_read_rss(sco
 
 
 def test_a_span_starts_no_thread_and_traces_no_allocation(scope):
-    timed = spans.timed(_span("x", True), threading.active_count)
-    before = threading.active_count()
-    assert timed() == before
+    timed = spans.timed(_span("x", True), threading.enumerate)
+    before = threading.enumerate()
+    # Threads an earlier test left may end meanwhile; only one started here counts.
+    assert set(timed()) <= set(before)
     assert not tracemalloc.is_tracing()
 
 

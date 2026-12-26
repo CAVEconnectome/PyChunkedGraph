@@ -27,6 +27,8 @@ collect_ignore = ["test_uncategorized.py"]
 BACKENDS_ENV = "PCG_TEST_BACKENDS"
 #: The one backend a run tests when the variable is unset: production's.
 DEFAULT_BACKEND = "bigtable"
+#: Names the part of the tests a run takes: `1/2` the first of every two.
+PART_ENV = "PCG_TEST_PART"
 
 
 def selected_harnesses(
@@ -57,6 +59,21 @@ def running_instance(name: str, instances: dict[str, object]) -> object:
     return instances[name]
 
 
+def part_of(items: list[pytest.Item], wanted: str | None) -> list[pytest.Item]:
+    """Those of `items` a run takes for `wanted`, a number of so many: one of every so
+    many in their order, so the cases of a long test go to every part alike. All when it is
+    none or empty."""
+    part, parts = map(int, (wanted or "1/1").split("/"))
+    if not 1 <= part <= parts:
+        raise pytest.UsageError(f"{PART_ENV} is no part: {wanted!r}")
+    return items[part - 1 :: parts]
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Leave the run its part of the tests, for the machines of CI to share them."""
+    items[:] = part_of(items, os.environ.get(PART_ENV))
+
+
 # Backends are discovered from KVDbClient; a new one there is tested with no change here,
 # by every run that sets `PCG_TEST_BACKENDS=all`.
 _HARNESSES = selected_harnesses(
@@ -66,7 +83,9 @@ _HARNESSES = selected_harnesses(
 
 def pytest_report_header() -> str:
     """Name the backends under test at the top of every run's output."""
-    return f"backends under test: {', '.join(_HARNESSES)} ({BACKENDS_ENV})"
+    backends = f"backends under test: {', '.join(_HARNESSES)} ({BACKENDS_ENV})"
+    part = os.environ.get(PART_ENV)
+    return f"{backends}; part {part} of the tests ({PART_ENV})" if part else backends
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -100,32 +119,46 @@ def _backend_servers():
         yield handles
 
 
+@pytest.fixture(scope="session")
+def data_folder(tmp_path_factory) -> str:
+    """The URL of a folder of the run's own, where the graphs of its tests keep every file
+    a real one keeps in a bucket, the dump of a failed edit among them."""
+    return f"file://{tmp_path_factory.mktemp('data')}"
+
+
 @pytest.fixture(scope="function", params=list(_HARNESSES))
-def gen_graph(request, _backend_servers):
+def gen_graph(request, _backend_servers, data_folder):
     name = request.param
     harness = _HARNESSES[name]
     handle = running_instance(name, _backend_servers)
 
-    def _cgraph(request, n_layers=10, atomic_chunk_bounds: np.ndarray = np.array([])):
+    def _cgraph(
+        request,
+        n_layers=10,
+        atomic_chunk_bounds: np.ndarray = np.array([]),
+        graph_id: str = "test",
+    ):
         config = {
             "data_source": {
-                "EDGES": "gs://chunked-graph/minnie65_0/edges",
-                "COMPONENTS": "gs://chunked-graph/minnie65_0/components",
-                "WATERSHED": "gs://microns-seunglab/minnie65/ws_minnie65_0",
+                "EDGES": f"{data_folder}/edges",
+                "COMPONENTS": f"{data_folder}/components",
+                "WATERSHED": f"{data_folder}/watershed",
             },
             "graph_config": {
                 "CHUNK_SIZE": [512, 512, 64],
                 "FANOUT": 2,
                 "SPATIAL_BITS": 10,
                 "ID_PREFIX": "",
-                "ROOT_LOCK_EXPIRY": timedelta(seconds=1),
+                # Longer than any edit of a test takes on a busy machine. A test of a
+                # lock that runs out gives it a short time, `lease`.
+                "ROOT_LOCK_EXPIRY": timedelta(minutes=3),
             },
             "backend_client": harness.backend_client(handle),
             "ingest_config": {},
         }
 
-        meta, _, client_info, _ = bootstrap("test", config=config)
-        graph = ChunkedGraph(graph_id="test", meta=meta, client_info=client_info)
+        meta, _, client_info, _ = bootstrap(graph_id, config=config)
+        graph = ChunkedGraph(graph_id=graph_id, meta=meta, client_info=client_info)
         graph.mock_edges = Edges([], [])
         graph.meta._ws_cv = CloudVolumeMock()
         graph.meta._ws_info_d = mock_ws_info()

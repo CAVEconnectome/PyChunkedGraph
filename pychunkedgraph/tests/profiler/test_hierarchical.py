@@ -47,23 +47,23 @@ class TestLightweight:
         # configured) a bare profile() block is timing-only — no sampler thread
         # per call. A per-fragment thread would corrupt the stage timings.
         prof = HierarchicalProfiler(enabled=True, with_memory=False, with_rss=False)
-        base = threading.active_count()
-        seen = []
+        # Threads an earlier test left may end meanwhile; only one started here counts.
+        before, seen = set(threading.enumerate()), set()
         for name in ("decode", "transform", "merge", "encode"):
             with prof.profile(name):
-                seen.append(threading.active_count())
+                seen.update(threading.enumerate())
         with prof.profile("stitch", sampled_rss=True):
-            seen.append(threading.active_count())
-        assert all(c == base for c in seen), (seen, base)
+            seen.update(threading.enumerate())
+        assert seen <= before
 
     def test_sampled_rss_is_threadless(self):
         prof = HierarchicalProfiler(enabled=True, with_rss=False)
         rss = iter([100, 700])
         with mock.patch.object(prof, "sample_rss", lambda: next(rss)):
-            base = threading.active_count()
+            before = set(threading.enumerate())
             with prof.profile("s", sampled_rss=True):
-                during = threading.active_count()
-        assert during == base
+                during = set(threading.enumerate())
+        assert during <= before
         b = prof.blocks[0]
         assert b.rss_start_bytes == 100 and b.rss_peak_bytes == 700
 
