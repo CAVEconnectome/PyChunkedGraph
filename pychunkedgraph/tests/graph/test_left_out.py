@@ -46,9 +46,10 @@ _PLACES = {
 
 def _left_out(gen_graph, layer: int) -> SimpleNamespace:
     """
-    One object, whose edge at `layer` between `a` and `b` an edit left out: `a`'s node was
-    made anew without it, and `b`'s holds the one before, or at layer 3 the one then over
-    it. Only `m` and `n` join the halves now, above the two nodes that should be one:
+    One object, whose edge at `layer` between `a` and `b` an edit left out, which its log
+    row does not say: `a`'s node was made anew without it, and `b`'s holds the one before,
+    or at layer 3 the one then over it. Only `m` and `n` join the halves now, above the
+    two nodes that should be one:
 
         x=2     x=3            x=4
         a ───── c ──────────── m     z, an object of its own
@@ -64,7 +65,9 @@ def _left_out(gen_graph, layer: int) -> SimpleNamespace:
     )
     old = cg.get_parent(sv["a"]) if layer == 2 else above(cg, sv["a"])
     assert cg.get_chunk_layer(old) == layer
-    cg.remove_edges("user", atomic_edges=[(sv["a"], sv["b"])], mincut=False)
+    made = cg.remove_edges("user", atomic_edges=[(sv["a"], sv["b"])], mincut=False)
+    unsaid = edges([sv["m"], sv["z"]])
+    write_cell(cg, made.operation_id, attributes.OperationLogs.RemovedEdge, unsaid)
     b = cg.get_parent(sv["b"])
     held = [*partners(cg, b, layer), old]
     write_cell(cg, b, _CX[layer], edges(*[[b, one] for one in held]))
@@ -87,8 +90,8 @@ def test_a_split_keeps_an_edge_only_the_node_across_holds(
     """
     `a` is cut from `c`, all its node holds: it stays with `b`, under one node, and the
     object is whole. With `damaged`, `c`'s node holds a false edge too, so the first run
-    fails before it asks, and the repair, which reads nothing of `b`'s, asks as it makes
-    `a`'s node anew.
+    fails before it asks, and the first repaired run gives the edge back to both ends,
+    which the next one finds under two parents.
     """
     graph = _left_out(gen_graph, layer)
     cg, sv = graph.cg, graph.sv
@@ -103,6 +106,36 @@ def test_a_split_keeps_an_edge_only_the_node_across_holds(
     a, b = cg.get_parent(sv["a"]), cg.get_parent(sv["b"])
     assert partners(cg, a, layer) == [b] and a in partners(cg, b, layer)
     assert _under_one(cg, sv["a"], sv["b"], layer)
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+def test_an_edge_held_by_a_node_a_repair_takes_a_child_from_is_kept(gen_graph):
+    """
+    `b`'s node has lost its edge to `a`, and `a`'s holds it by a layer 3 node alone, that
+    over `d` of another object, which lists `b`'s node too. A repair takes `b`'s node from
+    its list, and the edge is held still, by what that node was made over:
+
+        x=0     x=1     x=2     x=3
+        f ───── b ───── a       z, an object of its own
+        e ───── d, another
+    """
+    supervoxels = {"f": SV(), "b": SV(x=1), "a": SV(x=2), "z": SV(x=3)}
+    supervoxels |= {"e": SV(seg=1), "d": SV(x=1, seg=1)}
+    pairs = [("f", "b"), ("b", "a"), ("e", "d")]
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=4,
+        supervoxels=supervoxels,
+        edges=[(*pair, 0.5) for pair in pairs],
+    )
+    a, b, listing = cg.get_parent(sv["a"]), cg.get_parent(sv["b"]), above(cg, sv["d"])
+    write_cell(cg, a, _CX[3], edges([a, listing]))
+    write_cell(cg, b, _CX[3], edges())
+    listed = np.append(cg.get_children(listing), b).astype(np.uint64)
+    write_cell(cg, listing, attributes.Hierarchy.Child, listed)
+    cg.add_edges("user", [sv["a"], sv["z"]], affinities=[0.3])
+    assert _objects(cg, sv) == [{"a", "b", "f", "z"}, {"d", "e"}]
     _assert_one_parent_each(cg, sv.values())
 
 

@@ -819,7 +819,7 @@ class CreateParentNodes:
         self._opid = operation_id
         self._time_stamp = time_stamp
         self._last_ts = parent_ts
-        self._evidence = Evidence(cg, parent_ts, self._removed)
+        self._evidence = Evidence(cg, parent_ts, self._removed, repaired)
         # Begins the gate's work beside the build, and what it began: nothing in stitch
         # mode, which no gate judges.
         self._ahead, self._begun = None if stitch_mode else ahead, None
@@ -1417,7 +1417,28 @@ class CreateParentNodes:
     def former_roots(self) -> np.ndarray:
         """The roots the new roots replace, each once."""
         new_roots = self._new_ids_d[self.cg.meta.layer_count]
-        return np.unique(flip_ids(self._new_old_id_d, new_roots))
+        if self._held is None:
+            return np.unique(flip_ids(self._new_old_id_d, new_roots))
+        formers = self._formers(new_roots).values()
+        return np.unique(np.concatenate([types.empty_1d, *formers]))
+
+    def _formers(self, new_roots: Iterable[int]) -> dict[int, np.ndarray]:
+        """
+        By each new root of a repair, the roots it replaces: each that listed a node now
+        under it, or a supervoxel of one the repair replaces. An old root whose children
+        another took has no node of its own among the new ones.
+        """
+        nodes, were = np.asarray(self._held, dtype=basetypes.NODE_ID).reshape(-1, 2).T
+        ended = self._stale_partners.replaces(were)
+        nodes, were = nodes[ended], were[ended]
+        gone = self._stale_partners.replaces(nodes)
+        lists = self.cg.get_children(np.unique(nodes[gone]))
+        svs, over = flat([lists[node] for node in nodes[gone]], were[gone])
+        now = np.concatenate([nodes[~gone], svs]).astype(basetypes.NODE_ID)
+        tops = self.cg.get_roots(now, time_stamp=self._last_ts)
+        rows = np.column_stack([tops, np.concatenate([were[~gone], over])])
+        rows = np.unique(rows, axis=0).astype(basetypes.NODE_ID)
+        return {int(root): rows[rows[:, 0] == root, 1] for root in new_roots}
 
     def facts(self, new_roots: Iterable[int]) -> EditFacts:
         """
@@ -1464,10 +1485,7 @@ class CreateParentNodes:
         nodes, and each of those lists the new roots made from it, marked repaired; a
         repair may make several roots of several.
         """
-        formers = {
-            int(root): np.unique(flip_ids(self._new_old_id_d, [root]))
-            for root in new_roots
-        }
+        formers = self._formers(new_roots)
         repaired = attributes.Hierarchy.IntegrityStates.REPAIRED
         return self._lineage(formers, integrity_cell(repaired))
 

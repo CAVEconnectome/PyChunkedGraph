@@ -33,6 +33,7 @@ from ...graph.exceptions import LockingError
 from .test_repair import _failure_text, _false_name, _flags, _named
 from .test_repair import _over_a_gap, _retried
 from .test_repair import _split, _stored_cells, _two_objects
+from .test_repair import cut_and_whole
 from .test_stale_edges import _far_cut, _row_of_chunks
 
 _CX = attributes.Connectivity.CrossChunkEdge
@@ -153,10 +154,10 @@ def _marks(monkeypatch) -> list[state.States]:
 @pytest.fixture
 def unproved(monkeypatch) -> None:
     """
-    Every proof undecided, `_far_ends` giving one batch, None, so a repair run mends
-    nothing.
+    Every proof undecided, so a repair run mends nothing.
     """
-    monkeypatch.setattr(proof, "_far_ends", lambda *_: iter([None]))
+    undecided = lambda cg, asked, *_: np.zeros(len(asked), dtype=bool)
+    monkeypatch.setattr(proof, "_none_joined", undecided)
 
 
 def _listed(cg, listing_parent: int, node: int) -> None:
@@ -507,15 +508,14 @@ def test_a_partner_the_edit_made_is_read_as_the_edit_leaves_it(gen_graph, monkey
     def spied(graph, tree, writes, evidence):
         new = cache.new_nodes(graph)
         made.extend(new[graph.get_chunk_layers(new) == 3].tolist())
-        partners = np.array(made, dtype=np.uint64)
         for node in (joined, apart):
-            unjoined = proof._unjoined(graph, node, partners, evidence.time_stamp)
-            proved.append(unjoined.tolist())
+            asked = [[node, partner] for partner in made]
+            proved.extend(proof._unjoined(graph, asked, evidence.time_stamp).tolist())
         return rule(graph, tree, writes, evidence)
 
     monkeypatch.setattr(check, "no_supervoxel_edge", spied)
     _split(cg, sv["b"], sv["b1"])
-    assert len(made) == 1 and proved == [[], made]
+    assert len(made) == 1 and proved == [False, True]
 
 
 @pytest.mark.timeout(120)
@@ -526,22 +526,20 @@ def test_the_proof_reads_the_pairs_the_open_edit_adds(gen_graph, monkeypatch):
     pair stated it proves the other apart.
     """
     cg, sv = _two_objects(gen_graph)
-    partner, proved, bare, rule = [], [], [], check.no_supervoxel_edge
+    proved, rule = [], check.no_supervoxel_edge
 
     def spied(graph, tree, writes, evidence):
         new = cache.new_nodes(graph)
-        one, other = new[graph.get_chunk_layers(new) == 2]
-        partner.append(int(other))
-        others, at = np.array([other], dtype=np.uint64), evidence.time_stamp
-        proved.extend(proof._unjoined(graph, one, others, at).tolist())
+        asked, at = [new[graph.get_chunk_layers(new) == 2]], evidence.time_stamp
+        proved.extend(proof._unjoined(graph, asked, at).tolist())
         with monkeypatch.context() as unstated:
             unstated.setattr(proof, "added_pairs", lambda graph: types.empty_2d)
-            bare.extend(proof._unjoined(graph, one, others, at).tolist())
+            proved.extend(proof._unjoined(graph, asked, at).tolist())
         return rule(graph, tree, writes, evidence)
 
     monkeypatch.setattr(check, "no_supervoxel_edge", spied)
     cg.add_edges("user", [sv["q"], sv["v"]], affinities=[0.3])
-    assert len(partner) == 1 and proved == [] and bare == partner
+    assert proved == [False, True]
 
 
 @pytest.mark.timeout(120)
@@ -1526,6 +1524,28 @@ def test_a_partner_s_level_2_name_no_supervoxel_edge_leads_to_is_a_finding(
         _split(cg, kept, cut)
     found = Finding(Damage.NO_SUPERVOXEL_EDGE, 2, [partner, held[0]])
     assert found in met.findings
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("made", [False, True])
+def test_a_cut_pair_a_node_holds_is_a_finding_where_a_repair_made_the_node(
+    cut_and_whole, monkeypatch, made
+):
+    """
+    `a` and `b` were cut in an object that stayed whole, and a split of `a1` from `a` gave
+    the node it made the pair back. In a repair a node the edit keeps goes by the parents
+    over its pairs too, and one it makes by their history alone.
+    """
+    cg, sv = cut_and_whole
+    _split(cg, sv["a"], sv["a1"])
+    a, b = cg.get_parents([sv["a"], sv["b"]])
+    new = np.array([a] if made else [], dtype=np.uint64)
+    monkeypatch.setattr(check, "new_nodes", lambda cg: new)
+    tree = check.read_tree(cg, [cg.get_root(a)], _path(cg, sv["a"]))
+    writes = SimpleNamespace(cx_cells=np.array([[a, 2]], dtype=np.uint64))
+    evidence = proof.Evidence(cg, None, types.empty_2d, repaired=True)
+    found = [Finding(Damage.NO_SUPERVOXEL_EDGE, 2, [a, b])] if made else []
+    assert check.no_supervoxel_edge(cg, tree, writes, evidence) == found
 
 
 @pytest.mark.timeout(120)

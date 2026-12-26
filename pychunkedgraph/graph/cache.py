@@ -11,7 +11,7 @@ them, a `stored=True` one included, but for one of a time before theirs, which s
 answers as it was, and no row carries them. Nothing outside this module
 reads or writes that state. An edit keeps one thing that is not hierarchy, `gate_s`, how
 long its gate took, which `add_gate_time` adds to and the edit's opener reads; a request
-keeps the reader of the edge files it has fetched, `edge_files`.
+keeps the reader of the edge files it has fetched, `edge_files`, and `worked_out`.
 
 An edit's new nodes carry placeholder IDs, `take`n from the maker of new IDs its caller
 hands its scope, `edits/ids.py`'s `IdMaker`, until a writing `finish` makes them real and
@@ -300,6 +300,35 @@ def _open_edit(cg) -> _Edit:
         raise RuntimeError("no edit is open on this graph object") from None
 
 
+class _RequestClient(read_scope.CachedClient):
+    """A request's read cache of rows, and beside them what was worked out from them. That
+    goes with any row: every call that can change one, or drops one, empties it."""
+
+    def __init__(self, client) -> None:
+        super().__init__(client)
+        self.worked_out = {}
+        # Its own attributes are the client's calls that read rows, or can change one.
+        for name, call in list(vars(self).items()):
+            if callable(call) and not name.startswith(("_", "read_")):
+                setattr(self, name, self._emptying(call))
+
+    def _emptying(self, call):
+        @wraps(call)
+        def empty_then_call(*args, **kwargs):
+            self.worked_out.clear()
+            return call(*args, **kwargs)
+
+        return empty_then_call
+
+    def close(self) -> None:
+        self.worked_out.clear()
+        super().close()
+
+    def forget(self, node_ids) -> None:
+        self.worked_out.clear()
+        super().forget(node_ids)
+
+
 @contextmanager
 def request_scope(cg):
     """One read cache over `cg`'s storage rows and one of its edge files, from entry to
@@ -316,7 +345,7 @@ def request_scope(cg):
     if isinstance(client, read_scope.CachedClient):
         yield
         return
-    cached = read_scope.CachedClient(client)
+    cached = _RequestClient(client)
     # Set on `cg` alone: another graph object sharing the client keeps its own.
     cg.client = cached
     vars(cg)[_FILES] = None
@@ -593,6 +622,13 @@ def edge_files(cg, make):
     if kept[_FILES] is None:
         kept[_FILES] = make()
     return kept[_FILES]
+
+
+def worked_out(cg) -> dict[object, object]:
+    """What the request open on `cg` has worked out from stored rows alone, by a key of
+    whoever did, for the next time it is asked: kept until one of its rows is written or
+    dropped. One of the caller's own with no request open."""
+    return getattr(cg.client, "worked_out", {})
 
 
 def add_gate_time(cg, seconds: float) -> None:

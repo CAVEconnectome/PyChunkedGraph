@@ -1,6 +1,6 @@
 # Repairing a damaged tree
 
-[What is this](#what-is-this) · [Which words mean what](#which-words-mean-what) · [What does the gate check](#what-does-the-gate-check) · [Why must the gate be fast](#why-must-the-gate-be-fast) · [What can the gate still miss](#what-can-the-gate-still-miss) · [When does repair run](#when-does-repair-run) · [What does repair rest on](#what-does-repair-rest-on) · [Which cases are repaired](#which-cases-are-repaired) · [What is never repaired](#what-is-never-repaired) · [What does a root's flag say](#what-does-a-roots-flag-say) · [What does the log row say](#what-does-the-log-row-say) · [How long do they take](#how-long-do-they-take) · [What does turning them off do](#what-does-turning-them-off-do) · [Where are the details](#where-are-the-details)
+[What is this](#what-is-this) · [Which words mean what](#which-words-mean-what) · [What always holds](#what-always-holds) · [What does the gate check](#what-does-the-gate-check) · [Why must the gate be fast](#why-must-the-gate-be-fast) · [What can the gate still miss](#what-can-the-gate-still-miss) · [When does repair run](#when-does-repair-run) · [What does repair rest on](#what-does-repair-rest-on) · [Which cases are repaired](#which-cases-are-repaired) · [What is never repaired](#what-is-never-repaired) · [What does a root's flag say](#what-does-a-roots-flag-say) · [What does the log row say](#what-does-the-log-row-say) · [How long do they take](#how-long-do-they-take) · [What does turning them off do](#what-does-turning-them-off-do) · [Where are the details](#where-are-the-details)
 
 ### What is this
 - An edit can meet a tree that was damaged before it: a link in the hierarchy that should not be there, or one that is missing.
@@ -23,10 +23,22 @@
 | removed edges | the supervoxel pairs a split cuts |
 | stale node | a node an earlier edit replaced, as `get_stale_nodes` finds it; a cx edge or child list may still name it until a later edit resolves it |
 | stored parent | the node a node's own `Parent` cell holds |
-| active pair | a supervoxel pair whose two ends share the node one layer above the pair's layer, as `active_pairs` reads it |
+| active pair | a supervoxel pair whose two ends share the node one layer above the pair's layer, as `active_pairs` reads it; what joins an object, wherever its parents are right |
+| true pair | what joins an object where its parents can be wrong, as `still_edges` reads it: a supervoxel pair the ingest or a merge joined and no edit was asked to cut since, which the level 2 node over one of its ends holds in its cx edges yet |
 | roots involved | the roots the edit locked, and the live root each finding's node climbs to, until no new root appears |
 | sure finding | a finding that two stored rows contradicting each other, or a proof over supervoxel edges, makes certain |
 | damaged node | a node of a sure finding inside the trees judged, which the retry replaces at its own layer |
+
+### What always holds
+| what always holds | why | kept by |
+|---|---|---|
+| what one object is, is told by the supervoxel pairs the ingest and merges joined and no edit was asked to cut since, never by the parents over them | a parent is what damage gets wrong, and nothing stored says which of two that contradict each other is the wrong one | `still_edges` in `history.py` |
+| a repair acts on what stored rows or a proof make certain, and anything less ends the edit | a guess would add damage nobody sees | `sort_findings` in `judging.py` |
+| each object keeps every part it had, but for what the edit was asked: no part stands alone after a repair, and none is left in another object | a tree can be sound and still hold the wrong parts | `_parted` in `rejoin.py`, and `false_joins` in `check.py` |
+| a repair mends along the edit's own path alone | the edit pays for what it changes, and the next edit elsewhere finds the rest | `judge_involved` in `judging.py` |
+| a repair writes over no tree it does not hold locked | another edit may be writing it | `GraphEditOperation._rerun` in `../../operation.py` |
+| the gate asks nothing that no edit could get wrong | every check costs every edit | `check.py` and `writes.py` |
+| an edit that meets no damage writes what it would without any of this | most edits meet none | its first run repairs nothing |
 
 ### What does the gate check
 - Every edit but one in stitch mode passes a gate after its rebuild and before anything is written.
@@ -40,7 +52,7 @@
   - the former roots the lineage is written from are exactly the old roots the old IDs climb to;
   - a new ID's cx edges that `run` writes name no old ID, a new level 2 ID's included, and a partner's name an old ID only beside a new ID.
 - In a retry those checks read storage as the repair corrected it, so they count a child the repair keeps with its live listing parent as that parent's, and owe a child it drops to no node that drops it.
-- A retry passes one more check: no level 2 node a replaced tree held is left in no live tree.
+- A retry passes two more checks: no level 2 node a replaced tree held is left in no live tree, and true pairs hold together the children of each node it made.
 - A failure of either check sends the edit to the repair below. A finding of the checks of the rows judges that run's own result, so no repair acts on it: the stored nodes it holds lead the judging to the damage behind it.
 
 ### Why must the gate be fast
@@ -52,7 +64,8 @@
 ### What can the gate still miss
 - Anything outside one edit's own rows: stitch mode, objects no edit touches, and cells written outside the edit's rows.
 - A fault of the level 2 rebuild, which runs before `run`, in a cell `run` leaves as the rebuild wrote it; but a cx edge of a new level 2 node with no supervoxel edge behind it, which the rebuild itself refuses.
-- Facts storage never records: a cell's history.
+- A false cx edge between two nodes a plain edit keeps under one new parent: only a retry proves what holds those together.
+- Facts storage never records: which edit wrote a cell.
 - A partner's cx edges, which it checks less closely than a new ID's.
 - A plain edit that leaves a level 2 node in no live tree: that check reads only a retry's record.
 - The edge files, which every check takes as true.
@@ -76,17 +89,20 @@
   - a parent lists a node whose own parent cell holds another, or two parents list one node;
   - a child sits at or above its parent's layer, or outside its chunk;
   - a tree lists a level 2 node an edit has replaced;
-  - a cx edge's two ends share no node one layer above its layer, so no active pair stands under it;
+  - a cx edge's two ends share no node one layer above its layer, so the edge or a parent over it is wrong;
   - a level 2 node's cx edge leads to a partner none of its own active supervoxel edges reaches.
 - A cross chunk (cx) edge between two nodes stands for a supervoxel edge between the two parts of the object under them.
 - When no supervoxel edge at all joins the two parts, the cx edge stands for nothing: the proof repair needs for a stale partner nothing replaces.
 - A parent whose children's cx edges split them into groups is repaired only when no supervoxel edge joins any group to the rest.
   - One whose children are a single group once two nodes over the children of one are put together, and a replaced branch is dropped, is no finding: what parts them is, the cx edge, the child the two share or the replaced node.
 - When any supervoxel edge joins them, or a read settles nothing, the finding is not sure and the edit fails with no repair.
-- A cx edge is taken for true against the parents over its two ends when both hold it, or one of them by a replaced node, a supervoxel edge stands behind it, and both ends are in one object.
-  - An edit that cuts a pair replaces the level 2 node at each of its ends, so two nodes that still hold each other were not cut apart.
-  - For the same reason a node that still holds a replaced one was cut from none of what that one held, whatever the parents say, or the cells of the nodes now in its place.
-  - What that one held is what held the node back in its time, one of the two by a level 2 node: a node above level 2 also lies over nodes that only touch it.
+- What belongs together is told by true pairs, never by the parents over their ends: a parent is what damage gets wrong, and which of two contradicting ones is the wrong one no row says.
+  - The last word on a pair says whether it is an edge: the ingest's or a merge's, which joined it, or that of a split or an undo asked to cut it. Each is read where that one wrote it, in its cells or in the operation log, so no later damage changes it.
+  - What a split gives a node it makes anew is no word: it gives each pair that reads active, by parents that can be wrong.
+  - One end is enough to hold a pair, by the level 2 node over the other, one replaced since or a node above: a fault can lose the other half.
+  - A pair both ends lost is not put back, as nothing says whether a fault lost it or a repair took it out.
+  - When no record tells what an edit that changed a pair was asked, a cut and a loss look the same, and the edit fails with no repair.
+- So a cx edge a true pair stands behind puts its two ends under one parent, in one object or in two: an old merge or split took a part of one object into another, and no one asked for it.
 - Supervoxel edges are counted from the edge files, from earlier merges, and from the edit itself.
 - A proof reads the edge files only where the two parts touch: an edge in an edge file always joins neighbouring chunks.
 - Edges that earlier merges added can join parts far apart, so those are read for the whole part.
@@ -96,13 +112,14 @@
 ### Which cases are repaired
 | case | what the edit meets | what repair does |
 |---|---|---|
-| a false cx edge | a cx edge to a node in another tree, to one its tree keeps under another node, to one another parent keeps, or that no active supervoxel edge backs | replaces each node the finding names; their new cx edges stand on active pairs alone |
+| a false cx edge | a cx edge to a node in another tree, to one its tree keeps under another node, to one another parent keeps, or that no active supervoxel edge backs | replaces each node the finding names; their new cx edges stand on true pairs alone |
 | a stale partner nothing replaces | a cx edge to a node an edit replaced, with no successor, and no supervoxel edge joins the two | the same, once proved |
-| a false cx edge the far side does not hold | the edit makes the node at the edge's far end anew, and that node is given an edge none of its own children holds | replaces the lowest node the edge stands on: at level 2 once no active supervoxel edge of its leads there, above once no supervoxel edge joins the two sides |
+| a false cx edge the far side does not hold | the edit makes the node at the edge's far end anew, and that node is given an edge none of its own children holds | replaces the lowest node the edge stands on: at level 2 once no supervoxel edge of its leads there, above once no true pair joins the two sides |
+| a false cx edge between two nodes the edit keeps | the two are children of one node the repair made, and nothing else joins them | the same: each comes out under a parent of its own |
 | a stale level 2 node | a tree still lists a level 2 node an edit replaced, beside those now over its supervoxels; a split between points works its cut out past it | drops it, with any node above it left with no child, when live trees hold all its supervoxels under other nodes; else replaces it over those no live tree holds |
-| two nodes over the children of one | an edit made a node over some of another's children and left the other in the tree, so a true cx edge joins children two parents hold | the one with more children takes the other's, and so do the nodes the two hang from, up to the root, a lower parent taking the child of a higher; the emptied one is dropped, and a cx edge holding it is resolved as one to any replaced node |
+| two nodes over the children of one | an edit made a node over some of another's children and left the other in its tree, or gave some of them to another object, so a true cx edge joins children two parents hold | the one with more children takes the other's, and so do the nodes the two hang from, up to the root, a lower parent taking the child of a higher; the emptied one is dropped, and a cx edge holding it is resolved as one to any replaced node |
 | an edge an earlier edit left out | a level 2 node the edit makes anew lost an edge that the node across still holds, by the node it took the place of | the parents over the two ends are put together as above, and both ends hold the edge again |
-| a child two parents list | a node a parent lists while its own parent cell holds another | when its stored parent sits under a live root, the listing parent is replaced without it; otherwise it stays with its one live listing parent |
+| a child two parents list | a node a parent lists while its own parent cell holds another | a true cx edge says whose it is, as above; with none, when its stored parent sits under a live root, the listing parent is replaced without it; otherwise it stays with its one live listing parent |
 | a sibling another parent keeps | the edit's grouping meets a child of an old ID that another parent holds | as a child two parents list |
 | a misplaced child | a child at or above its parent's layer, or outside its chunk | each node listing it is replaced without it |
 | a parent whose children fall apart | a parent whose children's cx edges make several groups, no supervoxel edge joining them | its children are replaced in its place, and the rebuild regroups them |
@@ -110,10 +127,12 @@
 - Each damaged level 2 node gets a new ID over its supervoxels. A damaged node above gives way to the new nodes its cx edges group the children it keeps into, as the edit's own old nodes do.
   - A new node over kept children alone has no new level 2 node under it, so the edit's `new_lvl2_ids` also holds one it kept there: the mesh worker climbs from that list alone.
 - The edit's own rebuild rebuilds only the damaged nodes and their ancestors; every other node keeps its ID.
-- A new level 2 node's cx edges come from its supervoxels' active pairs and the edit's added ones, less those it cuts, so a pair an earlier split cut stays cut.
+- A new level 2 node's cx edges come from its supervoxels' true pairs and the edit's added ones, less those it cuts, so a pair an earlier split cut stays cut.
+  - A node the repair keeps goes on holding what it held. That can be a pair cut in an object that stayed whole, whose ends share their parents still, as after any edit; it holds no two parts of a new node together.
+  - One whose other end is in no live object joins nothing: that end's own cells keep it for the edit that finds where it belongs.
 - A node left with no child is dropped from each node listing it.
 - A repaired split cuts its pairs and asks no more, as any split does: its object stays whole while other edges join the two sides.
-- A repair may make several roots of several, and the lineage holds each new root's former roots.
+- A repair may make several roots of several, or one of several, and the lineage holds each new root's former roots: those that listed what is under it now.
   - A repaired merge gives its own object's root first, since a viewer shows the first alone.
 
 ### What is never repaired

@@ -20,8 +20,9 @@ from ...graph import attributes, get_valid_timestamp, operation
 from ...graph.edits import cutting, err_dump
 from ...graph import serializers
 from ...graph.edges import Edges, stale
+from ...graph.edges.utils import active_pairs
 from ...graph.exceptions import ListedTwice, LockingError
-from ...graph.edits.repair import check, proof
+from ...graph.edits.repair import check, proof, rebuild
 from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.records import Damage, Finding, Repair
 from ...graph.edits.repair import state
@@ -727,9 +728,9 @@ def test_only_the_slab_of_a_side_is_read_for_edge_files(gen_graph, monkeypatch):
     cg, sv = _over_a_gap(gen_graph, wide="name")
     side = np.array([above(cg, sv["c"])], dtype=np.uint64)
     other = np.array([above(cg, sv["a"]), above(cg, sv["d"])], dtype=np.uint64)
-    unspied = proof._apart(cg, side, other, None)
+    unspied = proof._apart(cg, [(side, other)], None).tolist()
     asked = _asked(monkeypatch)
-    assert proof._apart(cg, side, other, None) == unspied
+    assert proof._apart(cg, [(side, other)], None).tolist() == unspied
     assert asked == [[int(cg.get_parent(sv["c"]))]]
 
 
@@ -743,7 +744,7 @@ def test_sides_that_touch_nowhere_are_apart_with_no_edge_file_read(
     """
     cg, sv = _over_a_gap(gen_graph, wide="node")
     asked = _asked(monkeypatch)
-    assert proof._apart(cg, *_level2(cg, sv["a0"], sv["c"]), None)
+    assert proof._apart(cg, [_level2(cg, sv["a0"], sv["c"])], None).tolist() == [True]
     assert asked == []
 
 
@@ -764,9 +765,10 @@ def test_a_merge_across_chunks_two_apart_joins_its_sides_from_then_on(
         made = _level2(cg, sv["a0"], sv["c"])
         assert made[1][0] != sides[1][0]
         created = cg.get_node_timestamps(made[1], return_numpy=False)[0]
-        assert proof._apart(cg, *sides, created - timedelta(milliseconds=1))
+        earlier = created - timedelta(milliseconds=1)
+        assert proof._apart(cg, [sides], earlier).tolist() == [True]
         sides = made
-    assert proof._apart(cg, *sides, None) == (not merged)
+    assert proof._apart(cg, [sides], None).tolist() == [not merged]
 
 
 @pytest.mark.timeout(120)
@@ -781,7 +783,8 @@ def test_a_pair_the_open_edit_adds_across_chunks_two_apart_joins(
     cg, sv = _over_a_gap(gen_graph, wide="node")
     pairs = edges([sv["a0"], sv["c"]]) if stated else edges()
     monkeypatch.setattr(proof, "added_pairs", lambda graph: pairs)
-    assert proof._apart(cg, *_level2(cg, sv["a0"], sv["c"]), None) == (not stated)
+    sides = _level2(cg, sv["a0"], sv["c"])
+    assert proof._apart(cg, [sides], None).tolist() == [not stated]
 
 
 @pytest.mark.timeout(180)
@@ -803,7 +806,9 @@ def test_beyond_the_slab_only_nodes_in_a_chunk_edits_touched_are_read(
 
 
 @pytest.mark.timeout(180)
-def test_the_far_ends_under_the_other_side_are_those_of_the_whole_side(gen_graph):
+def test_the_far_ends_under_the_other_side_are_those_of_the_whole_side(
+    gen_graph, monkeypatch
+):
     """
     A merge of `a0` to `c` by a fake edge: of the level 2 nodes of `a0` and of `a` before
     it, read against that of `c` then, the far ends under `c`'s node just before the
@@ -816,11 +821,15 @@ def test_the_far_ends_under_the_other_side_are_those_of_the_whole_side(gen_graph
     (made,) = _level2(cg, sv["c"])
     created = cg.get_node_timestamps(made, return_numpy=False)[0]
     before = created - timedelta(milliseconds=1)
-    read = proof._edge_pairs(cg, side, None)
-    whole = np.concatenate([pairs[:, 1] for pairs in read.values()])
-    batches = np.concatenate([edges()[:, 0], *proof._far_ends(cg, side, other, None)])
+    pairs, asked = proof._edge_pairs(cg, side, None), _asked(monkeypatch)
+    # `c` lies under another node now, so no edge ends the read.
+    assert proof._none_joined(cg, [proof._Sides(side, other, other)], None).all()
+    read, whole = (
+        np.concatenate([pairs[node][:, 1] for node in nodes])
+        for nodes in (sum(asked, []), side.tolist())
+    )
     under = []
-    for far in (batches, whole):
+    for far in (read, whole):
         under.append(set(far[stale._joined(cg, far, other, before) != 0].tolist()))
     assert under[0] == under[1] == {int(sv["c"])}
 
@@ -841,7 +850,7 @@ def test_a_proof_stops_at_its_first_batch_with_a_joining_edge(
     side = np.array([far, near], dtype=np.uint64)
     other = np.concatenate(_level2(cg, sv["s"], sv["w"] if joined else sv["m"]))
     asked = _asked(monkeypatch)
-    assert proof._apart(cg, side, other, None) == (not joined)
+    assert proof._apart(cg, [(side, other)], None).tolist() == [not joined]
     assert asked == ([[int(near)]] if joined else [[int(near)], [int(far)]])
 
 
@@ -857,7 +866,7 @@ def test_each_batch_after_the_first_reads_twice_as_many_chunks(gen_graph, monkey
     left, near, right = (int(cg.get_parent(sv[name])) for name in ("q", "r", "s"))
     side = np.array([left, near, right], dtype=np.uint64)
     (other,) = _level2(cg, sv["w"])
-    batches = [batch.tolist() for batch in proof._batches(cg, side, other, None)]
+    batches = [batch.tolist() for batch in proof._batches(cg, side, other)]
     assert batches == [[near], [left, right]]
 
 
@@ -899,9 +908,46 @@ def test_the_shared_read_of_a_node_s_side_stops_once_each_partner_is_joined(
     monkeypatch.setattr(proof, "_FIRST_BATCH", 1)
     node, partner = (int(above(cg, sv[name])) for name in ("n0", "p0"))
     asked = _asked(monkeypatch)
-    false = proof._unjoined(cg, node, np.array([partner], dtype=np.uint64), None)
-    assert false.tolist() == ([] if joined else [partner])
+    assert proof._unjoined(cg, [[node, partner]], None).tolist() == [not joined]
     assert len(asked) == (1 if joined else 2)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("cut", [(), ("p0", "n0"), ("p1", "n1")])
+def test_an_edge_no_edit_touched_is_met_with_no_edge_file_read(
+    gen_graph, monkeypatch, cut
+):
+    """
+    The two layer 3 nodes, joined by `p0`-`n0` and by `p1`-`n1`, as ingest left them: a
+    true pair stands behind their edge, and no edge file is read to tell. With one pair
+    cut the other stands behind it still. With both cut none does, though every cell holds
+    what it held before.
+    """
+    cg, sv = _side_by_side(gen_graph, True)
+    held = {name: partners(cg, cg.get_parent(sv[name]), 3) for name in sv}
+    asked = _asked(monkeypatch)
+
+    def told() -> list[bool]:
+        del asked[:]
+        node, partner = (above(cg, sv[name]) for name in ("p0", "n0"))
+        return proof.backed(
+            cg, np.array([[node, 3, partner]], np.uint64), None
+        ).tolist()
+
+    assert told() == [True] and asked == []
+    if not cut:
+        return
+    left = {"p0": "p1", "n0": "n1", "p1": "p0", "n1": "n0"}
+    cg.remove_edges("user", atomic_edges=[[sv[one] for one in cut]], mincut=False)
+    assert told() == [True]
+    others = [sv[left[one]] for one in cut]
+    cg.remove_edges("user", atomic_edges=[others], mincut=False)
+    for name, over in (("p0", "n0"), ("p1", "n1"), ("n0", "p0"), ("n1", "p1")):
+        node, other = cg.get_parent(sv[name]), cg.get_parent(sv[over])
+        assert held[name] and not partners(cg, node, 3)
+        column = attributes.Connectivity.CrossChunkEdge[3]
+        write_cell(cg, node, column, edges([node, other]))
+    assert told() == [False] and asked
 
 
 @pytest.mark.timeout(120)
@@ -916,26 +962,22 @@ def test_on_a_tie_the_node_side_is_read_and_the_partner_judged(
     cg, sv = _over_a_gap(gen_graph, joined=joined)
     (node,), (partner,) = _level2(cg, sv["a"], sv["c"])
     asked = _asked(monkeypatch)
-    apart = proof._unjoined(cg, int(node), np.array([partner], dtype=np.uint64), None)
+    assert proof._unjoined(cg, [[node, partner]], None).tolist() == [not joined]
     assert asked == [[int(node)]]
-    assert apart.tolist() == ([] if joined else [int(partner)])
 
 
 @pytest.mark.timeout(120)
-def test_the_node_side_is_read_once_against_every_partner_it_is_smaller_for(
-    gen_graph, monkeypatch
-):
+def test_every_edge_asked_of_is_proved_in_the_same_reads(gen_graph, monkeypatch):
     """
     The level 2 node of `a` against two partners of one level 2 node each: `c2`'s, two
-    chunks away with no edge, and `c`'s, beside it with an edge. One read of `a`'s side,
-    its slab taken against both, serves both: `c2`'s node is apart, `c`'s is not.
+    chunks away with no edge, and `c`'s, beside it with an edge; and `c`'s against `a`'s.
+    One read of `a`'s and `c`'s nodes serves all: `c2`'s is apart from `a`'s, not `c`'s.
     """
     cg, sv = _over_a_gap(gen_graph, joined="file", wide="name")
-    (node,), far, near = _level2(cg, sv["a"], sv["c2"], sv["c"])
-    asked = _asked(monkeypatch)
-    apart = proof._unjoined(cg, int(node), np.concatenate([far, near]), None)
-    assert asked == [[int(node)]]
-    assert apart.tolist() == [int(far[0])]
+    (node,), (far,), (near,) = _level2(cg, sv["a"], sv["c2"], sv["c"])
+    asked, held = _asked(monkeypatch), [[node, far], [node, near], [near, node]]
+    assert proof._unjoined(cg, held, None).tolist() == [True, False, False]
+    assert asked == [sorted([int(node), int(near)])]
 
 
 @pytest.mark.timeout(180)
@@ -1000,6 +1042,85 @@ def test_a_kept_partner_no_supervoxel_edge_joins_is_rebuilt_with_its_tree(
     assert cg.get_root(sv["c"]) == cg.get_root(sv["d"]) != other
     assert cg.get_root(sv["b1"]) != cg.get_root(sv["b"]) == cg.get_root(sv["a"])
     assert _flags(cg, [other]) == {other: _STATES.REPAIRED.value}
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.fixture
+def cut_and_whole(gen_graph):
+    """
+    `a` and `b`, which a split cut and `c` holds in one object, beside another object:
+
+        y=1   c━c1    u━u1
+              ┃ ╲
+        y=0   a━a1    b
+              x=0     x=1
+    """
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=4,
+        supervoxels={
+            "a": SV(),
+            "a1": SV(seg=1),
+            "b": SV(x=1),
+            "c": SV(y=1),
+            "c1": SV(y=1, seg=1),
+            "u": SV(x=1, y=1),
+            "u1": SV(x=1, y=1, seg=1),
+        },
+        edges=[(*pair, 0.5) for pair in ("ab", "bc", "ca")]
+        + [(one, f"{one}1", 0.5) for one in "acu"],
+    )
+    _split(cg, sv["a"], sv["b"])
+    return cg, sv
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("by_parents", [False, True])
+def test_a_node_a_repair_makes_holds_no_pair_a_split_cut(
+    cut_and_whole, applied, monkeypatch, by_parents
+):
+    """
+    A split of `a1` from `a` that a false partner of `c`'s node makes a repair gives the
+    node it makes over `a` no edge to `b`. One that took the parents' word for the pair,
+    whose ends share one, is refused, and nothing is written.
+    """
+    cg, sv = cut_and_whole
+    _false_name(cg, sv["c"], sv["u"], sv["u1"])
+    del applied[:]
+    before = cg.get_parent(sv["a"])
+    if by_parents:
+        monkeypatch.setattr(rebuild, "still_edges", active_pairs)
+        with pytest.raises(RuntimeError, match="NO_SUPERVOXEL_EDGE"):
+            _split(cg, sv["a"], sv["a1"])
+        assert cg.get_parents([sv["a"], sv["a1"]]).tolist() == [before, before]
+        return
+    _split(cg, sv["a"], sv["a1"])
+    assert _runs(applied) == ["strict", "retry"]
+    a, c = cg.get_parents([sv["a"], sv["c"]])
+    assert a != before and partners(cg, a, 2) == [c]
+
+
+@pytest.mark.timeout(180)
+def test_a_kept_node_goes_on_holding_a_pair_cut_in_an_object_that_stayed_whole(
+    cut_and_whole, applied
+):
+    """
+    A split of `a1` gave the node it made over `a` the cut pair back, whose ends share a
+    parent. A split at `c` that a false partner there makes a repair writes `c`'s new node
+    into the cells of `a`'s and `b`'s, and leaves what else they hold: one retry, and
+    neither is made anew.
+    """
+    cg, sv = cut_and_whole
+    _split(cg, sv["a"], sv["a1"])
+    a, b = cg.get_parents([sv["a"], sv["b"]])
+    assert b in partners(cg, a, 2) and cg.get_root(sv["a"]) == cg.get_root(sv["b"])
+    _false_name(cg, sv["c"], sv["u"], sv["u1"])
+    del applied[:]
+    _split(cg, sv["c"], sv["c1"])
+    assert _runs(applied) == ["strict", "retry"]
+    assert cg.get_parents([sv["a"], sv["b"]]).tolist() == [a, b]
+    assert set(partners(cg, a, 2)) == {b, cg.get_parent(sv["c"])}
+    assert cg.get_root(sv["c1"]) != cg.get_root(sv["c"]) == cg.get_root(sv["a"])
     _assert_one_parent_each(cg, sv.values())
 
 
@@ -1363,13 +1484,12 @@ def test_a_supervoxel_two_nodes_list_leaves_a_proof_undecided(gen_graph):
     whose its edges are, and nothing is proved.
     """
     cg, sv = _two_objects(gen_graph)
-    one, other = cg.get_root(sv["w"]), cg.get_root(sv["r"])
-    partner = np.array([other], dtype=np.uint64)
-    assert proof._unjoined(cg, one, partner, None).tolist() == [other]
+    held = [[cg.get_root(sv["w"]), cg.get_root(sv["r"])]]
+    assert proof._unjoined(cg, held, None).tolist() == [True]
     node = cg.get_parent(sv["v"])
     listed = np.append(cg.get_children(node), sv["w"]).astype(np.uint64)
     write_cell(cg, node, attributes.Hierarchy.Child, listed)
-    assert proof._unjoined(cg, one, partner, None).size == 0
+    assert proof._unjoined(cg, held, None).tolist() == [False]
 
 
 @pytest.mark.timeout(60)
@@ -1378,9 +1498,8 @@ def test_a_cross_edge_to_a_node_with_no_row_is_proved_false(gen_graph):
     there."""
     cg, sv = _two_objects(gen_graph)
     chunk = cg.get_parent_chunk_id(cg.get_parent(sv["q"]), 3)
-    missing = np.array([cg.id_client.create_node_id(chunk)], dtype=np.uint64)
-    holder = int(cg.get_parent(sv["r"]))
-    assert proof._unjoined(cg, holder, missing, None).tolist() == missing.tolist()
+    held = [[cg.get_parent(sv["r"]), cg.id_client.create_node_id(chunk)]]
+    assert proof._unjoined(cg, held, None).tolist() == [True]
 
 
 def test_a_root_that_cannot_be_read_is_left_out_of_a_failure_s_text(monkeypatch):

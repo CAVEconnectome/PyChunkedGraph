@@ -10,7 +10,8 @@ from datetime import timedelta
 import numpy as np
 import pytest
 
-from ..helpers import StorageReads, above, fake_timestamp, spy, while_written
+from ..helpers import StorageReads, above, edges, fake_timestamp, partners, spy
+from ..helpers import while_written
 from ..helpers import write_cell
 from ...graph import attributes, operation, waiting_edits
 from ...graph.edges import Edges
@@ -20,11 +21,12 @@ from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.records import Damage, Finding
 from ...graph.exceptions import LockingError
 from .test_repair import _PARENT, _STATES, _assert_one_parent_each
-from .test_repair import _false_name, _flags, _kept_partner, _over_a_gap, _runs, _split
-from .test_repair import _two_objects
+from .test_repair import _false_name, _flags, _kept_partner, _named, _over_a_gap
+from .test_repair import _runs, _split, _two_objects
 from .test_repair import applied, dumps
 
 _CHILD = attributes.Hierarchy.Child
+_CX = attributes.Connectivity.CrossChunkEdge
 
 #: An operation id no edit of these tests draws.
 _ANOTHER_EDIT = np.uint64(999_999)
@@ -32,17 +34,23 @@ _STATUS = attributes.OperationLogs.StatusCodes
 
 
 @pytest.mark.timeout(180)
+@pytest.mark.parametrize("again", [False, True])
 @pytest.mark.parametrize("joined", ["file", "fake"])
-def test_a_cut_pair_stays_cut_through_a_rebuild(gen_graph, applied, joined):
+def test_a_cut_pair_stays_cut_through_a_rebuild(gen_graph, applied, joined, again):
     """
     A kept partner across a pair an earlier split cut, an edge of the graph's files or
-    one a merge stored: the rebuild keeps each tree's own pairs alone, so the two
-    objects stay apart, and the split lands.
+    one a merge stored: the rebuild leaves the pair out as the log says it was cut, so
+    the two objects stay apart, also where the nodes over its ends hold each other
+    again, and the split lands.
     """
     cg, sv = _over_a_gap(gen_graph, joined=joined)
     _split(cg, sv["a"], sv["c"])
     other = int(cg.get_root(sv["c"]))
     _kept_partner(cg, sv["a"], sv["c"])
+    if again:
+        ends = cg.get_parent(sv["a"]), cg.get_parent(sv["c"])
+        _named(cg, ends[0], 3, ends[1])
+        _named(cg, ends[1], 3, ends[0])
     del applied[:]
     _split(cg, sv["b"], sv["b1"])
     assert _runs(applied) == ["strict", "retry"]
@@ -53,14 +61,13 @@ def test_a_cut_pair_stays_cut_through_a_rebuild(gen_graph, applied, joined):
 
 
 @pytest.mark.timeout(180)
-def test_a_node_another_object_keeps_goes_with_the_tree_its_parent_cell_names(
+def test_a_node_another_object_took_goes_back_to_what_its_edges_join(
     gen_graph, applied
 ):
     """
     A level 2 node the edit's tree lists while its own parent cell climbs to another
-    live object: the retry locks that object too, and rebuilds the node in the tree
-    its parent cell points to, where no pair of that tree reaches it, so it stands
-    alone.
+    live object: the retry locks that object too, and puts the node back beside `r`,
+    from which no edit cut it. The other object keeps what its own edges join.
     """
     cg, sv = _two_objects(gen_graph)
     other = int(cg.get_root(sv["w"]))
@@ -69,9 +76,9 @@ def test_a_node_another_object_keeps_goes_with_the_tree_its_parent_cell_names(
     _split(cg, sv["r"], sv["r1"])
     assert _runs(applied) == ["strict", "retry"]
     assert applied[1]["repair"].beside == [other]
-    roots = {at: int(cg.get_root(sv[at])) for at in ("r", "r1", "s", "w", "v")}
-    assert roots["s"] not in {roots["r"], roots["r1"], roots["w"]}
-    assert roots["w"] == roots["v"] != other
+    roots = {at: int(cg.get_root(sv[at])) for at in ("r", "r1", "s", "q", "w", "v")}
+    assert roots["s"] == roots["r"] == roots["q"] != roots["r1"]
+    assert roots["w"] == roots["v"] not in {roots["r"], roots["r1"], other}
     _assert_one_parent_each(cg, sv.values())
 
 
@@ -120,16 +127,29 @@ def test_a_child_whose_parent_cell_names_a_dead_tree_stays_with_its_live_lister(
 
 
 @pytest.mark.timeout(180)
-def test_a_child_its_live_stored_parent_lists_leaves_a_lister_the_parent_step_rebuilds(
-    gen_graph, applied, monkeypatch
+@pytest.mark.parametrize("joined", [True, False])
+def test_a_child_two_live_parents_list_goes_where_its_edges_or_else_its_cell_say(
+    gen_graph, applied, monkeypatch, joined
 ):
     """
     A level 2 node the parent over the split lists while its parent cell points to a
-    live node of the other object, which lists it too: the retry corrects the child
-    list of the parent over the split to leave it out, and rebuilds it in the tree its
-    parent cell points to.
+    live node of the other object, which lists it too: the retry puts it back beside `r`,
+    from which no edit cut it. With no supervoxel edge between the two, which their cells
+    hold by damage alone, it corrects the child list of the parent over the split to leave
+    it out, and rebuilds it in the tree its parent cell points to, where nothing joins it.
     """
     cg, sv = _two_objects(gen_graph)
+    if not joined:
+        ends = np.array([sv["r"], sv["s"]], dtype=np.uint64)
+        between = np.isin(cg.mock_edges.get_pairs(), ends).all(axis=1)
+        cg.mock_edges = cg.mock_edges[~between]
+        nodes = cg.get_parents(ends)
+        for node, other in (nodes, nodes[::-1]):
+            held = [[node, one] for one in partners(cg, node, 2)]
+            made = [edge for edge in held if edge[1] != other]
+            _, began = cg.get_parents([node], current=False)[0][-1]
+            write_cell(cg, node, _CX[2], edges(*made), began)
+            write_cell(cg, node, _CX[2], edges(*held))
     kept, keeper = int(cg.get_parent(sv["s"])), int(above(cg, sv["w"]))
     listing_parent, other = int(above(cg, sv["r"])), int(cg.get_root(sv["w"]))
     write_cell(cg, kept, _PARENT, keeper)
@@ -144,10 +164,13 @@ def test_a_child_its_live_stored_parent_lists_leaves_a_lister_the_parent_step_re
     assert _runs(applied) == ["strict", "retry"]
     assert applied[1]["repair"].beside == [other]
     assert kept in listed
-    assert seen[0] == [child for child in listed if child != kept]
     roots = {at: int(cg.get_root(sv[at])) for at in ("r", "r1", "s", "w", "v")}
-    assert roots["s"] not in {roots["r"], roots["r1"], roots["w"]}
-    assert roots["w"] == roots["v"] != other
+    if joined:
+        assert roots["s"] == roots["r"] != roots["r1"]
+    else:
+        assert seen[0] == [child for child in listed if child != kept]
+        assert roots["s"] not in {roots["r"], roots["r1"], roots["w"]}
+    assert roots["w"] == roots["v"] not in {roots["r"], roots["r1"], other}
     _assert_one_parent_each(cg, sv.values())
 
 
@@ -167,10 +190,36 @@ def test_a_lister_keeping_no_child_is_dropped_from_its_lister(gen_graph, applied
     _split(cg, sv["r"], sv["r1"])
     assert _runs(applied) == ["strict", "retry"]
     roots = {at: int(cg.get_root(sv[at])) for at in ("q", "r", "t", "r1", "s", "w")}
-    assert roots["q"] == roots["r"] == roots["t"] != roots["r1"]
-    assert roots["s"] not in {roots["r"], roots["r1"], roots["w"]}
+    assert roots["q"] == roots["r"] == roots["t"] == roots["s"] != roots["r1"]
+    assert roots["w"] not in {roots["r"], roots["r1"]}
     assert listing_parent not in cg.get_children(roots["q"])
     _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+def test_an_end_no_live_object_holds_keeps_the_edge_to_itself(gen_graph, applied):
+    """
+    `s`'s level 2 node is in no live tree: the parent over `r` lists it no more, and its
+    parent cell points to a node under a root an earlier edit replaced. A split of `r`
+    makes `r`'s node anew without the edge, which `s`'s own cell keeps for the edit that
+    finds where `s` belongs.
+    """
+    cg, sv = _two_objects(gen_graph)
+    dead, node = above(cg, sv["w"]), cg.get_parent(sv["s"])
+    _split(cg, sv["w"], sv["v"])
+    before, over = cg.get_parent(sv["r"]), above(cg, sv["r"])
+    kept = cg.get_children(over)
+    write_cell(cg, over, _CHILD, kept[kept != node])
+    write_cell(cg, node, _PARENT, dead)
+    del applied[:]
+    _split(cg, sv["r"], sv["r1"])
+    assert _runs(applied) == ["strict", "retry"]
+    assert partners(cg, cg.get_parent(sv["r"]), 2) == []
+    assert partners(cg, node, 2) == [before] and cg.get_parent(node) == dead
+    left = {name: one for name, one in sv.items() if name != "s"}
+    whole = {int(cg.get_root(left[name])) for name in ("r", "q", "u", "t", "m")}
+    assert len(whole) == 1 and cg.get_root(sv["r1"]) not in whole
+    _assert_one_parent_each(cg, left.values())
 
 
 @pytest.mark.timeout(120)
