@@ -7,7 +7,7 @@ holds the object, which a combined operation takes before it runs, `Taken`.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, NamedTuple
@@ -160,7 +160,7 @@ class Taken(locks.RootLock):
         self.locked_root_ids = types.empty_1d
 
     @contextmanager
-    def renewed(self) -> Iterator[Taken]:
+    def renewed(self) -> Generator[Taken]:
         """
         Within it the locks taken do not run out, however long that is, and it ends with
         none held: a thread renews them, which stands still or ends with the process. The

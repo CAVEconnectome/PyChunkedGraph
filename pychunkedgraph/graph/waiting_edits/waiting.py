@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import timedelta
 from functools import partial
@@ -260,7 +260,7 @@ class _Waiting:
         return None
 
     @contextmanager
-    def _own_lock(self, root_ids: np.ndarray, **asked) -> Iterator[locks.RootLock]:
+    def _own_lock(self, root_ids: np.ndarray, **asked) -> Generator[locks.RootLock]:
         """The lock of its own run, refused when another had made it by then. Whoever
         claimed it and had not can write it no more, as this holds its objects."""
         lock = locks.RootLock(self.cg, root_ids, tries=1, **asked)

@@ -117,7 +117,7 @@ def test_they_make_one_object_in_a_sound_tree_and_the_log_tells_how(
     table, named, merges, kind, before, arrow, after, took = line.split()
     assert (table, named) == (cg.graph_id, str(asked.combined_id))
     assert merges == f"({','.join(map(str, asked.ids))})" and took.endswith("s")
-    assert (kind, before, arrow, after) == ("merge", str(old.size), "->", "1")
+    assert (kind, before, arrow, after) == ("merge", str(old.size), "->", str(root))
 
 
 @pytest.mark.timeout(300)
