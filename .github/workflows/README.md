@@ -9,14 +9,26 @@ Two workflows drive CI and releases for PyChunkedGraph.
 
 ## `main.yml` — CI
 
-Runs on every push and pull request targeting `main` or `pcgv3`. Four `unit-tests` jobs side by side, two for each storage backend, each with half of the tests:
+Runs on every push and pull request targeting `main` or `pcgv3`: five jobs, side by side.
 
-1. Builds the Docker image locally with Buildx (`load: true`, not pushed), tagged with the commit SHA, using the GitHub Actions layer cache.
+Four of them test, two for each storage backend, each with half of the tests:
+
+1. Builds the Docker image from the layers the registry has cached, tagged with the commit SHA and pushed nowhere.
 2. Runs `pytest` inside the container, with no network, against `pychunkedgraph/tests`, across every CPU (`-n logical`), on the job's storage backend (`PCG_TEST_BACKENDS`) and for its half of the tests (`PCG_TEST_PART`). How to run them locally is in [the tests' README](../../pychunkedgraph/tests/README.md).
 3. On Bigtable measures coverage too, copies `coverage.xml` out and uploads it to Codecov, which joins the two halves — runs even when tests fail, and a Codecov upload error does not fail the build.
 4. Removes the test container.
 
-Secrets: `CODECOV_TOKEN`.
+The fifth, **keep the image's layers**, builds the same image and sends its layers to the registry, where the next build finds them, a release's too. No test waits for it. Where a run holds no Docker Hub login, as in a fork's pull request, it does nothing.
+
+How long a build takes depends on what changed:
+
+| Changed | What is made anew |
+|---|---|
+| the code alone | the code's own layer, in seconds |
+| the version of `kvdbclient` or `cave-pipeline` | those two packages and what follows them |
+| any other requirement | the whole environment, the slowest part, once for each set of requirements |
+
+Secrets: `CODECOV_TOKEN`; `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, for the fifth job.
 
 ## `release.yml` — release
 
