@@ -1,31 +1,68 @@
 # Edges
 
-[What is this](#what-is-this) · [What lives here](#what-lives-here) · [What always holds](#what-always-holds) · [What happens to an edge when a node is replaced](#what-happens-to-an-edge-when-a-node-is-replaced)
+[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [Where do edges come from](#where-do-edges-come-from) · [How is an active edge told](#how-is-an-active-edge-told) · [Why do nodes have edges too](#why-do-nodes-have-edges-too) · [What happens to an edge when a node is replaced](#what-happens-to-an-edge-when-a-node-is-replaced) · [What always holds](#what-always-holds) · [What to read next](#what-to-read-next)
 
-### What is this
-- Two supervoxels that touch are a pair. A pair that is active holds the two in one object; one that was cut, or never joined, does not.
-- A cross edge says the same of two nodes higher up: it joins two parts of one object across the border of their chunks, and an active pair stands behind it.
-- Each node keeps its own cross edges, by the layer they cross at, so an edit finds a node's neighbours without going down to its supervoxels.
+### What is this for
+- Two supervoxels that touch may belong to one object or to two. The graph knows every pair that touches, and an edge says whether the pair is joined.
+- To cut an object is to stop edges from joining, and to merge two is to join them by one edge more.
 
-### What lives here
-| module | holds |
+### Which words mean what
+| word | meaning |
 |---|---|
-| `definitions.py` | `Edges`, the arrays a list of pairs is kept in, and the three kinds: inside a chunk, between two, and between the parts of one supervoxel a border cuts |
-| `utils.py` | which pairs are active, `active_pairs`, and the joining, sorting and comparing of edge lists |
-| `stale.py` | the finding of cross edges to a node an edit has replaced, and of the nodes that took its place |
+| edge, pair | two supervoxels that touch |
+| active | said of an edge that joins its two ends in one object |
+| affinity | how sure the segmentation was that the two belong together; a split cuts where it is low |
+| area | how much of their surfaces touch |
+| cross edge | the same between two nodes: two parts of one object, in neighbouring boxes, that touch |
 
-### What always holds
-| what always holds | why | kept by |
+### Where do edges come from
+| from | what | where it is kept |
 |---|---|---|
-| the active pairs are the truth, and a cross edge only repeats what the pairs under it say | whatever is wrong above can be worked out again from below | every new cross edge is made from the edges of the children, down to active pairs |
-| a pair is active when its two ends have one node over them one layer above the pair's own | the files list every pair that touches, and only the tree says which belong together | `active_pairs` in `utils.py` |
-| both ends of a cross edge hold it | an edit makes one end anew and tells the other from the edge it holds | the partner update and the gate, in [`edits/`](../edits/README.md) |
-| a cell can hold any node of its partner's line of parents below the edge's layer | edits in a row each write the node they found | a reader lifts what a cell holds before it compares, `get_cross_chunk_edges` in `chunkedgraph.py` |
-| where a tree is damaged, the parents over a pair say nothing of whether it is active | a wrong parent is what damage is | `still_edges`, in [the repair](../edits/repair/README.md) |
+| the segmentation | every pair of supervoxels that touch, with affinity and area | [files](../../io/README.md), written when the graph is built and never changed |
+| a merge | the pair a person joined, when the two do not touch | the graph's table |
+| the cut of a supervoxel | the edges of its parts | the graph's table |
+
+- A supervoxel that crosses a chunk border is kept as one piece on each side. The edge between the pieces cannot be cut: they are one thing.
+
+### How is an active edge told
+- Nothing on the edge says it. The tree does: an edge is active when both its ends lie under one node, one layer above the layer they meet at.
+
+```
+layer 3         P                    layer 3       P       Q
+              /   \                                |       |
+layer 2      a     b                 layer 2       a'      b'
+             |     |                               |       |
+supervoxels  1 ─── 2                 supervoxels   1       2
+
+  1 and 2 are joined                   after a cut between them
+```
+
+- So a cut changes no edge. It changes which nodes lie above the two ends.
+
+### Why do nodes have edges too
+- An edit that makes a node anew must find what the node touches. Asking all its supervoxels would take longer the larger the object is.
+- So each node keeps its own cross edges, for every layer from its own up. One row tells what it touches at each size of box.
+- Behind every cross edge stands an active edge between two supervoxels, one under each end.
 
 ### What happens to an edge when a node is replaced
-| what always holds | why | kept by |
-|---|---|---|
-| an edit writes the ID of a new node into the nodes that touch it and those over them, and leaves the old ID in the nodes below | to write every node along the contact would make a small edit as large as its object | the partner update in `edits/edits.py` |
-| the next edit that reads an old ID puts the new nodes in its place, found through the edges of the children, down to active pairs | the replaced node may have been split between several, and only the pairs say which | `stale.py` |
-| an edit that finds no node to take an old ID's place fails | an edge to a node that is gone would go into every later node | the function a caller hands `stale.py` for such an ID |
+An edit replaces node `b` by `b'`, and node `c` in the next chunk touches it:
+
+1. The edit gives `b'` its edges, worked out from what lies below it.
+2. It writes `b'` in place of `b` into `c`, and into the nodes above `c` that hold `b` too.
+3. It leaves `b` where it stands in nodes further down, which it does not read. To write them all would make a small edit as large as its object.
+4. The next edit that comes across an old `b` there looks up who took its place, by the supervoxels that touch, and goes on with that. `b` may have been split, and only the supervoxels say which part is meant.
+
+- When nobody took its place, the edit does not go on: an edge to a node that is gone would be copied into every later node.
+
+### What always holds
+| what always holds | why |
+|---|---|
+| the active edges between supervoxels are the truth, and a cross edge only repeats what they say | whatever is wrong above can be worked out again from below |
+| both ends of a cross edge hold it | an edit makes one end anew, and tells the other by the edge it holds |
+| an edge may name a node that was replaced since, or one that stands lower | edits in a row each write the node they found; a reader brings it up to date before it compares |
+| where a tree is damaged, the nodes above an edge say nothing of whether it is active | a wrong parent is what damage is; [the repair](../edits/repair/README.md) asks who joined or cut the pair |
+
+### What to read next
+- [Edits](../edits/README.md): how edges are cut and joined.
+- [Files of edges](../../io/README.md), and [their format](../../../docs/edges.md).
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code, where each part is and what keeps each rule.

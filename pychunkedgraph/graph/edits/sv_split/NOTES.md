@@ -1,6 +1,6 @@
 # sv_split — notes (known issues, test handles, future work)
 
-Secondary material that doesn't belong in `README.md` (the design reference).
+Secondary material that doesn't belong in `CLAUDE.md` (the design reference).
 
 ## Known issues
 

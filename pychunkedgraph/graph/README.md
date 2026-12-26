@@ -1,62 +1,86 @@
 # The graph
 
-[What is this](#what-is-this) · [What lives here](#what-lives-here) · [What always holds of nodes and IDs](#what-always-holds-of-nodes-and-ids) · [What always holds of time](#what-always-holds-of-time) · [What always holds inside an edit](#what-always-holds-inside-an-edit) · [What always holds of the segmentation](#what-always-holds-of-the-segmentation) · [Where is the rest](#where-is-the-rest)
+[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [How is an object kept](#how-is-an-object-kept) · [How is the object at a point found](#how-is-the-object-at-a-point-found) · [What does an edit do to it](#what-does-an-edit-do-to-it) · [How can the past be read](#how-can-the-past-be-read) · [How is it asked from Python](#how-is-it-asked-from-python) · [What always holds](#what-always-holds) · [What to read next](#what-to-read-next)
 
-### What is this
-- An object of a segmentation is a tree of nodes, and the ID of the tree's root is the ID of the object.
-- Layer 1 holds the supervoxels. Layer 2 holds the parts of objects inside one chunk. Each layer above joins the parts under it over larger chunks, up to the root.
-- An edit makes new nodes from the parts it changes up to new roots. The tree it replaces stays, so the graph can be read as it was at any time.
+### What is this for
+- A segmentation cuts an image volume into supervoxels, small pieces that are nearly always right. The graph says which of them belong together, as one object, and lets people correct that.
+- It answers three questions, for a volume of any size: which object is at a point, what an object is made of, and what either was at any time in the past.
+- It is built once from a segmentation, and after that only people's edits change it.
 
-### What lives here
-| module | holds |
+### Which words mean what
+| word | meaning |
 |---|---|
-| `chunkedgraph.py` | `ChunkedGraph`: every read of the graph, and the entry of every edit |
-| `operation.py` | one edit, a merge, a split, an undo or a redo, from its call to its log row |
-| `meta.py` | the graph's settings: its chunks, its layers and where its files are |
-| `chunks/` | the layer and the chunk an ID names, and a chunk's parent and children |
-| `cache.py` | what an edit has stated and not written, and what a request has read |
-| `edges/` | edges between nodes, and what becomes of one when an edit replaces a node; its own [README](edges/README.md) |
-| `edits/` | the steps of an edit, the gate and the repair; its own [README](edits/README.md) |
-| `waiting_edits/` | edits that wait for a busy object, and merges made together; its own [README](waiting_edits/README.md) |
-| `sv_lookup/` | the supervoxel at a point; its own [README](sv_lookup/README.md) |
-| `ocdbt/` | the segmentation of a graph whose supervoxels can be split |
-| `subgraph.py`, `analysis/` | parts of an object: its nodes and edges in a box, a path along it |
-| `lineage.py`, `segmenthistory.py` | what an object came from and became, and its change log |
+| supervoxel | the smallest piece of the segmentation; the graph never looks inside one |
+| object | supervoxels that belong together, such as those of one cell |
+| chunk | a box of the volume, all of one size; a supervoxel that crosses a border is kept as one piece in each chunk |
+| layer | a level of the tree: chunks at the lowest, larger boxes above, the whole volume at the top |
+| node | the part of an object inside one box of one layer |
+| root | an object's top node; its ID is the ID of the object |
+| edge | two supervoxels that touch, or two nodes that do; an active one joins them |
 
-### What always holds of nodes and IDs
-| what always holds | why | kept by |
+### How is an object kept
+As a tree. This one lies in three chunks:
+
+```
+layer 4                 R                  the whole volume; R is the object's ID
+                     /     \
+layer 3            P         Q             boxes of 2 × 2 × 2 chunks
+                 /   \        \
+layer 2        a       b       c           the object's part in each chunk
+             / | \    / \     / | \
+layer 1     .  .  .  .   .   .  .  .       supervoxels
+```
+
+- To look an object up is to climb one step a layer, about ten for a large volume, whatever the size of the object.
+- To change a small place is to make one path of nodes anew, from the chunk up to the root.
+- A part that touches nothing of its object in the next larger box is not repeated there. Its parent is in the first layer where it meets another part.
+
+### How is the object at a point found
+1. The segmentation gives [the supervoxel at the point](sv_lookup/README.md).
+2. Its row names its parent, that one's row the next, and so on up to the root.
+3. The root's ID is the answer.
+
+- With a time given, each step takes the parent the node had at that time, and the answer is the object as it was then.
+
+### What does an edit do to it
+- [A merge or a split](edits/README.md) makes new nodes for the parts it changes, up to one new root or several. An object that changes gets a new ID.
+- Nothing is deleted. The nodes that were replaced stay, with the time they stopped being used.
+- Two people can edit two objects at the same moment. On one object, the second [waits for its turn](waiting_edits/README.md).
+
+### How can the past be read
+- Every value is kept with the time it was written, and a read at a time gives the newest one up to then. So one table holds the graph of now and of every time before.
+- An object's history is kept too: which objects it came from, which it became, and who made each edit.
+
+### How is it asked from Python
+```python
+from pychunkedgraph.graph import ChunkedGraph
+
+cg = ChunkedGraph(graph_id="my_table")
+cg.get_root(supervoxel_id)                     # the object it is in now
+cg.get_root(supervoxel_id, time_stamp=then)    # the object it was in then
+cg.get_children(node_id)                       # the nodes one step down
+cg.get_subgraph_leaves(root_id)                # the object's supervoxels
+```
+
+- A viewer asks the same over HTTP: the server's routes are in `pychunkedgraph/app`.
+
+### What always holds
+| of | what always holds | why |
 |---|---|---|
-| a node's layer and chunk are read from its ID alone, and no node moves to another chunk | a node's place is found without a read, and the nodes of a chunk are one range of rows, read in one scan | `chunks/utils.py` |
-| a chunk's parent is worked out from its coordinates, up to the one chunk of the root layer | there is one way up from every chunk, and nothing looks it up | `chunks/hierarchy.py` |
-| a node that no edge joins to another in the next layer has its parent at the first layer where it has such an edge, or at the root; the layers between have no row for it | most parts stay alone for many layers, and a row in each would multiply what is stored | `ingest/create/parent_layer.py`, `CreateParentNodes` in `edits/edits.py` |
-| an edit reads no order and no time from an ID | how IDs are handed out can change, and two counters of one chunk can hand out the same one | an edit looks every new ID up in storage before it uses it, `IdMaker.real_ids` in `edits/ids.py` |
-| an edit asks the counters for IDs once, at its end, and only for nodes it writes | every edit meets at the counters, and a run that is made again builds nodes nobody will see | `IdMaker` in `edits/ids.py` |
-| the number of layers and the bounds of the chunks are worked out from the size of the segmentation and of a chunk, and stored nowhere else | a second copy could differ from the first | `ChunkedGraphMeta` in `meta.py` |
+| nodes | a node's layer and place are read from its ID alone, and no node moves | a node is found without a search, and the nodes of a chunk lie together in storage |
+| nodes | the way up from each chunk is worked out from its place | there is one way only, and nothing has to be looked up |
+| nodes | the number of layers follows from the size of the volume and of a chunk, and is stored nowhere else | a second copy could differ from the first |
+| nodes | nothing is read from the order of IDs, or from a time in them | how IDs are handed out can change |
+| time | the children of a node never change, but where a supervoxel is split and its parts take its place | every tree of the past stands as it was |
+| time | everything an edit writes has one time, taken from the storage server | a reader sees a whole edit or nothing of it, and the clocks of servers differ |
+| time | while an edit writes, a lookup gives the object as it was before | nobody is handed half an edit |
+| edits | everything an edit reads is of one time, just before its own | what it builds on does not change while it runs |
+| edits | an edit sees its own new nodes before they are written, and nobody else does | it builds each layer on the one below |
+| segmentation | graphs of one segmentation share it, and what an edit changes in it is kept with the graph | a copy for each graph would store the whole volume again |
+| segmentation | only a cut inside a supervoxel writes voxels | every other edit changes what belongs together, never what is in the image |
 
-### What always holds of time
-| what always holds | why | kept by |
-|---|---|---|
-| the children a node lists never change, but where a supervoxel is split: its parts then take its place | every tree of the past stands as it was | an edit writes a child list only for a node it makes, `set_children` in `cache.py` |
-| a cell keeps every value written to it with its time, and a read at a time gives the newest one up to then | one table holds the graph of now and of every time before | the time each read of `chunkedgraph.py` takes |
-| all cells of an edit hold one time, taken from the storage server | a reader sees a whole edit or nothing of it, and the clocks of servers differ | the lock's own time, `GraphEditOperation.execute` in `operation.py` |
-| while an edit writes, or after one died doing so, a lookup gives the last whole tree | nobody is handed half an edit | `get_whole_roots` in `chunkedgraph.py` |
-
-### What always holds inside an edit
-| what always holds | why | kept by |
-|---|---|---|
-| what an edit has stated and not written is kept in one place, and a read answers from it before it asks storage | the edit reads its own new tree, and no caller looks after a cache | `newest_cells` in `cache.py` |
-| a read with `stored=True` leaves out what the edit stated | a check of the tree as it was must not see the new one | `newest_cells` in `cache.py` |
-| everything an edit reads of the graph is of one time, just before its own | what it builds on does not change while it runs | `parent_ts`, which `operation.py` hands to every step |
-| a graph object holds one edit at a time, and a server gives each edit a copy of its own | two edits would read each other's unwritten nodes | `edit_scope` in `cache.py`, `get_edit_cg` in `app/app_utils.py` |
-| what a request has read is kept for that request alone | a row is read once, and a later request is never given an old answer | `request_scope` in `cache.py` |
-
-### What always holds of the segmentation
-| what always holds | why | kept by |
-|---|---|---|
-| graphs of one segmentation share it, and what an edit changes in it is kept with the graph | a copy for every graph would store the whole volume again | `ocdbt/main.py` |
-| an edit writes voxels only to split a supervoxel | every other edit changes what belongs together, never what is in the image | `edits/sv_split/`, the one caller of `write_seg_chunks` |
-
-### Where is the rest
-- [The files of edges](../io/README.md) between supervoxels, which the graph reads and never changes.
-- [How a graph is built](../ingest/README.md) before its first edit.
-- [How edits are timed](../profiler/README.md).
+### What to read next
+- [Edits](edits/README.md), [edits that wait](waiting_edits/README.md) and [the gate and the repair](edits/repair/README.md): how the graph is changed.
+- [Edges](edges/README.md) and [the files they are kept in](../io/README.md): what joins two supervoxels.
+- [How a graph is built](../ingest/README.md), and [how meshes are made](../meshing/README.md).
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code, where each part is and what keeps each rule.

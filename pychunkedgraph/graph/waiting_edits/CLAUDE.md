@@ -1,11 +1,22 @@
 # Edits that wait: the details
 
-[How to use this file](#how-to-use-this-file) · [Where does each part live](#where-does-each-part-live) · [How does an edit that waits run](#how-does-an-edit-that-waits-run) · [What does a merge's log row tell](#what-does-a-merges-log-row-tell) · [What must a change here keep](#what-must-a-change-here-keep) · [What is never assumed](#what-is-never-assumed) · [How are the tests run](#how-are-the-tests-run)
+[How to use this file](#how-to-use-this-file) · [What keeps each rule](#what-keeps-each-rule) · [Where does each part live](#where-does-each-part-live) · [How does an edit that waits run](#how-does-an-edit-that-waits-run) · [What does a merge's log row tell](#what-does-a-merges-log-row-tell) · [What must a change here keep](#what-must-a-change-here-keep) · [What is never assumed](#what-is-never-assumed) · [How are the tests run](#how-are-the-tests-run)
 
 ### How to use this file
 - `README.md` beside it is for people: what a person sees, and how merges that overlap are handled. A change to either is made in both, in the same change.
 - This file holds the order things happen in and what rests on it. Read it whole before changing `waiting.py` or `locked.py`.
 - `../edits/README.md` and `../edits/CLAUDE.md` hold how one edit runs, is judged, written and finished; this file does not repeat them.
+
+### What keeps each rule
+| the README's rule | kept by |
+|---|---|
+| a merge is made once at most, whichever servers see it wait and whichever die | the claim on its log row, which only one can take, `locked.py` |
+| whoever makes a merge holds both its objects, from before it decides to until the merge is written | `waiting.py` |
+| nobody is told that their merge failed while another edit makes it | `waiting.py` |
+| servers share storage and nothing else | each look reads the log and the objects again |
+| nothing is read from the order of operation IDs, or from the clock of a server | the claims and the locks, which storage itself checks |
+| an edit that meets nobody asks storage for nothing more than it would without this | `execute` in `waiting.py` |
+| the code of edits knows nothing of waiting | `pychunkedgraph/tests/graph/test_imports.py` |
 
 ### Where does each part live
 | part | where |

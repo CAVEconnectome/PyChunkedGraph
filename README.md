@@ -1,60 +1,82 @@
 # PyChunkedGraph
 
+[![Tests](https://github.com/CAVEconnectome/PyChunkedGraph/actions/workflows/main.yml/badge.svg?branch=pcgv3)](https://github.com/CAVEconnectome/PyChunkedGraph/actions/workflows/main.yml)
+[![codecov](https://codecov.io/gh/CAVEconnectome/PyChunkedGraph/branch/pcgv3/graph/badge.svg)](https://codecov.io/gh/CAVEconnectome/PyChunkedGraph)
 
-[![Tests](https://github.com/CAVEconnectome/PyChunkedGraph/actions/workflows/main.yml/badge.svg)](https://github.com/CAVEconnectome/PyChunkedGraph/actions/workflows/main.yml)
-[![codecov](https://codecov.io/gh/CAVEconnectome/PyChunkedGraph/branch/main/graph/badge.svg)](https://codecov.io/gh/CAVEconnectome/PyChunkedGraph)
+PyChunkedGraph lets many people correct one segmentation of a large image volume at the same time. It is the server behind FlyWire and other places where the wiring of brains is proofread.
 
-The PyChunkedGraph is a proofreading and segmentation data management backend powering FlyWire and other proofreading platforms. It builds on an initial agglomeration of supervoxels and facilitates fast and parallel editing of connected components in the agglomeration graph by many users.
+[What does it do](#what-does-it-do) · [How does it work](#how-does-it-work) · [Which version is this](#which-version-is-this) · [How is it started](#how-is-it-started) · [How is it used](#how-is-it-used) · [How is a version released](#how-is-a-version-released) · [Where to get help](#where-to-get-help) · [How is it cited](#how-is-it-cited)
 
-## PyChunkedGraph versions
+### What does it do
+- A computer cuts an image of brain tissue into cells, and makes mistakes: two cells joined, or one in several parts. PyChunkedGraph keeps the result in a form people can correct.
+- A person clicks two points and joins what lies there, or parts it. Everyone else sees the correction as soon as it is made, about a second later, also in a cell with millions of parts.
+- Nothing is lost: the segmentation can be looked at as it was at any time, and every correction can be taken back.
 
-The main branch represents the second version (v2) of the PyChunkedGraph implementation. The first version (v1) is still maintained and can be found under `pcgv1`. The v2 implementation resolved data storage concerns and removed some scaling bottlenecks in the implementation. Any new dataset should use the v2. 
+### How does it work
+- The volume is divided into boxes, the chunks. Each object is a tree: the parts of it in each chunk at the bottom, joined into larger parts over larger boxes, up to one root that stands for the whole object.
+- A correction changes one path of that tree, from the place of the click to the root. That is why it is quick however large the object is.
+- The trees are kept in a table of Google Bigtable or HBase, the segmentation and the meshes in a bucket.
 
-## Using the PyChunkedGraph
+| to learn more about | read |
+|---|---|
+| the graph | [pychunkedgraph/graph](pychunkedgraph/graph/README.md) |
+| corrections, step by step | [pychunkedgraph/graph/edits](pychunkedgraph/graph/edits/README.md) |
+| two people at one object | [pychunkedgraph/graph/waiting_edits](pychunkedgraph/graph/waiting_edits/README.md) |
+| how a graph is built | [pychunkedgraph/ingest](pychunkedgraph/ingest/README.md) |
+| meshes | [pychunkedgraph/meshing](pychunkedgraph/meshing/README.md) |
+| everything else | [docs](docs/Readme.md) |
 
-The ChunkedGraph is built on Google Cloud BigTable. A BigTable instance is required to use this ChunkedGraph implementation. 
+### Which version is this
+| version | branch | what for |
+|---|---|---|
+| 3 | `pcgv3`, this one | new graphs, on Bigtable or HBase; supervoxels can be cut, and graphs forked |
+| 2 | `main` | graphs built by version 2 |
+| 1 | `pcgv1` | the first one, described in the FlyWire paper |
 
-### Environmental Variables
-There are three environmental variables that need to be set
-to connect to a chunkgraph:
+- A graph remembers the version it was built with, and a server only opens graphs of its own major version.
 
-- `GOOGLE_APPLICATION_CREDENTIALS`: Location of the google-secret.json file.
-- `BIGTABLE_PROJECT`: Name of the Google Cloud project name.
-- `BIGTABLE_INSTANCE`: Name of the Bigtable Instance ID. (Default is 'pychunkedgraph')
+### How is it started
+It needs a table to keep graphs in, and reads where that is from the environment:
 
-### Ingest 
+| variable | meaning |
+|---|---|
+| `BIGTABLE_PROJECT`, `BIGTABLE_INSTANCE` | the Google Cloud project and the Bigtable instance |
+| `GOOGLE_APPLICATION_CREDENTIALS` | the file with the key to them |
+| `PCG_BACKEND_TYPE=hbase`, `HBASE_REST_URL` | for HBase in place of Bigtable |
 
-`/ingest` provides examples for ingest scripts. The ingestion pipeline designed to use the output of the seunglab's agglomeration pipeline but can be adjusted to use alternative data sources. 
+On your own machine, with [conda](https://conda-forge.org/download/), as one of its libraries is not on PyPI:
 
-### Deployment / Import
+```
+conda env create -f requirements.yml
+conda activate pychunkedgraph
+python run_dev.py 4000 http
+```
 
-The PyChunkedGraph can be locally deployed (`run_dev.py`), imported in a python script (`from pychunkedgraph.backend import chunkedgraph`) or deployed on a kubernetes server. Deployment code for a kubernetes server on Google Cloud is not included in this repository. Please feel free to reach out if you are interested in that. 
+- On a cluster it runs as the image `caveconnectome/pychunkedgraph` from Docker Hub, by the [Helm charts of CAVE](https://github.com/CAVEconnectome/cave-helm-charts).
+- To build a graph, see [building and meshing a graph on Kubernetes](pychunkedgraph/pipeline/README.md).
 
-## System Design
+### How is it used
+- **In a viewer.** [Neuroglancer](https://github.com/google/neuroglancer) shows a graph and edits it, by a source that starts with `graphene://`.
+- **From Python**, over the network with [CAVEclient](https://github.com/CAVEconnectome/CAVEclient) or [CloudVolume](https://github.com/seung-lab/cloud-volume), or beside the table:
 
-As a backend the PyChunkedGraph can be combined with any frontend that adheres to its API. We use an adapted version of [neuroglancer](https://github.com/seung-lab/neuroglancer/tree/nkem-multicut) which is publicly available.
+```python
+from pychunkedgraph.graph import ChunkedGraph
 
+cg = ChunkedGraph(graph_id="my_table")
+cg.get_root(supervoxel_id)
+```
 
-## Release
+### How is a version released
+- On GitHub: Actions → **publish release** → **Run workflow**, from the branch of the version, with the part of the number to raise. [The workflows](.github/workflows/README.md) says what it does, and how to try it without writing anything.
+- Every tag builds an image.
 
-PyChunkedGraph is versioned by a committed `pychunkedgraph/_version.py` literal, bumped by a
-one-click workflow — no manual edit. Versioning is per branch: `main` is 2.x, `pcgv3` is 3.x.
+### Where to get help
+- Ask in an [issue](https://github.com/CAVEconnectome/PyChunkedGraph/issues). The project is kept up by the people of [CAVE](https://github.com/CAVEconnectome).
+- To change something, open a pull request into the branch of the version. [The tests](pychunkedgraph/tests/README.md) says how they are run.
 
-- **Release:** Actions → **publish release** → **Run workflow** (from the target branch) → choose
-  `part` (`major`/`minor`/`patch`), or `gh workflow run release.yml --ref <branch> -f part=patch`.
-  It bumps `_version.py`, commits, tags `vX.Y.Z`, pushes, and creates a GitHub Release; the Cloud
-  Build trigger builds the image from the tag. Set `update-chart=true` to also bump the Helm chart.
-- **Preview:** `dry-run=true` prints the next version without committing or tagging.
+### How is it cited
+Please cite the FlyWire paper, [FlyWire: Online community for whole-brain connectomics](https://www.nature.com/articles/s41592-021-01330-0), which describes version 1:
 
-New tables are stamped with this version at creation; the server only serves tables whose major
-matches. See [.github/workflows/README.md](.github/workflows/README.md) for full CI/release detail.
-
-
-## Publication 
-
-When using or referencing the PyChunkedGraph, please use the citation below. The FlyWire paper described and published the PyChunkedGraph v1.
-
-[FlyWire: Online community for whole-brain connectomics](https://www.nature.com/articles/s41592-021-01330-0)
 ```
 @article{FlyWire2021,
   doi = {10.1038/s41592-021-01330-0},

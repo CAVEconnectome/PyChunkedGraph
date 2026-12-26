@@ -1,6 +1,6 @@
 # Edits that wait
 
-[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [What happens to an edit on a busy object](#what-happens-to-an-edit-on-a-busy-object) · [Which edits go together](#which-edits-go-together) · [What if merges overlap](#what-if-merges-overlap) · [What does each person get back](#what-does-each-person-get-back) · [What if there are many servers](#what-if-there-are-many-servers) · [What if something fails](#what-if-something-fails) · [What always holds](#what-always-holds) · [What does the log hold](#what-does-the-log-hold) · [How is it turned off](#how-is-it-turned-off) · [Where does each part live](#where-does-each-part-live)
+[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [What happens to an edit on a busy object](#what-happens-to-an-edit-on-a-busy-object) · [Which edits go together](#which-edits-go-together) · [What if merges overlap](#what-if-merges-overlap) · [What does each person get back](#what-does-each-person-get-back) · [What if there are many servers](#what-if-there-are-many-servers) · [What if something fails](#what-if-something-fails) · [What always holds](#what-always-holds) · [What does the log hold](#what-does-the-log-hold) · [How is it turned off](#how-is-it-turned-off) · [What to read next](#what-to-read-next)
 
 ### What is this for
 - Only one edit at a time can change an object, so two people who edit one object at once meet.
@@ -82,15 +82,15 @@ A ── B ── C          D ── E ── F
 | an edit gets no turn in 10 seconds | its person sees the error of a locked object, and nothing was changed |
 
 ### What always holds
-| what always holds | why | kept by |
-|---|---|---|
-| a merge is made once at most, whichever servers see it wait and whichever die | every server can see the same merge wait | the claim on its log row, which only one can take, `locked.py` |
-| whoever makes a merge holds both its objects, from before it decides to until the merge is written | another edit can change them between a look and a lock | `waiting.py` |
-| nobody is told that their merge failed while another edit makes it | they would ask for it again | `waiting.py` |
-| servers share storage and nothing else: there is no list of who waits, no order and no server in charge | any of them can stop at any moment | each look reads the log and the objects again |
-| nothing is read from the order of operation IDs, or from the clock of a server | how IDs are handed out can change, and clocks differ | the claims and the locks, which storage itself checks |
-| an edit that meets nobody asks storage for nothing more than it would without this | most edits meet nobody | `execute` in `waiting.py` |
-| the code of edits knows nothing of waiting | it can be turned off, and no fault in it reaches an edit that goes alone | `pychunkedgraph/tests/graph/test_imports.py` |
+| what always holds | why |
+|---|---|
+| a merge is made once at most, whichever servers see it wait and whichever die | every server can see the same merge wait |
+| whoever makes a merge holds both its objects, from before it decides to until the merge is written | another edit can change them between a look and a lock |
+| nobody is told that their merge failed while another edit makes it | they would ask for it again |
+| servers share storage and nothing else: there is no list of who waits, no order and no server in charge | any of them can stop at any moment |
+| nothing is read from the order of operation IDs, or from the clock of a server | how IDs are handed out can change, and clocks differ |
+| an edit that meets nobody asks storage for nothing more than it would without this | most edits meet nobody |
+| the code of edits knows nothing of waiting | it can be turned off, and no fault in it reaches an edit that goes alone |
 
 ### What does the log hold
 | row | holds |
@@ -106,15 +106,6 @@ A ── B ── C          D ── E ── F
 - Then no edit waits: each asks for its object seven times, half a second apart, and is refused.
 - Combined operations made before stay in the log, and are read, undone and finished all the same.
 
-### Where does each part live
-| part | file |
-|---|---|
-| the wait of one edit, and who goes when | `waiting.py` |
-| the locks that say who waits and who holds what | `locked.py` |
-| several merges made as one edit, and their undo | `combined.py` |
-| which edges each of those merges makes active | `activated.py` |
-| the log read merge by merge, for the change log | `log.py` |
-
-- [`CLAUDE.md`](CLAUDE.md) holds what a change to this code must keep, in detail.
-- [The edits package](../edits/README.md) says how one edit runs, and what becomes of one whose process died.
-- The tests are in `pychunkedgraph/tests/graph/waiting_edits/`.
+### What to read next
+- [Edits](../edits/README.md): how one edit runs, and what becomes of one whose server stopped.
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code, where each part is and what it must keep.

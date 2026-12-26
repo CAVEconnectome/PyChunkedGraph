@@ -1,29 +1,56 @@
-# Timing edits
+# Why was an edit slow
 
-[What is this](#what-is-this) · [What lives here](#what-lives-here) · [What always holds](#what-always-holds) · [How is it read](#how-is-it-read)
+[What is this for](#what-is-this-for) · [Which edits leave a timeline](#which-edits-leave-a-timeline) · [What does a timeline say](#what-does-a-timeline-say) · [How is it read](#how-is-it-read) · [What always holds](#what-always-holds) · [How is it turned off](#how-is-it-turned-off) · [What to read next](#what-to-read-next)
 
-### What is this
-- A slow edit leaves a timeline: what it did from the request's arrival to its answer, and how long each step took.
-- It is there to find what makes edits slow, so an edit that is quick leaves nothing.
-- `PCG_PROFILER_ENABLED=0` on the server turns it off; it is on unless set so.
+### What is this for
+- Most edits are quick, and a few take many seconds. To make those faster, somebody has to know where their time went.
+- So a slow edit leaves a timeline: every step it took, from the moment the request arrived to its answer, and how long each lasted.
 
-### What lives here
-| module | holds |
+### Which edits leave a timeline
+| edit | leaves one |
 |---|---|
-| `spans.py` | `SPANS`, the one table of what is timed and under which name |
-| `timeline.py` | an edit's timeline, from the request that opens it to the file it is kept in, and the reports made of many |
-| `main.py`, `hierarchical.py` | the nested timing of blocks, for an edit and for any other code |
-| `store.py` | the folder, beside the graph's meshes, that keeps timelines and the dumps of failed edits |
+| one that took more than 3 seconds | yes, whether it was made or failed |
+| a quicker one | no: there is nothing to find in it |
+| one refused because somebody else held its object | no: it only waited |
 
-### What always holds
-| what always holds | why | kept by |
-|---|---|---|
-| no answer waits for its timeline | the person who edits gets nothing from it | a request hands it to the one thread that writes them, `timeline.py` |
-| only an edit slower than 3 seconds leaves one, and none that was slow for its locks alone | one that was only kept waiting says nothing of what is slow | `SLOW_S` and `locked_out` in `timeline.py` |
-| the code that is timed says nothing of it | what is timed changes without a change to that code | `SPANS` in `spans.py`, which wraps each function from outside |
-| a row of the table that names no function turns timelines off for the server, with one error in its log | sums with a step missing would point at the wrong one | `init_app` in `timeline.py` |
-| timing changes and fails nothing: a span that breaks is left out, with a warning | an edit matters more than its times | `timed` in `spans.py` |
-| a file that cannot be written or read is a warning and no error | nothing kept here is needed to serve a graph | `best_effort` in `store.py` |
+### What does a timeline say
+- Steps lie within steps: the edit holds its check, the check holds its reads. So a slow step can be followed down to what made it slow.
+- For each step, how often it ran, how long it took in all, and for the larger ones how much memory.
+
+| the edit's time goes to | the names of its steps |
+|---|---|
+| finding the supervoxels and the objects | `sv_lookup`, `root_ids` |
+| locking the objects, or waiting for them | `lock`, `wait` |
+| finding a split's cut | `multicut` |
+| building the new tree | `l2_add`, `l2_remove`, `rebuild` |
+| checking it | `gate` |
+| mending damage | `repair` |
+| writing it | `write` |
 
 ### How is it read
-- `timeline.stored(cg, "2026-01-31")` reads the timelines of a day, and `timeline.report(...)` prints their percentiles, for each kind of edit.
+Timelines are kept by day, in a folder beside the graph's meshes. From Python:
+
+```python
+from pychunkedgraph.graph import ChunkedGraph
+from pychunkedgraph.profiler import timeline
+
+cg = ChunkedGraph(graph_id="my_table")
+timeline.report(timeline.stored(cg, "2026-01-31"))
+```
+
+- That prints one table for merges, one for splits, and so on, with how long each step took in the middle case and in the slowest ones. Edits that failed have tables of their own.
+
+### What always holds
+| what always holds | why |
+|---|---|
+| no answer waits for its timeline | the person who edits gets nothing from it |
+| timing changes nothing and fails nothing: a step that cannot be timed is left out | an edit matters more than its times |
+| the code that is timed knows nothing of it | what is timed can change without a change to that code |
+| when one step on the list no longer exists, no timeline is kept at all, and the server's log says so | sums with a step missing would point at the wrong one |
+
+### How is it turned off
+- `PCG_PROFILER_ENABLED=0` on the server. It is on unless set so.
+
+### What to read next
+- [Edits](../graph/edits/README.md): what the steps are for.
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code or to what is timed.
