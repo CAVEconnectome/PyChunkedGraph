@@ -10,11 +10,11 @@ steps:
   # `--use` setting is client-side and doesn't persist across cloudbuild
   # steps, so create + use + build must happen in a single step.
   # The registry cache is shared with every build platform, each taking
-  # its key from build-cache-key.sh. The ref keyed by the requirement
-  # files holds the build of that conda environment, so lines of
-  # development whose requirements differ never evict each other's;
-  # :buildcache holds the last build's, for the layers a new set of
-  # requirements leaves unchanged. Unchanged layers keep their exact
+  # its key from build-cache-key.sh. The ref keyed by what the conda
+  # environment is made from holds the build of that environment, so
+  # lines of development whose requirements differ never evict each
+  # other's; :buildcache holds the last build's, for the layers a new set
+  # of requirements leaves unchanged. Unchanged layers keep their exact
   # artifacts, so already-warm nodes only download what actually changed
   # on pull.
   - name: "gcr.io/cloud-builders/docker"

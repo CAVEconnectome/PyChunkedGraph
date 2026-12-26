@@ -16,6 +16,52 @@ env:
   CACHE_REF: caveconnectome/pychunkedgraph:buildcache
 
 jobs:
+  # Sends the image's layers to the registry cache, where the next build finds them. It is
+  # a job of its own, as that takes as long as making them, and no test needs it.
+  keep-layers:
+    name: keep the image's layers
+    runs-on: ubuntu-latest
+    env:
+      # A step's `if` cannot read `secrets`, so the job reads it here, once. A run that
+      # holds none, such as a fork's pull request, has nowhere to send them.
+      CACHE_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - name: Check out code
+        if: env.CACHE_LOGIN == 'true'
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        if: env.CACHE_LOGIN == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # cloudbuild.yaml takes its key from the same script, so a set of requirement files
+      # has one cache, whichever platform builds it first.
+      - name: Key the build cache by the requirement files
+        id: cache
+        if: env.CACHE_LOGIN == 'true'
+        run: |
+          key=$(bash build-cache-key.sh)
+          echo "ref=$CACHE_REF-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: env.CACHE_LOGIN == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      # The registry is the only cache. An export uploads just the layers the registry
+      # lacks, so a build served from it uploads none.
+      - name: Build image and send its layers
+        if: env.CACHE_LOGIN == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          cache-from: |
+            type=registry,ref=${{ steps.cache.outputs.ref }}
+            type=registry,ref=${{ env.CACHE_REF }}
+          cache-to: type=registry,ref=${{ steps.cache.outputs.ref }},mode=max
+
   # Each storage backend runs every test, shared by two jobs; all of them side by side.
   unit-tests:
     name: tests on ${{ matrix.backend }}, ${{ matrix.part }}
@@ -26,48 +72,39 @@ jobs:
         # Every backend kvdbclient has; tests/test_backend_selection.py holds this to it.
         backend: [bigtable, hbase]
         part: [1/2, 2/2]
-    env:
-      # A step's `if` cannot read `secrets`, so the job reads it here, once. A run that
-      # holds none, such as a fork's pull request, reads the cache and writes nothing.
-      CACHE_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
 
-      # cloudbuild.yaml takes its key from the same script, so a set of requirement files
-      # has one cache, whichever platform builds it first.
       - name: Key the build cache by the requirement files
         id: cache
         run: |
           key=$(bash build-cache-key.sh)
           echo "ref=$CACHE_REF-$key" >> "$GITHUB_OUTPUT"
 
-      # A failed login leaves the build reading the public cache; its export then fails
-      # and is ignored.
-      - name: Log in to Docker Hub
-        if: env.CACHE_LOGIN == 'true'
-        continue-on-error: true
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # Docker's own builder reads a registry cache only where Docker keeps images in
+      # containerd's store, as this runner does: without it each build would make every
+      # layer anew, and still pass.
+      - name: Require containerd's image store
+        run: docker info --format '{{ .DriverStatus }}' | grep io.containerd.snapshotter
 
+      # Docker's own builder, whose image is where the tests look for it: a builder in a
+      # container would have to hand it over, layer by layer.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
 
-      # The registry is the only cache. An export uploads just the layers the registry
-      # lacks, so a build served from it uploads none; `ignore-error` keeps a registry
-      # failure from failing the tests.
+      # The registry cache is public, and read alone here.
       - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
-          load: true
           tags: seunglab/pychunkedgraph:${{ github.sha }}
+          outputs: type=image,compression=uncompressed,unpack=true
           cache-from: |
             type=registry,ref=${{ steps.cache.outputs.ref }}
             type=registry,ref=${{ env.CACHE_REF }}
-          cache-to: ${{ env.CACHE_LOGIN == 'true' && format('type=registry,ref={0},mode=max,ignore-error=true', steps.cache.outputs.ref) || '' }}
 
       # No test may reach a network: a call that leaves the container fails at once, where
       # it would be tried again for minutes. Coverage is one backend's to measure.

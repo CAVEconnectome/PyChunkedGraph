@@ -7,7 +7,21 @@ ARG BASE_IMAGE=python:${PYTHON_VERSION}-slim
 
 
 ######################################################
-# Stage 1: Conda environment
+# Stage 1: Requirements
+######################################################
+# The packages released beside this one change their pins most often. The environment is
+# made without those lines and stays cached when they change: a layer is found by the
+# content of the files copied into it, whatever became of the stage that made them.
+FROM ${BASE_IMAGE} AS pins
+WORKDIR /pins
+COPY requirements.yml requirements.txt requirements-dev.txt ./
+# build-cache-key.sh leaves out the same lines.
+RUN grep -E '^(kvdbclient|cave-pipeline)\b' requirements.txt > /ours.txt \
+  && sed -i -E '/^(kvdbclient|cave-pipeline)\b/d' requirements.txt
+
+
+######################################################
+# Stage 2: Conda environment
 ######################################################
 FROM ${BASE_IMAGE} AS conda-deps
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba
@@ -18,7 +32,7 @@ RUN apt-get update && apt-get install -y build-essential curl bzip2 \
      | tar -xj -C /usr/local bin/micromamba \
   && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.yml requirements.txt requirements-dev.txt ./
+COPY --from=pins /pins ./
 
 # The environment is created at the path the final stage serves it from, so nothing
 # relocates it, and both package caches are mounts that stay out of the layer.
@@ -29,9 +43,27 @@ RUN --mount=type=cache,target=/opt/micromamba/pkgs \
     --mount=type=cache,target=/root/.cache/pip \
     CONDA_OVERRIDE_ARCHSPEC=x86_64 micromamba create -y -p /app/venv -f requirements.yml
 
+# None of the packages left out may come in as another's dependency: it would be a release
+# nobody pinned.
+RUN ls /app/venv/lib/python*/site-packages > /installed.txt \
+  && ! grep -E '^(kvdbclient|cave_pipeline)-' /installed.txt
+
 
 ######################################################
-# Stage 2: Bigtable emulator
+# Stage 3: Packages of ours
+######################################################
+# A release is downloaded; a commit's archive is compiled, for which the final stage has no
+# compiler.
+FROM ${BASE_IMAGE} AS ours
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=pins /ours.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --no-deps --wheel-dir /wheels -r ours.txt
+
+
+######################################################
+# Stage 4: Bigtable emulator
 ######################################################
 FROM golang:bullseye AS bigtable-emulator
 ARG GOOGLE_CLOUD_GO_VERSION=bigtable/v1.19.0
@@ -43,7 +75,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 
 ######################################################
-# Stage 3: Production
+# Stage 5: Production
 ######################################################
 FROM ${BASE_IMAGE}
 ENV VIRTUAL_ENV=/app/venv
@@ -73,6 +105,10 @@ COPY uwsgi.ini /etc/uwsgi/uwsgi.ini
 # build lacks `multi_decompress_to_buffer`, used by io/edges.py.
 RUN pip install --no-cache-dir --no-deps --force-reinstall zstandard>=0.23.0
 
+RUN --mount=type=bind,from=ours,source=/wheels,target=/wheels \
+    pip install --no-cache-dir --no-deps /wheels/*.whl
+
+# Holds every pin against what is installed; it finds them all.
 COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade -r requirements.txt
