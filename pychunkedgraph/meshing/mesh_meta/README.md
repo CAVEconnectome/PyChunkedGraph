@@ -1,102 +1,63 @@
-# mesh_meta
+# Where a graph's meshes are kept
 
-Single, branch-agnostic home for **graphene mesh metadata**. Every value comes
-from **`custom_data["mesh"]`, the single source of truth**. `MeshMeta(cg)` wraps a
-ChunkedGraph and exposes, as properties, the mesh dir/bucket locations and the
-per-dataset mesh params used by the v2 manifest and by remeshing; multi-resolution
-(LOD) mesh meta will live here too as it lands, so this is the module to grow
-rather than scattering mesh-meta reads across the code.
+[What is this for](#what-is-this-for) · [Which kinds of meshes are there](#which-kinds-of-meshes-are-there) · [What happens when a graph is copied](#what-happens-when-a-graph-is-copied) · [How does a viewer learn where they are](#how-does-a-viewer-learn-where-they-are) · [What can be set](#what-can-be-set) · [What always holds](#what-always-holds) · [What to read next](#what-to-read-next)
 
-## Why it exists
+### What is this for
+- [Meshes](../README.md) are files in a bucket. Workers write them, the server lists them, and viewers fetch them, and all must agree on where they are.
+- It is not always beside the segmentation. The segmentation can move to another bucket, one that is cheaper to read from, while the meshes stay where they are.
+- So each graph has the places of its meshes written down in its settings, and everyone asks there.
 
-Supervoxels (watershed) can move to a cheap, egress-waived bucket while meshes
-stay put. The v2 graphene manifest therefore carries **absolute mesh bucket
-paths** rather than paths composed relative to the watershed `data_dir`, so a
-client fetches meshes straight from wherever they live. This module is the one
-place that decides where meshes live, and what the mesh params are, for a given
-ChunkedGraph.
+### Which kinds of meshes are there
+| kind | made | kept | belongs to |
+|---|---|---|---|
+| initial | once, after the graph was built | many in one file, as there are so many | every graph of that segmentation |
+| dynamic | after each edit, for its new nodes | one file for each node | one graph alone |
 
-## Two mesh locations
+- Two graphs of one segmentation start from the same objects, so they share the initial meshes. Their edits differ, and so do their dynamic meshes: each writes to a folder with its own name, `dynamic_<graph ID>`.
 
-- **initial** — the sharded meshes produced at ingest. **Shared / graph-independent**:
-  several ChunkedGraphs (e.g. copies) point at the *same* initial meshes, so this
-  location is never namespaced by graph id.
-- **dynamic** — the unsharded meshes produced by proofreading edits.
-  **Per-graph**: each graph keeps its own, so on the pcgv3 line it defaults to a
-  graph-id-derived dir (`dynamic_<graph_id>`) and stays isolated even while
-  sharing initial meshes; on the pcgv2 line it is a plain subdir. A copy writes
-  only its own, and also reads the dynamic dirs it inherits, for meshes its
-  sources wrote before it was copied.
+### What happens when a graph is copied
+- A copy has all the edits its source had by then, and needs their meshes. They are not copied. The copy remembers the source's folder and reads from it.
+- From then on both are edited, each into its own folder:
 
-## Configuration
+```
+source   ──edit──edit──edit──●──edit──edit        writes dynamic_source
+                             │ copied here
+copy                         └────edit──edit      writes dynamic_copy,
+                                                  reads both
+```
 
-All read from `custom_data["mesh"]`:
+- The copy takes from the source's folder only nodes made before the copying. A node made there later can have the same ID as one of the copy's own, and is another one.
 
-- `dir` — the mesh root under the watershed. No default: setup always writes it, and a
-  table without it has no meshes, so reading it raises `KeyError`.
-- `initial_mesh_dir` — the initial location (default `initial`).
-- `dynamic_mesh_dir` — the dynamic location (default `dynamic`; pcgv3 setup fills
-  `dynamic_<graph_id>`).
-- `inherited_dynamic` — a copy's sources' dynamic dirs, oldest first, each
-  `{"path", "until"}`: an absolute dir, and the Unix second of the copy's first
-  open, before which its source made a node. Only a copy's first open writes it,
-  storing `copied_block` through `ChunkedGraphMeta.for_copied_graph`; any other
-  table has none and reads as before.
-- `max_layer`, `mip`, `max_error` — mesh params (start layer for manifests, and
-  the mip / max-error used by remeshing).
-- `uniform_draco_grid_size` — the draco grid clients deduplicate on, written by setup.
-  Deprecated shim: a table whose block lacks it, or `max_meshed_layer` /
-  `draco_grid_sizes`, gets the watershed info's value in `client_metadata` until its
-  block is rewritten. Nothing else reads the watershed info for meshes.
-- `initial_ts` — the ingest timestamp boundary that splits initial (sharded) node
-  ids from proofread (dynamic) ones.
+### How does a viewer learn where they are
+| the meshes are | a viewer that knows version 2 of the manifest | an older one |
+|---|---|---|
+| in the usual folder beside the segmentation | gets full addresses | gets names, and finds them there |
+| anywhere else, or in more than one folder | gets full addresses | is refused, as it would look in the wrong place |
 
-Resolution rule for the two location values: a value containing a cloud scheme
-(`gs://`, `s3://`, …) is treated as an **absolute** bucket and used as-is;
-otherwise it is joined under `<watershed>/<dir>`. This lets a dataset move
-initial and/or dynamic meshes to different buckets without touching anything else.
+- A viewer asks for version 2 by the header `Accept: application/x.cave;manifest_version=2`.
 
-Branch-agnostic on purpose: this module reads only `custom_data["mesh"]` and the
-watershed path — accessors identical on the pcgv2 and pcgv3 lines — so it
-cherry-picks clean between them. How that config gets *populated* (e.g. pcgv3's
-setup-time `MeshConfig` from the dataset yaml) is branch-specific and lives
-upstream; this module only reads the result.
+### What can be set
+In the graph's settings, under `mesh`:
 
-## API
+| setting | meaning |
+|---|---|
+| `dir` | the folder for meshes, beside the segmentation; a graph without it has none |
+| `initial_mesh_dir` | where the initial meshes are; `initial` unless set |
+| `dynamic_mesh_dir` | where the dynamic ones are |
+| `max_layer` | the highest layer that has pieces of its own |
+| `mip`, `max_error` | how fine the voxels are that a mesh is made from, and how much it may be simplified |
 
-`MeshMeta(cg)`, or `MeshMeta(meta)` for a graph meta alone, exposes these properties:
+- `initial_mesh_dir` and `dynamic_mesh_dir` are a name, for a folder within `dir`, or a full address such as `gs://bucket/folder`, for any other place.
+- [The setup of a graph's meshes](../../pipeline/README.md#how-is-it-started) writes them. It can be run again: settings it does not make itself stay as they are.
 
-- `initial_path` → absolute dir of the initial (sharded) meshes.
-- `dynamic_path` → absolute dir of the dynamic (unsharded) meshes.
-- `inherited` → a copy's inherited dynamic dirs as `Layer(path, until)`, oldest
-  first; empty for any other table.
-- `dynamic_stack` → every dynamic dir a node's mesh may be in, the table's own first,
-  then inherited dirs newest first: the order a missed lookup searches.
-- `by_dynamic_dir(node_ids, created)` → new node ids grouped by the dynamic dir their
-  creation times hint at. `manifest/dynamic.py` checks each hint with a probe and,
-  on a miss, searches the hint's `fallback_dirs`, so a copy finds every mesh it or
-  its sources wrote for a node, and never another node's under a reused id.
-- `fallback_dirs(hint)` → the dirs a node hinted at `hint` may also be in: the
-  table's own, then inherited dirs newer than `hint`. An older dir's source never
-  had the node, and its id counter may have given that id to a node of its own.
-- `spec_dir` → the dir of the shard spec `info`, the parent of `initial_path`.
-- `dir` → the sharded mesh dir name under the watershed.
-- `dynamic_mesh_dir` → the dynamic dir as configured, a name or a cloud URL.
-- `client_metadata` → the graphene info's `mesh_metadata` for this table.
-- `pinned_block` → the block with both dirs absolute and its grid keys written in, so it
-  reads the same under any watershed; `ChunkedGraphMeta.repoint_watershed` stores it.
-- `copied_block(graph_id)` → the pinned block a copy under `graph_id` stores, its own
-  dynamic dir `dynamic_dir_name(graph_id)`, this table's appended to
-  `inherited_dynamic`; `ChunkedGraphMeta.for_copied_graph` stores it.
-- `dynamic_dir_name(graph_id)`, a module function → `dynamic_<graph_id>`, a graph's own
-  dynamic dir name: setup's default, and a copy's.
-- `max_layer`, `mip`, `max_error`, `initial_ts` → the mesh params.
-- `needs_v2` → true when either location falls **outside** the watershed dir, or the
-  table inherits dynamic dirs, i.e. meshes are not all co-located with the
-  watershed. Old clients compose paths relative to the watershed, so they cannot
-  reach such meshes: the v2 manifest serves them correctly, and the v1 path must
-  fail loudly rather than return unreachable paths.
-- `reader_anchor` → the `(data_dir, mesh)` pair to hand a CloudVolume mesh reader.
-  The reader appends `initial/` internally, so it must be anchored at the
-  **parent** of the initial dir; this yields shard byte-ranges from the right
-  bucket even for a migrated graph.
+### What always holds
+| what always holds | why |
+|---|---|
+| the settings of the graph are the only place that says where its meshes are | a second one could say otherwise |
+| no graph writes into another's folder | two graphs can give one ID to two nodes |
+| when the segmentation moves, the meshes' places are first written down in full | a name alone would then mean another folder |
+| a viewer that cannot reach the meshes is refused | an object without its mesh looks like an object that is not there |
+
+### What to read next
+- [Meshes](../README.md): how they are made.
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code, what it offers and every setting in full.

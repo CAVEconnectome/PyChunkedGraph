@@ -1,97 +1,111 @@
 # Edits
 
-[What lives here](#what-lives-here) · [How does an edit run](#how-does-an-edit-run) · [What does an edit do that meets a busy object](#what-does-an-edit-do-that-meets-a-busy-object) · [What becomes of an edit whose process dies in its write](#what-becomes-of-an-edit-whose-process-dies-in-its-write) · [What keeps the graph valid](#what-keeps-the-graph-valid) · [What always holds](#what-always-holds) · [Which module may import which](#which-module-may-import-which) · [What lives elsewhere](#what-lives-elsewhere) · [Where are the tests](#where-are-the-tests)
+[What is this for](#what-is-this-for) · [Which words mean what](#which-words-mean-what) · [What can a person ask for](#what-can-a-person-ask-for) · [What happens in an edit](#what-happens-in-an-edit) · [What does an edit change](#what-does-an-edit-change) · [How does a split find its cut](#how-does-a-split-find-its-cut) · [How does the graph stay right](#how-does-the-graph-stay-right) · [What if something goes wrong](#what-if-something-goes-wrong) · [What always holds](#what-always-holds) · [What can be turned off](#what-can-be-turned-off) · [What to read next](#what-to-read-next)
 
-### What lives here
-| module | holds |
+### What is this for
+- A segmentation made by a computer has mistakes: two cells joined in one object, or one cell in several. People correct them, and each correction is an edit.
+- A merge joins two objects, and a split parts one. An undo takes an edit back, and a redo makes it again.
+- An object can hold millions of supervoxels. An edit makes anew only the few nodes above the place it changes, so it takes seconds however large the object is.
+- Many people edit at once, and everyone sees an edit as soon as it is made.
+
+### Which words mean what
+| word | meaning |
 |---|---|
-| `edits.py` | a merge's and a split's level 2 step, `add_edges` and `remove_edges`; the parents' rebuild, `CreateParentNodes`, and its record of the edit, `EditFacts`; the partner update and the lineage rows |
-| `ids.py` | an operation's new node IDs, `IdMaker`: the placeholders its edits build on, and the real IDs a writing edit makes of them at its end |
-| `cutting.py` | the edges a cut between points chooses from, `local_graph`, and the multicut that finds those a split removes, `run_multicut` |
-| `sv_split/` | the supervoxel split a multicut may need first; its own [README](sv_split/README.md) |
-| `repair/` | the gate that judges every edit before it writes, the repair of a damaged tree an edit meets, and the damage they report: `records.py`, `exceptions.py` and `proof.py`; its own [README](repair/README.md) and [CLAUDE.md](repair/CLAUDE.md) |
-| `utils.py` | helpers the edit's steps share: `flip_ids`, `_init_old_hierarchy`, `_analyze_affected_edges`, `_get_descendants_batch`, `_changed_sources` |
-| `locks.py` | the locks an edit takes: `RootLock` and `IndefiniteRootLock` on its roots, `L2ChunkLock` and `IndefiniteL2ChunkLock` on a supervoxel split's chunks, `DownsampleBlockLock` on a downsample block |
-| `unfinished.py` | edits whose write has not ended: whether a tree is whole, `are_whole`, which dead edits hold an object, `dead_holders`, and the claim that lets one process finish one |
-| `dry_run.py` | the switch under which an edit runs and writes nothing, `is_dry_run` and `dry_run_scope` |
-| `err_dump.py` | a failed edit's dump: `build_err_payload`, `dump_err_artifact`, `read_err_artifact` and the log's `payload_summary` |
+| supervoxel | the smallest piece of the segmentation, which an edit joins or parts as a whole |
+| object | what a person sees as one thing: a tree of nodes, whose top node, the root, gives the object its ID |
+| node | a part of an object inside one box of the volume; the boxes grow from layer to layer, up to the whole volume |
+| edge | two supervoxels that touch; it joins them while it is active, and a cut turns it off |
+| affinity | how sure the segmentation was that the two ends of an edge belong together |
+| locked | an object that one edit holds, so that no other can change it |
 
-### How does an edit run
-1. [`operation.py`](../operation.py) takes the request, a merge, a split, an undo or a redo, each through `GraphEditOperation.execute`.
-2. It locks the roots, then runs the edit once, strict: damage that run meets fails it.
-3. A split between points reads its box, `cutting.local_graph`, and asks `cutting.run_multicut` for the edges to remove, and `sv_split` first when a supervoxel must be split.
-4. The level 2 step makes the new level 2 nodes; `CreateParentNodes.run` rebuilds every parent above them and updates their cx partners.
-5. The gate, `repair.gate.gate`, judges what the run would write, unless `PCG_EDIT_GATE_ENABLED` is off; any finding fails the run.
-6. An edit whose run met damage, when it can run again, is retried in rounds that repair it; the first one the gate passes is written.
-7. `operation.py` writes the rows under an indefinite root lock: first every row but the roots' own, then those with the last log row, which ends the edit. No edit locks a new root before that.
+### What can a person ask for
+| edit | the person gives | what is changed | what comes out |
+|---|---|---|---|
+| merge | a point on each of two objects | the two supervoxels at the points are joined by an edge | one object |
+| split | points of two colours on one object | the weakest edges between the two colours are cut | two objects or more; still one, when edges further away hold it together |
+| undo | an edit made before | what it joined is cut, or what it cut is joined | the objects without that edit |
+| redo | an edit that was undone | the same edit is made again | the objects with it |
 
-### What does an edit do that meets a busy object
-- An object is busy while another edit holds its root locked, or has not ended writing it.
-- [`waiting_edits/`](../waiting_edits/README.md) has the edit wait for its turn, and makes merges that wait for objects that link up as one edit, a combined operation. No code here knows of either, and an edit that meets nobody runs nothing of them.
-- With `PCG_WAITING_EDITS_ENABLED` off no edit waits so: its lock asks seven times, half a second apart, and it is refused.
+- The objects that come out have new IDs. The old ones stay in the graph's past, which can be looked at as it was at any time.
 
-### What becomes of an edit whose process dies in its write
-- Its objects stay locked for good under its operation ID, with some of its rows in, in any order when an earlier version made it.
-- A lookup of a supervoxel's root gives that of the last whole tree over it, `ChunkedGraph.get_whole_roots`: the object as it was before that edit.
-- The next edit on one of the objects finishes the dead one, then goes on, `GraphEditOperation.execute_past_dead`:
-  1. The lock must be older than `unfinished.DEAD_AFTER`, the longest the server lets a request run, or its process may live.
-  2. `unfinished.claim` locks the dead edit's log row for good, so one process tries it at a time.
-  3. `GraphEditOperation.finish` runs it again as of just before it, through the gate and the repair, writes at the present time, and sends its message before the log row that opens its objects.
-- A combined operation is finished as one edit, with every merge its log row lists.
-- When that try fails or dies too, an edit on the objects is refused with `unfinished.told`, and the first one `DEAD_AFTER` later tries again. What failed is in the server's log alone.
+### What happens in an edit
+1. **Find the objects.** The points give supervoxels, and each supervoxel the object it is in now.
+2. **Lock them.** Nobody else can change these objects until the edit ends. When somebody else is changing one, the edit [waits for its turn](../waiting_edits/README.md).
+3. **Work out what to change.** A merge has its one edge. A split looks for its cut.
+4. **Build the new tree.** From the changed edges up, each part that changed gets a new node, up to a new root. All other nodes are taken over as they are.
+5. **Tell the neighbours.** A node that touches a replaced one gets the ID of the node that took its place.
+6. **Check it.** The new tree is checked before any of it is written. Where an earlier edit left the tree damaged, the damage is [mended](repair/README.md) and the new tree built again.
+7. **Write it.** What makes the edit visible is written last, in one step: a reader sees all of the edit or nothing of it.
+8. **Answer.** The person gets the new IDs, and a worker makes the meshes of the new nodes.
 
-| never finished by the next edit | why |
+### What does an edit change
+A merge that joins `b` and `c`, parts of two objects in neighbouring chunks:
+
+```
+              before                                 after
+
+layer 4       R1             R2                          R3
+            /    \         /    \                 /    /    \    \
+layer 3    P      Q       S      T               P    Q'     S'   T
+           |      |       |      |               |    |      |    |
+layer 2    a      b       c      d               a    b' ─── c'   d
+```
+
+- New are `b'`, `c'`, the nodes above them, `Q'` and `S'`, and the root `R3`.
+- `a`, `d`, `P` and `T` are the old nodes. Only the parent of `P` and `T` changes.
+- `R1`, `R2`, `Q`, `S`, `b` and `c` are kept: the graph as it was before the merge is made of them.
+- A split goes the other way: one root gives way to two.
+
+### How does a split find its cut
+- It looks at the supervoxels in a box around the points, not at the whole object.
+- The cut is the set of edges with the least affinity in all that parts one colour from the other: where the segmentation was least sure, it is most likely wrong.
+- The points of one colour are first tied together, so the cut never runs between them.
+- When both colours lie in one supervoxel, there is no edge between them to cut. The supervoxel itself is [cut in two](sv_split/README.md) first.
+- Edges outside the box can still hold the two sides together. The object then stays one, and a further split where they meet parts it.
+
+### How does the graph stay right
+1. An edit joins and parts only what it was asked to, and builds each new node from edges between supervoxels.
+2. The gate, a check of every edit before it is written, stops an edit that would contradict what is stored.
+3. The repair mends damage that an edit meets, so people can go on editing there.
+
+- Nothing goes through the graph looking for damage. The edit that meets it finds it.
+
+### What if something goes wrong
+| what | then |
 |---|---|
-| an edit that ever began to split supervoxels | [what that wrote to the segmentation](sv_split/README.md#7-worker-crash-mid-write) would have to be taken back first, which nothing does |
-| any, with `PCG_EDIT_GATE_ENABLED` off | nothing would judge what is written |
-| any, by an edit of a script | it has no `publish_finished`, so nobody would mesh what it made |
+| somebody else is editing one of the objects | the edit waits, for 10 seconds at most |
+| both points of a merge lie in one object | it is refused: there is nothing to join |
+| the two colours of a split cannot be parted, or are not connected near the points | it is refused, and the message says why |
+| the edit meets damage that cannot be mended for sure | it fails, and nothing of it is written |
+| the server stops before it writes | nothing was changed, and the objects are free again after 3 minutes |
+| the server stops while it writes | the objects stay locked, and everyone sees them as they were before; the next edit on one of them finishes the first, then goes on |
 
-### What keeps the graph valid
-- Three parts, each in this package:
-  1. An edit makes no corrupt tree: the level 2 steps and the rebuild write only what supervoxel edges back.
-  2. The gate stops a damaged tree from spreading: no edit writes over an inconsistency it sees.
-  3. The repair mends a damaged tree the edit meets, so editing on or near it can go on; [its README](repair/README.md) says what it mends and what it leaves.
-- Nothing scans for damage: an edit that meets it is the detector.
+- Some edits are not finished so, and their objects stay locked until somebody looks into it: a split that had begun to cut supervoxels, any edit while the gate is off, and one that only scripts come across.
 
 ### What always holds
-| what always holds | why | kept by |
-|---|---|---|
-| an edit parts no pair it was not asked to cut, and joins none it was not asked to join | people say what belongs together, and the tree only follows | the level 2 steps, `add_edges` and `remove_edges` |
-| an edit writes its new nodes, the parent of each child they take and the edges of the nodes they touch; nothing else of a tree changes | an edit costs what it changes, not what its object holds, and the old tree stays to be read | `CreateParentNodes` in `edits.py` |
-| an edit judges what it builds before it writes any of it | what is written cannot be taken back | the gate, [`repair/`](repair/README.md) |
-| an edit that meets a contradiction mends it or fails, and never goes on with a warning | nobody reads a warning, and a wrong tree spreads with every edit built on it | the gate and the repair |
-| two edits never write one object: the lock that runs out by itself is taken again, for good, just before the write | a process can stand still for longer than its lock lasts | `RootLock` and `IndefiniteRootLock` in `locks.py` |
-| the rows that show an edit are written last: its roots', with the log row that ends it | a process that dies before them leaves every object as it was | `GraphEditOperation._write` in `operation.py` |
-| what one edit writes the next one reads | two edits that are each right alone can still go wrong in a row | tests that make edits one on another, [some of them at random](../../tests/graph/edits/README.md) |
-| merges and splits decide how edits work; an undo or a redo runs as one of them | an undo or a redo is rare, and what it needs is built in it alone | `operation.py` |
-
-### Which module may import which
-- Outside `repair/`, a module here imports from it only `records.py`, `exceptions.py` and `proof.py`, which import nothing else of repair but `history.py`.
-  - In the rest of the graph package only `operation.py` imports repair, handing `gate` to `add_edges` and `remove_edges` as their required `check`, and `check_edit` to the repair's own run.
-- Nothing here, nor `operation.py`, imports `waiting_edits/`.
-- `edges/` imports nothing from this package: stale resolution calls back the `unresolved` function its caller passes, and `proof.unresolved_damage` builds the edit's.
-- A module here imports within `pychunkedgraph` by relative path: its neighbours as `.utils`, the rest of the graph as `..cache`.
-- `tests/graph/test_imports.py` holds these rules.
-
-### What lives elsewhere
-| what | where | why |
-|---|---|---|
-| the operations, their write and the finishing of a dead one | `pychunkedgraph/graph/operation.py` | every caller's entry point |
-| the wait of an edit that meets a busy object, and merges made as one edit, their log rows, undo and history | `pychunkedgraph/graph/waiting_edits/` | it can be switched off, and no edit depends on it |
-| the resolution of stale cx edges | `pychunkedgraph/graph/edges/stale.py` | it is about edges |
-| the layer test `active_pairs` that resolution runs on | `pychunkedgraph/graph/edges/utils.py` | it is about edges |
-| the open edit's cells | `pychunkedgraph/graph/cache.py` | reads consult it too |
-| the coarser mips a supervoxel split leaves to a worker | `pychunkedgraph/graph/ocdbt/downsample.py` | it writes the segmentation's pyramid |
-
-### Where are the tests
-| module | tests, under `pychunkedgraph/tests` |
+| what always holds | why |
 |---|---|
-| `edits.py` | `graph/edits/`, `graph/test_stale_edges.py` |
-| `ids.py` | `graph/edits/test_ids.py` |
-| `cutting.py` | `graph/test_cutting.py`, `graph/edits/test_multicut.py` |
-| `sv_split/` | `graph/edits/test_edits_sv.py`, `graph/test_edges_sv.py`, `graph/test_coords_sv.py` |
-| `repair/` | `graph/test_check.py`, `graph/test_judging.py`, `graph/test_still_edges.py`, `graph/test_rebuild.py`, `graph/test_rejoin.py`, `graph/test_repair.py`, `graph/test_writes.py`, `graph/test_lone_edges.py`, `graph/test_left_out.py`, `graph/edits/test_random_repairs.py` |
-| `locks.py` | `graph/test_locks.py`, `graph/test_root_lock.py` |
-| an edit whose process dies in its write | `graph/edits/test_dead_edits.py` |
-| `err_dump.py` | `graph/edits/test_operation.py` |
-| the import rules | `graph/test_imports.py` |
+| an edit parts nothing it was not asked to cut, and joins nothing it was not asked to join | people say what belongs together, and the tree only follows |
+| an edit writes what it changes and nothing else of its objects | it costs what it changes, not what its objects hold, and the old tree stays to be read |
+| an edit is checked before any of it is written | what is written cannot be taken back |
+| an edit that meets a contradiction mends it or fails, and never goes on with a warning | nobody reads a warning, and a wrong tree spreads with every edit built on it |
+| two edits never write one object: an edit makes sure of its locks once more just before it writes | a server can stand still for longer than its locks last |
+| what shows an edit is written last | a server that stops before that leaves every object as it was |
+| what one edit writes, the next one can build on | two edits that are each right alone can still go wrong in a row |
+| merges and splits decide how edits work, and an undo or a redo runs as one of them | an undo or a redo is rare, so what it needs never changes how the others work |
+
+### What can be turned off
+| setting on the server | without it |
+|---|---|
+| `PCG_EDIT_GATE_ENABLED=0` | no edit is checked or mended before it is written |
+| `PCG_WAITING_EDITS_ENABLED=0` | an edit on an object somebody else is changing is refused after 3.5 seconds |
+| `PCG_PROFILER_ENABLED=0` | a slow edit leaves no record of where its time went |
+
+- Each is on unless set so.
+
+### What to read next
+- [Edits that wait](../waiting_edits/README.md): two people editing one object at once.
+- [The gate and the repair](repair/README.md): what damage is, and how an edit mends it.
+- [Splitting a supervoxel](sv_split/README.md): a cut inside the smallest piece.
+- [Edges](../edges/README.md): what joins two supervoxels, and what becomes of an edge when a node is replaced.
+- [`CLAUDE.md`](CLAUDE.md): for a change to this code, where each part is and what it must keep.
