@@ -19,6 +19,7 @@ from ..helpers import (
     build_graph,
     make_cg_with_row_key_lock_registry,
 )
+from .waiting_edits.helpers import SHORT, lease
 from ...graph import attributes, exceptions
 from ...graph.chunkedgraph import ChunkedGraph
 from ...graph.edits import locks
@@ -95,9 +96,10 @@ class TestGraphLocks:
 
     @pytest.mark.timeout(30)
     def test_a_lock_not_renewed_runs_out(self, asked):
+        lease(asked.cg, SHORT)
         assert asked.lock(asked.one) and not asked.lock(asked.other)
         assert asked.cg.client.renew_locks([asked.root], asked.one)
-        sleep(asked.cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
+        sleep(SHORT.total_seconds())
         assert asked.lock(asked.other, max_tries=10, waittime_s=0.5)
 
     @pytest.mark.timeout(30)
@@ -111,11 +113,12 @@ class TestGraphLocks:
     @pytest.mark.parametrize("held_before", [False, True])
     def test_a_lock_for_good_holds_until_it_is_let_go(self, asked, held_before):
         """Also past the end of the lock that runs out, where its operation has both."""
+        lease(asked.cg, SHORT)
         if held_before:
             assert asked.lock(asked.one)
         assert asked.lock(asked.one, for_good=True)
         if held_before:
-            sleep(asked.cg.meta.graph_config.ROOT_LOCK_EXPIRY.total_seconds())
+            sleep(SHORT.total_seconds())
         assert not asked.lock(asked.other)
         client = asked.cg.client
         assert client.unlock_indefinitely_locked_root(asked.root, asked.one)

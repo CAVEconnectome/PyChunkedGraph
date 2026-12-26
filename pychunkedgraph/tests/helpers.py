@@ -1,12 +1,13 @@
 import inspect
 import os
+import sys
 import threading
 import warnings
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, UTC
 from functools import reduce, wraps
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
 from unittest.mock import MagicMock
 
@@ -196,6 +197,101 @@ def label(cg, sv, layer=1):
     return to_label(cg, layer, sv.x, sv.y, sv.z, sv.seg)
 
 
+class _Column(NamedTuple):
+    """A column whose cells are written as the bytes storage gave for them."""
+
+    family_id: str
+    key: bytes
+
+    @staticmethod
+    def serialize(value: bytes) -> bytes:
+        return value
+
+
+class _Built(NamedTuple):
+    """A graph as `build_graph` first built it: what was patched then, what its edge files
+    would hold, what the build put in its settings, and each row it wrote, the cells of one
+    time together."""
+
+    patched: list[tuple[str, str, object]]
+    edges: Edges
+    settings: dict
+    rows: list[tuple[bytes, datetime, dict]]
+
+
+#: What this process has built, by backend, all that was asked of `build_graph` and what a
+#: test had patched of the code that builds.
+_BUILT: dict[tuple, _Built] = {}
+#: How the names of the modules a build runs begin; `test_helpers.py` holds it to a build.
+BUILD_CODE = (
+    "kvdbclient",
+    "pychunkedgraph.graph.cache",
+    "pychunkedgraph.graph.chunk",
+    "pychunkedgraph.graph.edges.",
+    "pychunkedgraph.graph.meta",
+    "pychunkedgraph.graph.ocdbt.meta",
+    "pychunkedgraph.graph.utils",
+    "pychunkedgraph.ingest",
+)
+
+
+#: By each of those modules and of their classes, its names as when first seen.
+_FIRST: dict[str, dict[str, object]] = {}
+#: The names Python itself adds to a class or a module as it is used.
+_BY_ITSELF = {"__slotnames__", "__warningregistry__"}
+
+
+def _patched() -> list[tuple[str, str, object]]:
+    """
+    The names of those modules and of their classes that stand for another object than
+    when first seen, as while a test patches them: where each is, its name, the object. A
+    name that is new is one, as where a class only inherits what is patched, but for a
+    module imported since; and so is one that is gone.
+    """
+    modules = [
+        (name, sys.modules[name])
+        for name in sorted(sys.modules)
+        if name.startswith(BUILD_CODE)
+    ]
+    classes = [
+        (f"{where}.{name}", one)
+        for where, module in modules
+        for name, one in vars(module).items()
+        if isinstance(one, type) and one.__module__ == where
+    ]
+    found = []
+    for where, owner in (*modules, *classes):
+        names = {n: one for n, one in vars(owner).items() if n not in _BY_ITSELF}
+        first = _FIRST.setdefault(where, names)
+        for name in first.keys() | names.keys():
+            one = names.get(name)
+            imported = name not in first and isinstance(one, ModuleType)
+            if first.get(name) is not one and not imported:
+                found.append((where, name, one))
+    return sorted(found, key=lambda one: one[:2])
+
+
+_patched()
+
+
+def _written(cg, before) -> list[tuple[bytes, datetime, dict]]:
+    """The rows of `cg`'s table but those of `before`, as `mutate_row` takes them."""
+    rows = []
+    for key, row in cg.client.read_all_rows().rows.items():
+        if key in before:
+            continue
+        by_time = defaultdict(dict)
+        for family, columns in row.cells.items():
+            for qualifier, cells in columns.items():
+                for cell in cells:
+                    at = cell.timestamp
+                    if isinstance(at, int):  # Microseconds, as Bigtable's client says.
+                        at = datetime.fromtimestamp(0, UTC) + timedelta(microseconds=at)
+                    by_time[at][_Column(family, qualifier)] = cell.value
+        rows += [(key, at, cells) for at, cells in by_time.items()]
+    return rows
+
+
 def build_graph(
     gen_graph,
     n_layers,
@@ -203,7 +299,7 @@ def build_graph(
     edges=(),
     *,
     timestamp=None,
-    atomic_chunk_bounds=None
+    atomic_chunk_bounds=None,
 ):
     """Build a test graph from named supervoxels and edges; parents derived, at one ts.
 
@@ -211,13 +307,29 @@ def build_graph(
     (name, name, affinity). Returns BuiltGraph(cg, sv); sv maps each name to its node id.
     The volume ends at the last chunk with a supervoxel, unless atomic_chunk_bounds says
     otherwise: the build reads every chunk along a parent's faces, empty ones too.
+    A graph asked again of the same code is not built again: its table gets the rows the
+    build wrote.
     """
     bounds = atomic_chunk_bounds
     if bounds is None:
         bounds = np.max([coord[:3] for coord in supervoxels.values()], axis=0) + 1
     cg = gen_graph(n_layers=n_layers, atomic_chunk_bounds=bounds)
-    ts = fake_timestamp() if timestamp is None else timestamp
     sv = {name: to_label(cg, 1, *coord) for name, coord in supervoxels.items()}
+    config, patched = repr(cg.meta.graph_config._replace(ID=None)), _patched()
+    asked = (type(cg.client), config, n_layers, tuple(bounds), timestamp)
+    asked += (repr(list(supervoxels.items())), repr(list(edges)))
+    asked += tuple((where, name, id(one)) for where, name, one in patched)
+    if asked in _BUILT:
+        built = _BUILT[asked]
+        cg.mock_edges += built.edges
+        cg.meta.custom_data.update(built.settings)
+        cg.update_meta(cg.meta, overwrite=True)
+        cg.client.write(
+            [cg.client.mutate_row(key, cells, at) for key, at, cells in built.rows]
+        )
+        return BuiltGraph(cg, sv)
+    before = set(cg.client.read_all_rows().rows)
+    ts = fake_timestamp() if timestamp is None else timestamp
     chunk = {name: tuple(coord[:3]) for name, coord in supervoxels.items()}
     members = {}
     for name in supervoxels:
@@ -232,10 +344,13 @@ def build_graph(
         pcoords = {tuple(np.array(c) // fanout ** (layer - 2)) for c in members}
         for pcoord in sorted(pcoords):
             add_parent_chunk(cg, layer, list(pcoord), time_stamp=ts, n_processes=1)
+    edges_, settings = Edges([], []) + cg.mock_edges, dict(cg.meta.custom_data)
+    # Kept with the graph, no object patched in can leave its ID to another.
+    _BUILT[asked] = _Built(patched, edges_, settings, _written(cg, before))
     return BuiltGraph(cg, sv)
 
 
-def _stored(cg) -> dict:
+def _stored(cg) -> dict[tuple, list]:
     """Every stored cell, by row, family and column. Of counters and locks, whose family
     keeps one version, the newest alone: the store drops the others when it likes."""
     one_kept = attributes.Concurrency.Counter.family_id

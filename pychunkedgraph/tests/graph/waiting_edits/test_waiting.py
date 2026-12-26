@@ -29,7 +29,7 @@ from ....graph.waiting_edits.locked import Taken, Waiters
 from ....graph.waiting_edits.waiting import _Waiting
 from ..edits import test_dead_edits as dead_edits
 from ..edits import test_random_edits as random_edits
-from .helpers import LONG, SHORT, Objects, lease
+from .helpers import SHORT, Objects, lease
 
 _LOGS, _LOCKS = attributes.OperationLogs, attributes.Concurrency
 _CODES = _LOGS.StatusCodes
@@ -937,7 +937,6 @@ def test_random_merges_asked_at_once_make_one_sound_object(
     monkeypatch.setattr(waiting_edits.waiting, "WAIT_S", 120)
     rng = np.random.default_rng(seed)
     cg, objects = random_edits._random_graph(gen_graph, rng)
-    lease(cg, LONG)
     if any_ids:
         monkeypatch.setattr(cg.id_client, "create_operation_id", _ids("random"))
     ids = np.array(sorted(set.union(*objects)), dtype=basetypes.NODE_ID)

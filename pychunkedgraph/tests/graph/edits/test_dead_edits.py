@@ -28,6 +28,10 @@ from .test_random_edits import _breaches, _show_stored
 _LOGS, _LOCK = attributes.OperationLogs, attributes.Concurrency.IndefiniteLock
 _SUCCESS = _LOGS.StatusCodes.SUCCESS.value
 
+#: The tests a sweep over every number of rows is made of, each of every so manieth
+#: number, from its own first on: workers can share them.
+SHARES = range(4)
+
 
 class Gone(BaseException):
     """The process is gone: as no code of its edit runs on, no `except Exception` sees it."""
@@ -255,6 +259,7 @@ def _kinds(graph: _Graph) -> dict:
 
 
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("first", SHARES)
 @pytest.mark.parametrize(
     "kind, mixed",
     [
@@ -269,16 +274,16 @@ def _kinds(graph: _Graph) -> dict:
     ],
 )
 def test_the_next_edit_finishes_one_that_died_after_any_number_of_rows(
-    graph, monkeypatch, kind, mixed
+    graph, monkeypatch, kind, mixed, first
 ):
     """
     Until then every supervoxel leads to the object as it was before the edit. Asked
     again, the edit finds it done: one message, of the edit that died, and none of its
     own. Also where an edit of an earlier version died, whose rows land in any order.
     """
-    cg, rng, finished = graph.cg, np.random.default_rng(5), 0
+    cg, rng, finished = graph.cg, np.random.default_rng([5, first]), 0
     ready, ask = _kinds(graph)[kind]
-    for rows in count():
+    for rows in count(first, len(SHARES)):
         ready()
         old, was_joined = set(graph.roots().values()), graph.joined()
         if _run(monkeypatch, cg.client, _after(rows, rng), ask, mixed) is not None:
@@ -305,22 +310,23 @@ def test_the_next_edit_finishes_one_that_died_after_any_number_of_rows(
         graph.assert_finished(died, old)
         graph.assert_in_history(died, old)
         finished += 1
-    assert finished > 12
+    assert finished > 2
 
 
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("first", SHARES)
 @pytest.mark.parametrize("kind", ["merge", "split"])
 def test_the_next_edit_finishes_one_whose_try_died_after_any_number_of_rows(
-    graph, monkeypatch, kind
+    graph, monkeypatch, kind, first
 ):
     """The try left every supervoxel leading to the object as it was, and what the next
     edit writes lies above the rows of the dead one and of the try."""
-    cg, rng, finished = graph.cg, np.random.default_rng(6), 0
+    cg, rng, finished = graph.cg, np.random.default_rng([6, first]), 0
     ready, ask = _kinds(graph)[kind]
-    for rows in count():
+    for rows in count(first, len(SHARES)):
         ready()
-        old, first = set(graph.roots().values()), _after(rng.integers(12), rng)
-        assert _run(monkeypatch, cg.client, first, ask) is None
+        old, died_at = set(graph.roots().values()), _after(rng.integers(12), rng)
+        assert _run(monkeypatch, cg.client, died_at, ask) is None
         died = _last_operation(cg)
         if _run(monkeypatch, cg.client, _after(rows, rng), ask) is not None:
             break
@@ -336,7 +342,7 @@ def test_the_next_edit_finishes_one_whose_try_died_after_any_number_of_rows(
         graph.assert_finished(died, old)
         graph.assert_in_history(died, old)
         finished += 1
-    assert finished > 12
+    assert finished > 2
 
 
 @pytest.mark.timeout(180)

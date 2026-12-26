@@ -9,11 +9,11 @@ Two workflows drive CI and releases for PyChunkedGraph.
 
 ## `main.yml` — CI
 
-Runs on every push and pull request targeting `main` or `pcgv3`. One `unit-tests` job:
+Runs on every push and pull request targeting `main` or `pcgv3`. Four `unit-tests` jobs side by side, two for each storage backend, each with half of the tests:
 
 1. Builds the Docker image locally with Buildx (`load: true`, not pushed), tagged with the commit SHA, using the GitHub Actions layer cache.
-2. Runs `pytest` with coverage inside the container against `pychunkedgraph/tests`, across every CPU (`-n auto`) and on every storage backend (`PCG_TEST_BACKENDS=all`). Locally the variable left unset tests Bigtable alone, `all` tests every backend, and a comma-separated list such as `PCG_TEST_BACKENDS=hbase` names them; `-n auto` needs `pytest-xdist`, which `requirements-dev.txt` holds.
-3. Copies `coverage.xml` out and uploads it to Codecov — runs even when tests fail, and a Codecov upload error does not fail the build.
+2. Runs `pytest` inside the container, with no network, against `pychunkedgraph/tests`, across every CPU (`-n logical`), on the job's storage backend (`PCG_TEST_BACKENDS`) and for its half of the tests (`PCG_TEST_PART`). How to run them locally is in [the tests' README](../../pychunkedgraph/tests/README.md).
+3. On Bigtable measures coverage too, copies `coverage.xml` out and uploads it to Codecov, which joins the two halves — runs even when tests fail, and a Codecov upload error does not fail the build.
 4. Removes the test container.
 
 Secrets: `CODECOV_TOKEN`.

@@ -1,8 +1,12 @@
 """The storage backends a test run exercises, as `PCG_TEST_BACKENDS` selects them."""
 
-import pytest
+import re
+from pathlib import Path
 
-from .conftest import DEFAULT_BACKEND, running_instance, selected_harnesses
+import pytest
+from kvdbclient import available_backends
+
+from .conftest import DEFAULT_BACKEND, part_of, running_instance, selected_harnesses
 
 
 class _Harness:
@@ -44,6 +48,29 @@ def test_a_name_no_backend_has_is_a_usage_error():
 def test_a_selected_backend_with_no_local_instance_fails_its_test():
     with pytest.raises(pytest.fail.Exception, match="other"):
         running_instance("other", {DEFAULT_BACKEND: object()})
+
+
+def _ci_runs(key: str) -> list[str]:
+    """The values of `key` that CI has a job for."""
+    workflow = Path(__file__).parents[2] / ".github" / "workflows" / "main.yml"
+    (named,) = re.findall(rf"^ +{key}: \[(.*)\]$", workflow.read_text(), re.MULTILINE)
+    return named.split(", ")
+
+
+def test_ci_has_a_job_for_every_backend():
+    """They are named there, where a run of `all` finds a new one by itself."""
+    assert sorted(_ci_runs("backend")) == sorted(available_backends())
+
+
+def test_the_parts_ci_runs_are_every_test_once():
+    """Shared one by one, so that a long test's cases do not all go to one."""
+    tests = list(range(11))
+    parts = [part_of(tests, part) for part in _ci_runs("part")]
+    assert sorted(sum(parts, [])) == tests
+    assert max(map(len, parts)) - min(map(len, parts)) <= 1
+    assert part_of(tests, None) == part_of(tests, "") == tests
+    with pytest.raises(pytest.UsageError, match="no part"):
+        part_of(tests, "3/2")
 
 
 def test_a_selected_backend_gets_its_own_local_instance():
