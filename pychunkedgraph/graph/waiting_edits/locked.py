@@ -16,6 +16,7 @@ import numpy as np
 from kvdbclient.id_arrays import setdiff1d, union1d
 
 from .. import attributes, basetypes, serializers, types
+from ..cache import forget
 from ..edits import locks, unfinished
 from ..exceptions import LockingError
 
@@ -191,6 +192,10 @@ class Taken(locks.RootLock):
         if not self.cg.client.renew_locks(self.locked_root_ids, self.operation_id):
             raise LockingError("An object taken along is no longer held.")
         self.lock_acquired = True
+        # An object can have been read before it was seen whole and held.
+        forget(self.cg)
+        if self.meanwhile is not None:
+            self.meanwhile()
         return self
 
     def __exit__(self, *raised) -> None:

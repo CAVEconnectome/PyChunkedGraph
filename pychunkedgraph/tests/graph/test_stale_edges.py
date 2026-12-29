@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 
 import datetime
+from functools import partial
+from itertools import count
 
 from cachetools import LRUCache
 
@@ -20,8 +22,10 @@ from ...graph.edges import stale
 from ...graph.edges.stale import Staleness, get_latest_edges_wrapper
 from ...graph.edges.stale import get_stale_nodes, get_new_nodes
 from ...graph.edits.repair import proof
+from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.proof import unresolved_damage
 from ...ingest.upgrade import parent_layer as upgrade_parent_layer
+from .edits import test_dead_edits as dead_edits
 
 
 class TestStaleEdges:
@@ -652,6 +656,28 @@ class TestStaleNamesReplaced:
         found, lost, _, apart = stale._far_parents(cg, pairs, partners, None)
         assert found.far.size == 0 and lost.tolist() == [far]
         assert apart.tolist() == [cg.get_parent(sv["bz"])]
+
+    @pytest.mark.timeout(180)
+    def test_it_is_left_apart_too_whatever_a_dead_edit_landed_on_its_other_object(
+        self, gen_graph, no_dumps, monkeypatch
+    ):
+        """That object is live until the edit has ended, though its next root has no row,
+        though the climb from `bz` breaks; and so is `bz`'s own after it."""
+        for rows in count():
+            cg, sv, far, _ = _far_cut(partial(gen_graph, graph_id=f"cut-{rows}"))
+            ends = dict(source_ids=sv["e"], sink_ids=sv["bz"], mincut=False)
+            landing = dead_edits._after(rows, np.random.default_rng(rows))
+            ask = lambda: cg.remove_edges("user", **ends)
+            gone = dead_edits._run(monkeypatch, cg.client, landing, ask) is None
+            pairs, partners = edges([sv["a"], sv["bz"]]), np.array(
+                [far], dtype=np.uint64
+            )
+            found, *_, apart = stale._far_parents(cg, pairs, partners, None)
+            assert found.far.size == 0, rows
+            assert apart.tolist() == [cg.get_parent(sv["bz"])], rows
+            if not gone:
+                break
+        assert rows > 5
 
     @pytest.mark.timeout(60)
     def test_two_stale_partners_of_one_chain_are_one_partner_paired_once(

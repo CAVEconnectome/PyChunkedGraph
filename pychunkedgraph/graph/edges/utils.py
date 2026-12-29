@@ -171,7 +171,8 @@ def active_pairs(
     if len(pairs) == 0:
         return np.zeros(0, dtype=bool)
     layers = cg.get_cross_chunk_edges_layer(pairs)
-    tops = cg.get_roots(
+    # One end can be in another object, which another edit writes at the moment.
+    tops = cg.get_roots_beside_writes(
         np.asarray(pairs).ravel(),
         stop_layer=np.repeat(layers + 1, 2),
         time_stamp=time_stamp,

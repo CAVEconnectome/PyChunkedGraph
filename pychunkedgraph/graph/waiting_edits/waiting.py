@@ -335,7 +335,12 @@ class _Waiting:
         combined = CombinedMergeOperation(
             self.cg, {self.operation_id: self.edit, **merges}
         )
-        combined.root_lock = lambda *_, **__: lock
+
+        def held(*_, meanwhile, **__) -> Taken:
+            lock.meanwhile = meanwhile
+            return lock
+
+        combined.root_lock = held
         roots = lock.locked_root_ids
         try:
             made = combined.execute(operation_id=lock.operation_id)

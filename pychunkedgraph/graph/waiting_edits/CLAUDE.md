@@ -42,7 +42,7 @@
    1. `Taken.hold_free` locks its own roots, then reads them, and gives up the lead when it did not get them all; its next lead goes by the same ID.
    2. `_take_along` climbs from every supervoxel of those merges at once, keeps those that link up, `_linked`, locks their other roots, and drops each merge a root of which it did not get.
    3. It claims the log row of its own merge and of each left, `Waiters.claim`; it keeps those it got and that still link up, and lets go of every other claim and root.
-   4. `CombinedMergeOperation.execute` runs as any edit, under the locks held; `Taken.renewed` keeps them from running out.
+   4. `CombinedMergeOperation.execute` runs as any edit, under the locks held; `Taken.renewed` keeps them from running out, and what was read before it entered them is dropped, as under any edit's lock.
    5. The leader sends the one message and returns its own ID with no level 2 node, so its handler sends none.
 5. Each merge taken along sees the claim at its next look. Once its row names the combined operation and that has ended, the root logged there is its answer.
 6. An edit that goes alone locks its roots, checks that none is replaced, then claims its own log row, `_own_lock`: who holds the objects decides.

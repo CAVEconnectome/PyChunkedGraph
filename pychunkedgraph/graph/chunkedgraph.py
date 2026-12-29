@@ -19,6 +19,7 @@ from pychunkedgraph.graph import ClientType
 from pychunkedgraph.graph import get_client_class
 from pychunkedgraph.graph import get_default_client_info
 from .cache import edge_files
+from .cache import forget
 from .cache import newest_cells
 from .meta import ChunkedGraphMeta
 from pychunkedgraph.graph import basetypes
@@ -29,6 +30,8 @@ from pychunkedgraph.graph import get_valid_timestamp
 from .edges import EDGE_TYPES
 from .edges import Edges
 from .edges import utils as edge_utils
+from .edges.stale import get_ancestors
+from .edits.unfinished import are_open
 from .edits.unfinished import are_whole
 from .chunks import utils as chunk_utils
 from .chunks import hierarchy as chunk_hierarchy
@@ -558,20 +561,104 @@ class ChunkedGraph:
         edit is still writing, or its process died: the climb is made again as of just
         before it, as it left the tree it replaces as it was.
         """
+        return self._last_whole(node_ids, get_valid_timestamp(time_stamp))[0]
+
+    def _last_whole(
+        self, node_ids, time_stamp: datetime.datetime, stored: bool = False
+    ) -> typing.Tuple[np.ndarray, np.ndarray]:
+        """`get_whole_roots`, and as of when each of those trees is read."""
         node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
-        time_stamp = get_valid_timestamp(time_stamp)
-        roots = self.get_roots(node_ids, time_stamp=time_stamp, fail_to_zero=True)
-        found, at = np.unique(roots, return_inverse=True)
+        climb = dict(time_stamp=time_stamp, fail_to_zero=True, stored=stored)
+        roots = self.get_roots(node_ids, **climb)
+        times = np.full(node_ids.size, time_stamp)
+        found, at = unique(roots, return_inverse=True)
         # A root asked for itself is its own answer, as `get_roots` gives it.
         broken = np.flatnonzero(~are_whole(self, found)[at] & (roots != node_ids))
         if broken.size == 0:
-            return roots
+            return roots, times
         roots[broken] = 0
         moved = self._last_moved(node_ids[broken], time_stamp)
         for stamp in unique(moved[moved > _NEVER]):
             those = broken[moved == stamp]
             before = stamp - datetime.timedelta(milliseconds=1)
-            roots[those] = self.get_whole_roots(node_ids[those], before)
+            its = self._last_whole(node_ids[those], before, stored)
+            roots[those], times[those] = its
+        return roots, times
+
+    def get_live_roots(
+        self,
+        node_ids: typing.Sequence[np.uint64],
+        time_stamp: typing.Optional[datetime.datetime] = None,
+        *,
+        stored: bool = False,
+    ) -> np.ndarray:
+        """
+        The root of the object each of `node_ids` is in, 0 for one in none, as an edit
+        replaced the last root over it and left it out. While an edit writes, or after one
+        died doing so, that is the object it replaces, as `get_whole_roots` has it.
+        """
+        node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
+        time_stamp = get_valid_timestamp(time_stamp)
+
+        def live(roots: np.ndarray, when: datetime.datetime) -> np.ndarray:
+            asked = unique(roots[roots != 0])
+            latest = asked[self.is_latest_roots(asked, when)] if asked.size else asked
+            return np.where(isin(roots, latest), roots, 0)
+
+        climb = dict(time_stamp=time_stamp, fail_to_zero=True, stored=stored)
+        roots = live(self.get_roots(node_ids, **climb), time_stamp)
+        left = np.flatnonzero(roots == 0)
+        if left.size:
+            whole, times = self._last_whole(node_ids[left], time_stamp, stored)
+            for when in unique(times):
+                roots[left[times == when]] = live(whole[times == when], when)
+        return roots
+
+    def get_roots_beside_writes(
+        self,
+        node_ids: typing.Sequence[np.uint64],
+        *,
+        stop_layer: int = None,
+        time_stamp: typing.Optional[datetime.datetime] = None,
+        stored: bool = False,
+    ) -> np.ndarray:
+        """
+        `get_roots` for an edit that meets nodes of other objects than its own. A climb
+        that breaks in an object another edit is writing, or died writing, is made as of
+        just before that edit, which leaves what it replaces as it was. Whatever else
+        breaks one is `get_roots`'s to answer.
+        """
+        node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
+        time_stamp = get_valid_timestamp(time_stamp)
+        top = self.meta.layer_count if stop_layer is None else stop_layer
+        tops = np.broadcast_to(np.asarray(top), node_ids.shape)
+
+        def climb(at: np.ndarray, when: datetime.datetime, to_zero: bool) -> np.ndarray:
+            named = dict(stop_layer=tops[at], stored=stored, fail_to_zero=to_zero)
+            return self.get_roots(node_ids[at], time_stamp=when, **named)
+
+        roots, seen = climb(np.arange(node_ids.size), time_stamp, True), None
+        beside = np.zeros(node_ids.size, dtype=bool)
+        while (left := np.flatnonzero((roots == 0) & (node_ids != 0))).size:
+            whole, times = self._last_whole(node_ids[left], time_stamp, stored)
+            held = are_open(self, whole, times, time_stamp)
+            for before in unique(times[held]):
+                those = left[held & (times == before)]
+                roots[those], beside[those] = climb(those, before, True), True
+            if held.all():
+                break
+            # Of a write that ended between two reads, or of damage: read anew.
+            left, found = left[~held], (whole[~held].tolist(), times[~held].tolist())
+            over = get_ancestors(
+                self, node_ids[left], self.meta.layer_count, time_stamp
+            )
+            forget(self, union1d(node_ids[left], over))
+            if found == seen:
+                # No write ended there since the last look.
+                rest = np.flatnonzero(~beside)
+                roots[rest] = climb(rest, time_stamp, False)
+                break
+            roots[left], seen = climb(left, time_stamp, True), found
         return roots
 
     def _last_moved(self, node_ids: np.ndarray, time_stamp) -> np.ndarray:

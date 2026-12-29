@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from kvdbclient.base import OPERATION_IDS_END
 
-from ...helpers import spy, while_written, write_cell
+from ...helpers import SV, build_graph, spy, while_written, write_cell
 from ....graph import attributes, basetypes, operation, types, waiting_edits
 from ....graph.cache import request_scope
 from ....graph.edits import locks, unfinished
@@ -549,6 +549,33 @@ def test_a_merge_is_not_given_up_while_another_makes_it(row, monkeypatch, at):
     assert given_up == [False] and not late._withdraw()
     assert look(late).new_root_ids.tolist() == [row.root("a")]
     row.assert_sound()
+
+
+@pytest.mark.timeout(60)
+def test_what_was_read_before_a_lock_took_its_objects_is_read_again(
+    gen_graph, monkeypatch
+):
+    """An object can have been read while the edit before it still wrote it: a combined
+    edit asks storage again for all it reads once it holds the objects."""
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=3,
+        supervoxels={"a": SV(), "b": SV(x=1)},
+        edges=[("a", "b", 0.5)],
+    )
+    svs, seen = np.array(list(sv.values()), dtype=np.uint64), []
+    spy(monkeypatch, type(cg.client), "read_nodes", lambda *_, **__: seen.append(1))
+    with request_scope(cg):
+        taken = Taken(cg, cg.id_client.create_operation_id())
+        assert taken.hold_free(np.unique(cg.get_roots(svs))).size == 1
+        cg.get_parents(svs)
+        seen.clear()
+        cg.get_parents(svs)
+        assert not seen
+        with taken:
+            seen.clear()
+            cg.get_parents(svs)
+        assert seen
 
 
 @contextmanager

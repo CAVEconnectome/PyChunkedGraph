@@ -33,11 +33,13 @@ from . import types
 from .ocdbt import write_seg_chunks
 from .edits.dry_run import is_dry_run
 from pychunkedgraph.graph import attributes
+from .edges import Edges
+from .edges.stale import get_ancestors
 from .edges.utils import get_edges_status
 from pychunkedgraph.graph import basetypes
 from pychunkedgraph.graph import serializers
 from .cache import edit_scope, forget, new_nodes, replaced_level2, request_scope
-from .cache import state_level2
+from .cache import keep_ahead, read_ahead, state_level2, taken_ahead
 from .edits.ids import IdMaker
 from .edits.cutting import Cut, SvSplitRequired, local_graph, run_multicut
 from .exceptions import ListedTwice
@@ -431,6 +433,18 @@ class GraphEditOperation(ABC):
             is_undo=False,
             multicut_as_split=multicut_as_split,
         )
+
+    def _climbed(self, root_ids: np.ndarray) -> np.ndarray:
+        """Its supervoxels and every node over them, up to `root_ids`, as its request keeps
+        them."""
+        sides, top = unique(np.concatenate(self._sides())), self.cg.meta.layer_count
+        over = get_ancestors(self.cg, sides, top - 1, self.parent_ts)
+        return unique(np.concatenate([sides, over, root_ids]))
+
+    def _read_ahead(self, root_ids: np.ndarray, climbed: np.ndarray) -> None:
+        """Begin what this edit reads first of the trees under `root_ids`, live and whole,
+        beside the taking of their locks: the nodes `climbed` over its supervoxels."""
+        keep_ahead(self.cg, climbed)
 
     @abstractmethod
     def _update_root_ids(self) -> np.ndarray:
@@ -936,21 +950,22 @@ class GraphEditOperation(ABC):
         t_edit_start = time.time()
         with request_scope(self.cg):
             root_ids = self._update_root_ids()
-            # The lock judges its roots from storage, so a root another edit replaced
-            # since this request read it leads the lock to its successors.
-            forget(self.cg, root_ids)
+            splits, ahead = self.cg.meta.ocdbt_seg, None
+            if not splits:
+                ahead = partial(self._read_ahead, root_ids, self._climbed(root_ids))
             with self.root_lock(
                 root_ids,
                 operation_id=operation_id,
                 privileged_mode=self.privileged_mode,
+                meanwhile=ahead,
             ) as lock:
                 locked = {int(root) for root in lock.locked_root_ids}
                 moved = locked != {int(root) for root in root_ids}
-                # The rows kept from before the lock are the locked trees' own while their
-                # roots are, but where supervoxels can be split: a split writes the rows
-                # of its supervoxels and their parents under a root it leaves in place
-                # when it then fails.
-                if lock.lock_acquired and (moved or self.cg.meta.ocdbt_seg):
+                # What was read since the lock dropped the rest is the locked trees' own
+                # while their roots are, but where supervoxels can be split: a split
+                # writes the rows of its supervoxels and their parents under a root it
+                # leaves in place when it then fails.
+                if lock.lock_acquired and (moved or splits):
                     forget(self.cg)
                 self.cg.meta.custom_data["operation_id"] = operation_id
                 timestamp = self.cg.client.get_consolidated_lock_timestamp(
@@ -1474,6 +1489,20 @@ class MulticutOperation(GraphEditOperation):
             raise ListedTwice(twice)
         return self._build(operation_id, timestamp, repair, removed=self.removed_edges)
 
+    def _read_ahead(self, root_ids: np.ndarray, climbed: np.ndarray) -> None:
+        """The region too, which is the same as long as the root is the object's."""
+        super()._read_ahead(root_ids, climbed)
+        read_ahead(self.cg, partial(self._region, int(root_ids[0])))
+
+    def _region(self, root_id: int) -> Tuple[Edges, np.ndarray]:
+        """`local_graph` of the object in the box around the points."""
+        box = get_bbox(
+            self.source_coords,
+            self.sink_coords,
+            self.cg.meta.split_bounding_offset,
+        )
+        return local_graph(self.cg, root_id, box, self.parent_ts)
+
     def _run_multicut(self, operation_id):
         """Build the local subgraph and run multicut; returns the tagged result, and the
         level 2 nodes `local_graph` met that list one supervoxel twice.
@@ -1498,12 +1527,7 @@ class MulticutOperation(GraphEditOperation):
             ).tolist()
         )
 
-        bbox = get_bbox(
-            self.source_coords,
-            self.sink_coords,
-            self.cg.meta.split_bounding_offset,
-        )
-        edges, twice = local_graph(self.cg, root_ids.pop(), bbox, self.parent_ts)
+        edges, twice = taken_ahead(self.cg) or self._region(root_ids.pop())
         if len(edges) == 0:
             raise PreconditionError("No local edges found.")
 

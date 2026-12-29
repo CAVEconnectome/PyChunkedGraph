@@ -190,6 +190,8 @@ class _Climbs:
         tops = [self.tops.get(key, key[0]) for key in zip(nodes, stops)]
         return np.array(tops, dtype=basetypes.NODE_ID)
 
+    get_roots_beside_writes = get_roots
+
     def get_subgraph(self, root_ids, **_):
         return self.edges
 

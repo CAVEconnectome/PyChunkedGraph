@@ -45,7 +45,9 @@
 ### How does an edit run
 1. `../operation.py` takes the request, a merge, a split, an undo or a redo, each through `GraphEditOperation.execute`.
 2. It locks the roots, then runs the edit once, strict: damage that run meets fails it.
-3. A split between points reads its box, `cutting.local_graph`, and asks `cutting.run_multicut` for the edges to remove, and `sv_split` first when a supervoxel must be split.
+   - What the request read before is dropped once the lock finds the trees whole, `RootLock._await_whole`: the edit before could have had half its rows in then.
+   - The nodes over the edit's supervoxels, which its run climbs first, are read again by one read beside the lock, `GraphEditOperation._read_ahead`; where supervoxels can be split all is dropped again after the lock, and nothing is begun.
+3. A split between points reads its box, `cutting.local_graph`, begun while the lock is taken, `MulticutOperation._read_ahead`, and asks `cutting.run_multicut` for the edges to remove, and `sv_split` first when a supervoxel must be split.
 4. The level 2 step makes the new level 2 nodes; `CreateParentNodes.run` rebuilds every parent above them and updates their cx partners.
 5. The gate, `repair.gate.gate`, judges what the run would write, unless `PCG_EDIT_GATE_ENABLED` is off; any finding fails the run.
 6. An edit whose run met damage, when it can run again, is retried in rounds that repair it; the first one the gate passes is written.
@@ -57,6 +59,8 @@
 ### How is a dead edit finished
 - An edit whose process died in its write left its objects locked for good under its operation ID, with some of its rows in, in any order when an earlier version made it.
 - A lookup of a supervoxel's root gives that of the last whole tree over it, `ChunkedGraph.get_whole_roots`.
+- An edit of an object that touches one of them goes on. It asks of supervoxel edges between the two whether they are active, `active_pairs`, and a supervoxel split asks whose object each partner is in; where the climb from the other end meets a parent with no row, it is made as of just before the dead edit, `ChunkedGraph.get_roots_beside_writes`, as beside an edit that still writes. The lock for good and the log row prove whose that parent is; any other parent with no row fails the edit.
+  - Read as of a time gone by, as finishing an edit or undoing one does, an edit that was open then counts as open though it has ended since: its root got its successors later than that time, `unfinished.are_open`.
 - The next edit on one of the objects finishes the dead one, then goes on, `GraphEditOperation.execute_past_dead`:
   1. The lock must be older than `unfinished.DEAD_AFTER`, the longest the server lets a request run, or its process may live.
   2. `unfinished.claim` locks the dead edit's log row for good, so one process tries it at a time.
@@ -77,6 +81,7 @@
 | writes what it changes and nothing else: its new nodes, the parent of each child they take and the edges of the nodes they touch | `CreateParentNodes` in `edits.py` |
 | is checked before any of it is written | the gate, `repair/` |
 | mends a contradiction or fails | the gate and the repair |
+| goes by its objects as they are once whole and held, never by what was read while another edit wrote them | `RootLock._await_whole` in `locks.py`, and `Taken` in `../waiting_edits/locked.py` for merges made as one |
 | two edits never write one object: the lock that runs out by itself is taken again, for good, just before the write | `RootLock` and `IndefiniteRootLock` in `locks.py` |
 | what shows it is written last: its roots' rows, with the log row that ends it | `GraphEditOperation._write` in `../operation.py` |
 | what one edit writes, the next one can build on | tests that make edits one on another, some of them at random, `tests/graph/edits/` |

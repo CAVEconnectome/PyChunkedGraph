@@ -58,6 +58,11 @@ def has_ended(cg, operation_id: np.uint64) -> bool:
     return succeeded and bool(have_rows(cg, row[_LOGS.RootID][0].value).all())
 
 
+def _holders(cg, roots: np.ndarray) -> dict[np.uint64, np.uint64]:
+    """By each of `roots` that is locked for good, the operation that holds it so."""
+    return {root: cells[0].value for root, cells in _read(cg, roots, _LOCK).items()}
+
+
 def are_whole(cg, roots: np.ndarray) -> np.ndarray:
     """
     Whether the tree under each of `roots` is all there: the root has its row, and the
@@ -69,10 +74,8 @@ def are_whole(cg, roots: np.ndarray) -> np.ndarray:
     replaced = {
         root: row[_FORMER][0].value for root, row in rows.items() if _FORMER in row
     }
-    locked = _read(
-        cg, _together(row[_FORMER][0] for row in rows.values() if _FORMER in row), _LOCK
-    )
-    holder = {root: cells[0].value for root, cells in locked.items()}
+    formers = _together(row[_FORMER][0] for row in rows.values() if _FORMER in row)
+    holder = _holders(cg, formers)
     ended = {operation: has_ended(cg, operation) for operation in set(holder.values())}
 
     def is_whole(root) -> bool:
@@ -83,11 +86,35 @@ def are_whole(cg, roots: np.ndarray) -> np.ndarray:
     return isin(roots, whole)
 
 
+def are_open(
+    cg, roots: np.ndarray, times: np.ndarray, time_stamp: datetime
+) -> np.ndarray:
+    """
+    Whether each of `roots`, 0 for none, was being replaced at `time_stamp` by an edit that
+    had not ended then, and that began no later than right after the time in step in
+    `times`: so it wrote what is there since. It writes still, or its process died; or it
+    was finished later, which gave the root those that replace it a time past `time_stamp`.
+    """
+    asked, began = unique(roots[roots != 0]), {}
+    held = _holders(cg, asked)
+    open_ = {one for one in set(held.values()) if not has_ended(cg, one)}
+    holder = {root: one for root, one in held.items() if one in open_}
+    for root, row in _read(cg, asked, [_NEW, _LOGS.OperationID]).items():
+        if _NEW in row and row[_NEW][0].timestamp > time_stamp:
+            holder.setdefault(root, row[_LOGS.OperationID][0].value)
+    for operation in set(holder.values()):
+        when = cg.client.read_node(operation, properties=_LOGS.OperationTimeStamp)
+        if when:
+            began[operation] = just_before(when)
+    makers = [holder.get(root) for root in roots]
+    since = [maker in began and began[maker] <= at for maker, at in zip(makers, times)]
+    return np.array(since, dtype=bool)
+
+
 def held_by(cg, roots: np.ndarray, operation_id: np.uint64) -> np.ndarray:
     """Whether `operation_id` holds each of `roots` locked for good."""
-    locked = _read(cg, roots, _LOCK).items()
-    held = [root for root, cells in locked if cells[0].value == operation_id]
-    return np.isin(roots, held)
+    holder = _holders(cg, roots).items()
+    return isin(roots, [root for root, maker in holder if maker == operation_id])
 
 
 def _dead_before() -> datetime:

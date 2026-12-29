@@ -1131,6 +1131,63 @@ def test_what_a_request_worked_out_goes_with_its_rows_and_ends_with_it(drop):
     assert cache.worked_out(graph) == {}
 
 
+class TestReadAhead:
+    """What `read_ahead` began is given once, and only while no row was forgotten."""
+
+    @staticmethod
+    def _begun(graph) -> list[str]:
+        """A read of a row begun ahead, which gives way once, as one sent to storage does;
+        what is told of its end."""
+        ended = []
+
+        def read():
+            try:
+                overlap.sent()
+                return graph.parents([1])
+            finally:
+                ended.append("ended")
+
+        cache.read_ahead(graph, read)
+        return ended
+
+    @staticmethod
+    def _graph(takes_turns: bool = True) -> _Graph:
+        graph = _Graph(parents={1: 2})
+        graph.client.takes_turns = takes_turns
+        return graph
+
+    def test_it_is_given_once(self):
+        graph = self._graph()
+        with request_scope(graph):
+            ended = self._begun(graph)
+            assert not ended
+            assert cache.taken_ahead(graph) == {1: 2} and ended
+            assert cache.taken_ahead(graph) is None
+
+    @pytest.mark.parametrize("rows", [None, [7]], ids=["every row", "one"])
+    def test_it_goes_with_any_row_forgotten(self, rows):
+        graph = self._graph()
+        with request_scope(graph):
+            ended = self._begun(graph)
+            cache.forget(graph, rows)
+            assert ended and cache.taken_ahead(graph) is None
+        assert not graph.asked
+
+    def test_it_ends_with_the_request(self):
+        graph = self._graph()
+        with request_scope(graph):
+            ended = self._begun(graph)
+        assert ended and not graph.asked
+        assert cache.taken_ahead(graph) is None
+
+    def test_a_client_that_waits_for_each_call_begins_none(self):
+        graph = self._graph(takes_turns=False)
+        with request_scope(graph):
+            assert not self._begun(graph)
+            assert cache.taken_ahead(graph) is None
+        assert not graph.asked
+
+
 def test_forgetting_with_no_request_open_does_nothing():
     """Nothing is kept outside a request, so there is nothing to drop."""
     client = SimpleNamespace()

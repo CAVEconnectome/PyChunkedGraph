@@ -37,12 +37,13 @@
 | the children a node lists never change, but where a supervoxel is split | an edit writes a child list only for a node it makes, `set_children` in `cache.py` |
 | a read at a time gives the newest value up to then | the time each read of `chunkedgraph.py` takes |
 | all cells of an edit hold one time, taken from the storage server | the lock's own time, `GraphEditOperation.execute` in `operation.py` |
-| while an edit writes, or after one died doing so, a lookup gives the last whole tree | `get_whole_roots` in `chunkedgraph.py` |
+| while an edit writes, or after one died doing so, a lookup gives the last whole tree, and an edit of an object beside it reads that one | `get_whole_roots` and `get_roots_beside_writes` in `chunkedgraph.py` |
 | what an edit has stated and not written is kept in one place, and a read answers from it before it asks storage | `newest_cells` in `cache.py` |
 | a child's parent is stated with the whole list of its node's children, and written with it: thousands of supervoxels share one | `set_children` and `_Parents` in `cache.py` |
 | a read with `stored=True` leaves out what the edit stated: a check of the tree as it was must not see the new one | `newest_cells` in `cache.py` |
 | everything an edit reads of the graph is of one time, just before its own | `parent_ts`, which `operation.py` hands to every step |
 | a graph object holds one edit at a time, and a server gives each edit a copy of its own | `edit_scope` in `cache.py`, `get_edit_cg` in `app/app_utils.py` |
 | what a request has read is kept for that request alone | `request_scope` in `cache.py` |
+| what is read of an object while its lock is taken is used under it only if no row was forgotten since | `read_ahead` and `taken_ahead` in `cache.py` |
 | graphs of one segmentation share it, and what an edit changes in it is kept with the graph | `ocdbt/main.py` |
 | an edit writes voxels only to split a supervoxel | `edits/sv_split/`, the one caller of `write_seg_chunks` |
