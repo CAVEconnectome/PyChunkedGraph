@@ -44,6 +44,7 @@ from .edits.ids import IdMaker
 from .edits.cutting import Cut, SvSplitRequired, local_graph, run_multicut
 from .exceptions import ListedTwice
 from .exceptions import LockingError
+from .exceptions import NoCut
 from .exceptions import PreconditionError
 from .exceptions import PostconditionError
 from .edits.repair import gate
@@ -522,7 +523,7 @@ class GraphEditOperation(ABC):
         except PreconditionError as err:
             raise PreconditionError(err) from err
         except PostconditionError as err:
-            raise PostconditionError(err) from err
+            raise type(err)(err) from err
         except (AssertionError, RuntimeError) as err:
             if isinstance(err, DamagedHierarchy):
                 raise
@@ -1479,7 +1480,7 @@ class MulticutOperation(GraphEditOperation):
         assert isinstance(result, Cut), f"unexpected multicut result: {result!r}"
         self.removed_edges = result.atomic_edges
         if not self.removed_edges.size:
-            raise PostconditionError("Mincut could not find any edges to remove.")
+            raise NoCut("Mincut could not find any edges to remove.")
         if twice.size and not (repair is not None and repair.retry):
             # The repair judges the object along the cut too.
             ends = self.cg.get_parents(

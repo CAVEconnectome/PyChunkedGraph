@@ -14,7 +14,7 @@ from flask import current_app, g, jsonify, request
 from cloudfiles import compression
 
 from pychunkedgraph import get_logger
-from pychunkedgraph.graph.exceptions import ClientError, LockingError
+from pychunkedgraph.graph.exceptions import ClientError, LockingError, NoCut
 from pychunkedgraph.logging.log_db import get_log_db
 
 #: Beside `pychunkedgraph.app`, whose level a deployment sets: a refusal is told at any.
@@ -131,8 +131,9 @@ def unhandled_exception(e):
 
 
 def _log_refused(e, response_time):
-    """One line for a request refused for what it asks, or for another edit that holds its
-    object: where that was raised tells nothing."""
+    """One line for a request refused for what it asks, a split whose points give no cut
+    among them, or for another edit that holds its object: where that was raised tells
+    nothing."""
     user_id = g.get("auth_user", {}).get("id", USER_NOT_FOUND)
     said, asked = str(e.message), request.data.decode(errors="replace")
     said, asked = " ".join(said.split()), " ".join(asked.split())
@@ -146,7 +147,7 @@ def api_exception(e):
     response_time = (time.time() - current_app.request_start_time) * 1000
     _log_request(response_time)
 
-    if isinstance(e, ClientError) or isinstance(e.__context__, LockingError):
+    if isinstance(e, ClientError) or isinstance(e.__context__, (LockingError, NoCut)):
         _log_refused(e, response_time)
     else:
         user_ip = str(request.remote_addr)
