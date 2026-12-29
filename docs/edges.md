@@ -11,6 +11,7 @@ in the module `pychunkedgraph.io.edges` may be used.
 
 Edge and component files are written and read through [TensorStore](https://google.github.io/tensorstore/)'s key-value store, one store per folder and process.
 A process forked after its parent read or wrote through that store cannot use TensorStore: an io call in it raises `RuntimeError`, so start such workers by `spawn` or `forkserver`.
+An edit alone reads the files of a Google bucket another way first: over `kvdbclient`'s own connections, where that package has them, beside its calls to the table. A file they do not bring is read through TensorStore.
 
 ### Edge file cache
 

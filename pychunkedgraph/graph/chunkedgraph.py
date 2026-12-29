@@ -832,7 +832,8 @@ class ChunkedGraph:
         """
         Children of Level 2 Node IDs and edges.
         Edges are read from cloud storage, and those edits stored from the table, by
-        `get_edges_from_edits` at `time_stamp`; with `active`, those active then. Raises
+        `get_edges_from_edits` at `time_stamp`; with `active`, those active then, and of
+        a chunk's own those within a node alone. Raises
         `ListedTwice` when two of `level2_ids` list one supervoxel, but for `edges_only`.
         """
         from .misc import get_agglomerations
@@ -852,7 +853,8 @@ class ChunkedGraph:
             pairs = all_chunk_edges.get_pairs()
             return pairs[isin(pairs[:, 1], supervoxels)]
 
-        twice = edge_utils.sharing(edge_utils.listing_index(l2id_children_d))
+        index = edge_utils.listing_index(l2id_children_d)
+        twice = edge_utils.sharing(index)
         if twice.size:
             raise exceptions.ListedTwice(twice)
         sv_parent_d = {}
@@ -863,7 +865,7 @@ class ChunkedGraph:
         inactive = types.empty_2d
         if active:
             all_chunk_edges, inactive = edge_utils.filter_inactive_cross_edges(
-                self, all_chunk_edges, time_stamp=time_stamp
+                self, all_chunk_edges, index, time_stamp=time_stamp
             )
 
         in_edges, out_edges, cross_edges = edge_utils.categorize_edges(

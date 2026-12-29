@@ -20,6 +20,7 @@ from typing import Optional
 from typing import Sequence
 
 import numpy as np
+from kvdbclient.base import RowsAlike
 from kvdbclient.id_arrays import isin, setdiff1d, unique
 from pychunkedgraph import get_logger
 
@@ -919,8 +920,7 @@ class GraphEditOperation(ABC):
         * Lock roots indefinitely to prevent corruption in case persisting changes fails
           Such an edit is finished by the next one on its roots, `execute_past_dead`.
         * Persist changes
-        * Release indefinite locks
-        * Releases normal root ID lock
+        * Release both locks at once, or the normal one alone where persisting failed
 
         `parent_ts` is the timestamp to get parents/roots
         for normal edits it is None, which means latest parents/roots
@@ -1048,29 +1048,20 @@ class GraphEditOperation(ABC):
             seg_bbox=getattr(self, "seg_bboxes", None) or None,
         )
 
-        with locks.IndefiniteRootLock(
-            self.cg,
-            lock.operation_id,
-            lock.locked_root_ids,
-            privileged_mode=lock.privileged_mode,
-            future_root_ids_d=lock.future_root_ids_d,
-        ):
+        with locks.IndefiniteRootLock(lock):
             # indefinite lock for writing, if a node instance or pod dies during this
             # the roots must stay locked indefinitely to prevent further corruption.
             roots = [*new_root_ids, *old_root_ids, *lock.locked_root_ids]
             roots = {serializers.serialize_uint64(root) for root in roots}
-            last = [row for row in affected_records if row.row_key in roots]
-            rest = [row for row in affected_records if row.row_key not in roots]
+            # A row of `RowsAlike` holds a parent, which no root has.
+            alike = [row for row in affected_records if isinstance(row, RowsAlike)]
+            own = [row for row in affected_records if not isinstance(row, RowsAlike)]
+            last = [row for row in own if row.row_key in roots]
+            rest = [row for row in own if row.row_key not in roots] + alike
             rest += self._ending(lock.operation_id, timestamp)
             if self._finishing is not None:
                 last += self._replace_landed(lock.operation_id, new_root_ids, timestamp)
-            self.cg.client.write(
-                [log_record_after_edit, *rest],
-                # A replay has no lock of its own to renew.
-                [] if lock.privileged_mode else lock.locked_root_ids,
-                operation_id=lock.operation_id,
-                slow_retry=False,
-            )
+            self.cg.client.write([log_record_after_edit, *rest], slow_retry=False)
             timing = self._timing_row(lock.operation_id, succeeded=True)
             try:
                 if self._finishing is not None:

@@ -23,13 +23,16 @@ _ROOT_TRIES, _ROOT_WAIT_S = 7, 0.5
 
 
 def each(
-    call: Callable[..., object], asked: Iterable[object], operation_id: np.uint64
+    client,
+    call: Callable[..., object],
+    asked: Iterable[object],
+    operation_id: np.uint64,
 ) -> None:
-    """`call`, one that takes a lock or lets it go, in the name of `operation_id` for each
-    of `asked`, roots or rows, several at once. One that raised is logged alone and can
-    have gone through: what holds is for the rows to tell."""
+    """`call`, one of `client`'s that takes a lock or lets it go, in the name of
+    `operation_id` for each of `asked`, roots or rows, several at once. One that raised is
+    logged alone and can have gone through: what holds is for the rows to tell."""
     calls = [(one, operation_id) for one in asked]
-    for outcome in fan_out(call, calls, LOCK_WORKERS):
+    for outcome in fan_out(call, calls, LOCK_WORKERS, client.takes_turns):
         if outcome.error is not None:
             logger.warning(f"A lock was not reached: {outcome.error}")
 
@@ -179,68 +182,45 @@ class RootLock:
         held = np.asarray(self.locked_root_ids, dtype=np.uint64)
         self.locked_root_ids = union1d(held, root_ids)
 
+    def release(self) -> None:
+        """Let go of the roots once the write they are locked for good for is whole: of
+        both locks at once, so nobody meets one without the other."""
+        client = self.cg.client
+        each(client, client.release_root, self.locked_root_ids, self.operation_id)
+        self.locked_root_ids = empty_1d
+
     def __exit__(self, exception_type, exception_value, traceback):
         if is_dry_run():
             return
         if self.lock_acquired:
-            each(self.cg.client.unlock_root, self.locked_root_ids, self.operation_id)
+            client = self.cg.client
+            each(client, client.unlock_root, self.locked_root_ids, self.operation_id)
 
 
 class IndefiniteRootLock:
     """
-    Attempts to lock the requested root IDs using a unique operation ID.
-    Assumes the root IDs have already been locked temporally.
-    Also renews temporal lock before creating locking indefinitely,
-    fails to lock indefinitely if the temporal lock cannot be re-acquired,
-    or if another operation took a root since, for however short.
+    Locks for good, for its write, the roots that `lock`, an edit's, holds: each only
+    while the newest lock on it is the edit's, run out or not. So an edit whose process
+    stood still while another took one of them, for however short, writes nothing.
 
-    :raises exceptions.LockingError:
-    when a root ID lock cannot be renewed
-    or when it has already been locked indefinitely.
+    :raises exceptions.LockingError: when a root is locked for good already, or another
+        operation locked it since.
     """
 
-    __slots__ = [
-        "cg",
-        "root_ids",
-        "acquired",
-        "operation_id",
-        "privileged_mode",
-        "future_root_ids_d",
-    ]
+    __slots__ = ["lock", "acquired"]
 
-    def __init__(
-        self,
-        cg,
-        operation_id: np.uint64,
-        root_ids: Union[np.uint64, Sequence[np.uint64]],
-        privileged_mode: bool = False,
-        future_root_ids_d=None,
-    ) -> None:
-        self.cg = cg
-        self.operation_id = operation_id
-        self.root_ids = np.atleast_1d(root_ids)
+    def __init__(self, lock: RootLock) -> None:
+        self.lock = lock
         self.acquired = False
-        # `privileged_mode` if True, override locking.
-        # This is intended to be used in extremely rare cases to fix errors
-        # caused by failed writes.
-        self.privileged_mode = privileged_mode
-        self.future_root_ids_d = future_root_ids_d
 
     def __enter__(self):
-        if is_dry_run():
+        lock = self.lock
+        if is_dry_run() or lock.privileged_mode:
             return self
-        if self.privileged_mode:
-            return self
-        if not self.cg.client.renew_locks(self.root_ids, self.operation_id):
-            raise exceptions.LockingError("Could not renew locks before writing.")
-
-        if self.future_root_ids_d is None:
-            self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
-
-        self.acquired, self.root_ids, failed = self.cg.client.lock_roots_indefinitely(
-            root_ids=self.root_ids,
-            operation_id=self.operation_id,
-            future_root_ids_d=self.future_root_ids_d,
+        self.acquired, _, failed = lock.cg.client.lock_roots_indefinitely(
+            root_ids=lock.locked_root_ids,
+            operation_id=lock.operation_id,
+            future_root_ids_d=lock.future_root_ids_d,
             leased=True,
         )
         if not self.acquired:
@@ -250,19 +230,13 @@ class IndefiniteRootLock:
         return self
 
     def __exit__(self, exception_type, exception_value, traceback):
-        if is_dry_run():
-            return
-        if exception_type is not None:
-            # Partial bigtable hierarchy writes may have landed before
-            # the exception propagated. Keep the indefinite cells held
-            # so subsequent ops on these roots refuse to acquire
-            # until one of them, past `DEAD_AFTER`, finishes this one
-            # (`GraphEditOperation.finish`), rather than letting a
-            # silent corruption slip into further edits.
-            return
-        if self.acquired:
-            unlock = self.cg.client.unlock_indefinitely_locked_root
-            each(unlock, self.root_ids, self.operation_id)
+        # Partial bigtable hierarchy writes may have landed before an exception
+        # propagated. The indefinite cells stay then, so subsequent ops on these roots
+        # refuse to acquire until one of them, past `DEAD_AFTER`, finishes this one
+        # (`GraphEditOperation.finish`), rather than letting a silent corruption slip
+        # into further edits.
+        if self.acquired and exception_type is None:
+            self.lock.release()
 
 
 def _scattered(packed: bytes) -> bytes:
@@ -335,7 +309,7 @@ class _RowLocks:
 
     def _release_acquired(self) -> None:
         _, unlock = self._calls()
-        each(unlock, self.acquired_keys, self.operation_id)
+        each(self.cg.client, unlock, self.acquired_keys, self.operation_id)
         self.acquired_keys = []
 
 

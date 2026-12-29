@@ -295,17 +295,25 @@ def get_edges_status(cg, edges: Iterable, time_stamp: Optional[float] = None):
 
 
 def filter_inactive_cross_edges(
-    cg, all_chunk_edges: Edges, time_stamp: Optional[float] = None
+    cg,
+    all_chunk_edges: Edges,
+    index: Tuple[np.ndarray, np.ndarray],
+    time_stamp: Optional[float] = None,
 ) -> Tuple[Edges, np.ndarray]:
     """
     The active edges of `all_chunk_edges` at `time_stamp`, grouped by cx edge layer as
     the per-layer loop gave them: the lowest layer first, each layer's in their order.
-    And the pairs of the cross edges left out.
+    And the pairs of the cross edges left out. An edge within a chunk that leaves its
+    first end's level 2 node, by `index`, their `listing_index`, is none of that node's
+    whatever it is, so it is left out and not asked about.
     """
     pairs = all_chunk_edges.get_pairs()
     layers = cg.get_cross_chunk_edges_layer(pairs)
-    active = active_pairs(cg, pairs, time_stamp)
-    kept = [all_chunk_edges[active & (layers == layer)] for layer in np.unique(layers)]
+    one, other = (listed_by(index, side) for side in pairs.T)
+    asked = (layers > 1) | (one == other)
+    active = np.zeros(len(pairs), dtype=bool)
+    active[asked] = active_pairs(cg, pairs[asked], time_stamp)
+    kept = [all_chunk_edges[active & (layers == layer)] for layer in unique(layers)]
     return concatenate_edges(kept), pairs[~active & (layers > 1)]
 
 

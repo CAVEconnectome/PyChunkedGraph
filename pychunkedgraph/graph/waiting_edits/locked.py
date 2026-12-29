@@ -133,14 +133,16 @@ class Waiters:
         """Have `by` decide of those of `merges` that nobody does yet; returns them."""
         merges = list(merges)
         keys = map(serializers.serialize_uint64, merges)
-        locks.each(self.client.lock_by_row_key_indefinitely, keys, by)
+        client = self.client
+        locks.each(client, client.lock_by_row_key_indefinitely, keys, by)
         rows = zip(merges, rows_of(self.client, merges))
         return [one for one, row in rows if row.claimed_by == by]
 
     def release(self, merges: Iterable[np.uint64], by: np.uint64) -> None:
         """Have `merges`, those claimed by `by`, be anyone's to claim again."""
         keys = map(serializers.serialize_uint64, merges)
-        locks.each(self.client.unlock_indefinitely_locked_by_row_key, keys, by)
+        client = self.client
+        locks.each(client, client.unlock_indefinitely_locked_by_row_key, keys, by)
 
     def claim_own(self, merge: np.uint64) -> np.uint64 | None:
         """Who has the claim on `merge` once its own process asked for it: that one, by
@@ -198,8 +200,9 @@ class Taken(locks.RootLock):
         """Hold those of `root_ids` that are live, free and over a whole tree, each as it
         is; returns them."""
         asked = root_ids[unfinished.are_whole(self.cg, root_ids)]
-        self.locked_root_ids = np.union1d(self.locked_root_ids, asked)
-        locks.each(self.cg.client.lock_root, asked, self.operation_id)
+        self.locked_root_ids = union1d(self.locked_root_ids, asked)
+        client = self.cg.client
+        locks.each(client, client.lock_root, asked, self.operation_id)
         # Read once locked: not every storage refuses the lock on a replaced root.
         rows = rows_of(self.cg.client, asked)
         held = [
@@ -214,5 +217,6 @@ class Taken(locks.RootLock):
 
     def let_go(self, root_ids: np.ndarray) -> None:
         """Hold `root_ids`, some of those held, no longer."""
-        locks.each(self.cg.client.unlock_root, root_ids, self.operation_id)
-        self.locked_root_ids = np.setdiff1d(self.locked_root_ids, root_ids)
+        client = self.cg.client
+        locks.each(client, client.unlock_root, root_ids, self.operation_id)
+        self.locked_root_ids = setdiff1d(self.locked_root_ids, root_ids)

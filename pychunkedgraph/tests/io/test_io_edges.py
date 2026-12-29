@@ -13,8 +13,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import zstandard as zstd
+from kvdbclient import lanes
 from kvdbclient import overlap
 
+from pychunkedgraph.io import bucket
+from pychunkedgraph.io import edge_cache
 from pychunkedgraph.io import edges as edges_io
 from pychunkedgraph.io import store as io_store
 from pychunkedgraph.io.protobuf.chunkEdges_pb2 import ChunkEdgesMsg
@@ -328,7 +331,8 @@ class _FailingStore:
 @pytest.fixture
 def stores(monkeypatch) -> _Stores:
     """The stores the io package opens from here on, through tensorstore's own API, none
-    kept from before."""
+    kept from before; no file of a bucket comes by a lane in their place."""
+    monkeypatch.setattr(bucket, "ask", lambda *_: None)
     seen = _Stores()
     kvstore = SimpleNamespace(open=seen.open)
     monkeypatch.setattr(io_store, "ts", SimpleNamespace(KvStore=kvstore))
@@ -401,6 +405,134 @@ class TestChunkEdgesMemo:
         assert fetched == [0, 1] * 3
 
 
+class _Asked(lanes.Answer):
+    """A file on its way over a lane, there once it is waited for: its content, None for
+    no such file, or an error's status."""
+
+    def __init__(self, content, status=200):
+        self._told = (404, b"") if content is None else (status, memoryview(content))
+        self.waited = 0
+
+    def done(self):
+        return self.waited > 0
+
+    def wait(self):
+        self.waited += 1
+
+    def result(self):
+        assert self.waited, "asked of before it was waited for"
+        return self._told
+
+
+@pytest.fixture
+def over_lane(several, monkeypatch) -> list[list[str]]:
+    """The files of `several` come over a lane from here on, and any other is told to be
+    none: the names asked at once, each time."""
+    folder, asked = several[0].removeprefix("file://"), []
+
+    def ask(edges_dir, names):
+        assert edges_dir == several[0]
+        asked.append(list(names))
+        files = [Path(folder, name) for name in names]
+        return [_Asked(one.read_bytes() if one.exists() else None) for one in files]
+
+    monkeypatch.setattr(bucket, "ask", ask)
+    return asked
+
+
+def _names(*xs: int) -> list[str]:
+    return [edges_io._chunk_file(chunk(x)) for x in xs]
+
+
+class TestOverALane:
+    def test_it_answers_as_the_plain_read_does(self, several, stores, over_lane):
+        """Its files all asked at once, each once, and none of them of the store."""
+        folder, chunks, contents = several
+        memo = ChunkEdgesMemo(folder)
+        memo.ahead(chunks[:2])
+        got = memo.get([*chunks, chunk(9)])
+        assert same(got, concatenate_chunk_edges(_parse_edges(contents)))
+        assert same(memo.get(chunks), got)
+        assert over_lane == [_names(0, 1), _names(2, 3, 9), []]
+        assert not stores.opened
+
+    def test_files_are_decoded_side_by_side_once_they_are_there(
+        self, several, over_lane, decoded, monkeypatch
+    ):
+        """Each once, and none by the thread that waits for them."""
+        folder, chunks, _ = several
+        together, parse = threading.Barrier(3), edges_io._parse_edges
+
+        def with_others(compressed):
+            together.wait(timeout=20)
+            return parse(compressed)
+
+        monkeypatch.setattr(edges_io.os, "cpu_count", lambda: 3)
+        memo = ChunkEdgesMemo(folder)
+        on_their_way = memo.ahead(chunks)
+        assert not any(one.done() for one in on_their_way) and not decoded
+        memo.get(chunks[:1])
+        assert [one.waited for one in on_their_way] == [1, 0, 0, 0]
+        monkeypatch.setattr(edges_io, "_parse_edges", with_others)
+        memo.get(chunks)
+        assert [one.waited for one in on_their_way] == [1] * 4
+        assert [count for count, _ in decoded] == [1] * 4
+        assert threading.get_ident() not in {thread for _, thread in decoded}
+
+    def test_one_the_lane_does_not_bring_is_read_of_the_store(
+        self, several, monkeypatch, stores
+    ):
+        folder, chunks, contents = several
+
+        def ask(_folder, names):
+            answers = {_names(1)[0]: _Asked(b"an error's text", status=500)}
+            return [answers.get(name) or _Asked(None) for name in names]
+
+        monkeypatch.setattr(bucket, "ask", ask)
+        got = ChunkEdgesMemo(folder).get(chunks)
+        assert same(got, concatenate_chunk_edges(_parse_edges(contents[1:2])))
+        assert stores.opened == [folder + "/"]
+
+    def test_the_disk_is_asked_first_and_gets_what_it_lacks(
+        self, several, over_lane, monkeypatch, tmp_path_factory
+    ):
+        folder, chunks, contents = several
+        where = str(tmp_path_factory.mktemp("cache"))
+        cache = edge_cache.EdgeFileCache(where, 2**30)
+        monkeypatch.setattr(edge_cache, "from_environment", lambda: cache)
+        ChunkEdgesMemo(folder).get(chunks[:2])
+        assert cache.get(folder, _names(1)[0]) == contents[1]
+        got = ChunkEdgesMemo(folder).get(chunks)
+        assert same(got, concatenate_chunk_edges(_parse_edges(contents)))
+        assert over_lane == [_names(0, 1), _names(2, 3)]
+
+    def test_who_waits_for_a_file_keeps_what_runs_beside_it_from_nothing(
+        self, several, over_lane
+    ):
+        """It is waited for once nobody can go on, whoever asked for it first; both read
+        it, and it is decoded once."""
+        folder, chunks, contents = several
+        memo, turns = ChunkEdgesMemo(folder), []
+
+        def read(name, *asked):
+            got = memo.get([chunks[x] for x in asked])
+            turns.append(name)
+            return got
+
+        with overlap.beside(lambda: read("beside", 0, 1)) as beside:
+            one, _ = memo.ahead(chunks[:2])
+            for turn in ("first", "second"):
+                overlap.sent()
+                turns.append(turn)
+            assert turns == ["first", "second"] and not one.waited
+            mine = read("me", 1, 2)
+            its = beside.result()
+        assert over_lane == [_names(0, 1), [], _names(2)]
+        parsed = _parse_edges(contents)
+        assert same(mine, concatenate_chunk_edges(parsed[1:3]))
+        assert same(its, concatenate_chunk_edges(parsed[:2]))
+
+
 class TestKeptStoreFetch:
     @pytest.mark.parametrize("asked", [[0], [0, 1, 2], [2, 3], [3]])
     def test_a_memo_fetch_on_a_file_folder_answers_as_get_chunk_edges(
@@ -470,7 +602,7 @@ class TestKeptStoreFetch:
 IMPORT_WITHOUT_CLOUDFILES = """
 import importlib, sys
 import pychunkedgraph.graph, pychunkedgraph.graph.edges.utils
-modules = ("store", "edge_cache", "edges", "components")
+modules = ("store", "bucket", "edge_cache", "edges", "components")
 for name in modules:
     sys.modules.pop(f"pychunkedgraph.io.{name}", None)
 for name in [n for n in sys.modules if n.startswith("cloudfiles.")] + ["cloudfiles"]:

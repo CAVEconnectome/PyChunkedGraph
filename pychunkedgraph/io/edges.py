@@ -17,8 +17,10 @@ from typing import Tuple
 
 import numpy as np
 import zstandard as zstd
+from kvdbclient import lanes
 from kvdbclient import overlap
 
+from . import bucket
 from . import edge_cache
 from . import store
 from .protobuf.chunkEdges_pb2 import EdgesMsg
@@ -222,43 +224,59 @@ class ChunkEdgesMemo:
     Edge files are written by ingest alone, so a file read once stays what its chunk
     holds. Every answer is a new join, so no caller receives the arrays kept here.
 
-    Each file is one task of a thread pool the memo holds, from its bytes to its edges:
-    `ahead` starts them and returns, so files are read and decoded beside each other and
-    beside the caller, and `get` waits for those it asks. The pool starts a thread only
-    when every one it has is busy, never more than the CPUs. It is shut when the memo is
-    dropped, at its request's end, and a file not begun by then is never read. No pool is
-    kept past a memo: ingest reads through `get_chunk_edges`, and a forked worker cannot
-    use its parent's threads.
-
     A file is asked first of the edge file cache on the pod's disk, as the environment
-    sets it when the memo is made; the rest of the folder's kept store, all at once.
+    sets it when the memo is made; the rest all at once by `ahead`, which returns, and
+    `get` waits for those it asks.
+
+    A file is one task of a thread pool the memo holds, from its bytes to its edges. One
+    of a bucket comes over the calling thread's lane, `bucket`, and is a task once it is
+    there. The pool starts a thread only when every one it has is busy, never more than
+    the CPUs. It is shut when the memo is dropped, at its request's end, and a file not
+    begun by then is never read. No pool is kept past a memo: ingest reads through
+    `get_chunk_edges`, and a forked worker cannot use its parent's threads.
     """
 
     def __init__(self, edges_dir: str):
         self._edges_dir = edges_dir
         self._cache = edge_cache.from_environment()
-        # chunk coordinates -> the task giving its edges by type, None for no file.
-        self._files: Dict[Tuple[int, ...], Future] = {}
+        # chunk coordinates -> its edges by type, None for no file, worked out by the
+        # pool, or its file on its way over a lane.
+        self._files: Dict[Tuple[int, ...], "Future | lanes.Answer"] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(
             max_workers=os.cpu_count() or 1, thread_name_prefix="edge-files"
         )
         weakref.finalize(self, self._pool.shutdown, wait=False, cancel_futures=True)
 
-    def ahead(self, chunks_coordinates: List[np.ndarray]) -> List[Future]:
-        """The task of each chunk's file, one not asked before started now."""
+    def ahead(self, chunks_coordinates: List[np.ndarray]) -> overlap.Awaited:
+        """What each chunk's file is waited for by, one not asked before asked now."""
+        chunks = _chunk_files(chunks_coordinates)
+        folder, cache = self._edges_dir, self._cache
+        with self._lock:
+            new = [name for name, chunk in chunks.items() if chunk not in self._files]
+            lacking = [n for n in new if cache is None or not cache.holds(folder, n)]
+            # What the disk lacks is asked for here, so all are out at once.
+            asked = bucket.ask(folder, lacking)
+            if asked is None:
+                asked = [store.kept_store(folder).read(name) for name in lacking]
+            asked = dict(zip(lacking, asked))
+            for name in new:
+                one = asked.get(name)
+                over_lane = isinstance(one, lanes.Answer)
+                self._files[chunks[name]] = one if over_lane else self._task(name, one)
+            return [self._files[chunk] for chunk in chunks.values()]
+
+    def _task(self, name: str, asked) -> Future:
+        """The pool's, from a file to its edges; `asked` as `_read_file` takes it."""
+        return self._pool.submit(_read_file, self._edges_dir, name, self._cache, asked)
+
+    def _tasks(self, chunks_coordinates: List[np.ndarray]) -> List[Future]:
+        """The pool's task of each chunk's file, one that came over a lane begun now."""
         chunks = _chunk_files(chunks_coordinates)
         with self._lock:
             for name, chunk in chunks.items():
-                if chunk in self._files:
-                    continue
-                # What the disk lacks is asked of the store here, so all are out at once.
-                kept = self._cache is not None
-                kept = kept and self._cache.holds(self._edges_dir, name)
-                asked = None if kept else store.kept_store(self._edges_dir).read(name)
-                self._files[chunk] = self._pool.submit(
-                    _read_file, self._edges_dir, name, self._cache, asked
-                )
+                if isinstance(self._files[chunk], lanes.Answer):
+                    self._files[chunk] = self._task(name, self._files[chunk])
             return [self._files[chunk] for chunk in chunks.values()]
 
     def get(
@@ -270,7 +288,8 @@ class ChunkEdgesMemo:
         """The chunks' edges of `edge_types` joined by type, with `of`, supervoxels
         sorted, those alone whose first end is one of them; what `overlap` runs beside
         the caller goes on while a file is waited for."""
-        tasks = self.ahead(chunks_coordinates)
+        overlap.until(self.ahead(chunks_coordinates))
+        tasks = self._tasks(chunks_coordinates)
         overlap.until(tasks)
         held = [task.result() for task in tasks]
         held = [edges for edges in held if edges is not None]
@@ -282,16 +301,27 @@ def _read_file(
 ) -> Optional[Dict[str, Edges]]:
     """
     One file's edges by type, None for a missing or empty one: of `cache` when `asked` is
-    None, else of the store by `asked`, its read already sent, and put in `cache` then. A
-    file `cache` lets go before it is read is asked of the store.
+    None, else by `asked`, its read already sent, over a lane or to the store, and put in
+    `cache` then. A file `cache` lets go before it is read is asked of the store.
     """
     content = cache.get(edges_dir, name) if asked is None else None
     if content is None:
-        asked = store.kept_store(edges_dir).read(name) if asked is None else asked
-        content = asked.result().value
+        content = _content(edges_dir, name, asked)
         if cache is not None and content:
             cache.put(edges_dir, name, content)
     return _parse_file(content) if content else None
+
+
+def _content(edges_dir: str, name: str, asked) -> "Optional[bytes | memoryview]":
+    """What `asked`, the read of a file, brings; one that it does not bring over a lane, or
+    that was not asked for, is read of the store."""
+    if isinstance(asked, lanes.Answer):
+        try:
+            return bucket.content(asked)
+        except bucket.Unread:
+            asked = None
+    asked = store.kept_store(edges_dir).read(name) if asked is None else asked
+    return asked.result().value
 
 
 def put_chunk_edges(

@@ -229,11 +229,25 @@ class TestActivePairs:
         cg = _Climbs(_LAYERS, _TOPS)
         affinities = np.arange(len(_PAIRS), dtype=basetypes.EDGE_AFFINITY)
         edges = Edges(_PAIRS[:, 0], _PAIRS[:, 1], affinities=affinities)
-        kept, left = filter_inactive_cross_edges(cg, edges)
+        kept, left = filter_inactive_cross_edges(cg, edges, listing_index({}))
         assert _per_column(cg, _PAIRS) == {(1, 2), (1, 5)}
         assert kept.get_pairs().tolist() == [[1, 2], [1, 5]]
         assert kept.affinities.tolist() == [1, 2]
         assert left.tolist() == [[3, 4], [5, 6], [2, 6]]
+
+    def test_an_edge_that_leaves_its_node_within_the_chunk_is_not_asked_about(self):
+        """1 and 2 are of one node, 7 of another given and 8 of none given, all of one
+        chunk: 1-2 climbs, as 1-5 does across chunks, and an end alone outside does not.
+        """
+        pairs = [[1, 2], [1, 7], [2, 8], [1, 5]]
+        layers = {(1, 2): 1, (1, 7): 1, (2, 8): 1, (1, 5): 3}
+        cg = _Climbs(layers, {(1, 2): 10, (2, 2): 10, **_TOPS})
+        pairs = np.array(pairs, dtype=basetypes.NODE_ID)
+        index = listing_index({10: np.array([1, 2]), 20: np.array([7])})
+        edges = Edges(pairs[:, 0], pairs[:, 1])
+        kept, left = filter_inactive_cross_edges(cg, edges, index)
+        assert kept.get_pairs().tolist() == [[1, 2], [1, 5]] and left.size == 0
+        assert [stops.tolist() for stops, _ in cg.climbs] == [[2, 2, 4, 4]]
 
     def test_the_active_results_are_grouped_by_layer_as_before(self, monkeypatch):
         """Edges given out of layer order get their active mask, and keep their active
@@ -250,9 +264,8 @@ class TestActivePairs:
         # Layer 2: 1-2, 5-6, 2-6; then layer 3: 3-4, 1-5.
         assert active.tolist() == [True, False, False, False, True]
         reversed_pairs = _PAIRS[::-1]
-        kept, _ = filter_inactive_cross_edges(
-            cg, Edges(reversed_pairs[:, 0], reversed_pairs[:, 1])
-        )
+        edges = Edges(reversed_pairs[:, 0], reversed_pairs[:, 1])
+        kept, _ = filter_inactive_cross_edges(cg, edges, listing_index({}))
         assert kept.get_pairs().tolist() == [[1, 2], [1, 5]]
 
     def test_one_climb_gives_the_mask_the_per_layer_climbs_gave(self):

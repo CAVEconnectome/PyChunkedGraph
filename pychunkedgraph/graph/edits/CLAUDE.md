@@ -3,7 +3,7 @@
 [How to use this file](#how-to-use-this-file) · [What lives here](#what-lives-here) · [Where does each part live](#where-does-each-part-live) · [What lives elsewhere](#what-lives-elsewhere) · [How does an edit run](#how-does-an-edit-run) · [How is a dead edit finished](#how-is-a-dead-edit-finished) · [What keeps each rule](#what-keeps-each-rule) · [What must a change here keep](#what-must-a-change-here-keep) · [Which module may import which](#which-module-may-import-which) · [Where are the tests](#where-are-the-tests)
 
 ### How to use this file
-- `README.md` beside it tells people how edits work, in no code's terms; this file holds what a change here needs. A change to how edits work is made in both.
+- `README.md` beside it tells people how edits work, in no code's terms, and `CUTTING.md` how a split finds its cut; this file holds what a change here needs. A change to how edits work is made in both.
 - `repair/CLAUDE.md` and `sv_split/CLAUDE.md` hold their own parts' details; this file does not repeat them.
 
 ### What lives here

@@ -45,7 +45,7 @@ from kvdbclient import overlap, read_scope
 from kvdbclient.base import RowsAlike, SharedCell, SimpleClient
 from kvdbclient.rows import WholeRow
 
-from ..helpers import SV, Cell, StorageReads, build_graph, edges
+from ..helpers import SV, Cell, StorageReads, build_graph, edges, written_cells
 
 PARENT = attributes.Hierarchy.Parent
 CHILD = attributes.Hierarchy.Child
@@ -132,7 +132,10 @@ class _Graph:
 
 def rows_by_key(cg) -> dict[tuple[int, object], dict[object, object]]:
     """The pending rows by (node, time stamp), which no two of them share."""
-    rows = pending_rows(cg)
+    rows = []
+    for row in pending_rows(cg):
+        alike = isinstance(row, RowsAlike)
+        rows += row.rows(cg.client.mutate_row) if alike else [row]
     keyed = {(row.node, row.time_stamp): row.cells for row in rows}
     assert len(keyed) == len(rows)
     return keyed
@@ -373,12 +376,48 @@ class TestWrite:
         assert rows[0].cells[CROSS_EDGES[3]].tolist() == [[7, 30]]
 
     def test_child_restated_under_a_new_parent_is_written_the_last(self):
-        """Two parent cells for one child at one time stamp."""
+        """Two parent cells for one child at one time stamp, or the earlier one lost that
+        is of another."""
         cg = _Graph()
         with edit_scope(cg):
-            set_children(cg, 60, ids(5), time_stamp=T1)
+            set_children(cg, 59, ids(5, 6), time_stamp=T2)
+            set_children(cg, 60, ids(5, 6), time_stamp=T1)
             set_children(cg, 61, ids(5), time_stamp=T1)
-            assert rows_by_key(cg)[(5, T1)] == {PARENT: 61}
+            assert cg.parents(ids(5, 6)) == {5: 61, 6: 60}
+            rows = rows_by_key(cg)
+        parents = {key: row[PARENT] for key, row in rows.items() if PARENT in row}
+        assert parents == {(5, T1): 61, (6, T1): 60, (5, T2): 59, (6, T2): 59}
+
+    def test_children_that_hold_a_parent_alone_are_rows_alike(self):
+        """A mutation built for each supervoxel of a node of thousands; or two for one
+        node, its parent apart from what else the edit writes of it at that time."""
+        cg = _Graph()
+        with edit_scope(cg):
+            set_children(cg, 60, ids(5, 6, 7), time_stamp=T1)
+            set_children(cg, 70, ids(60, 8), time_stamp=T1)
+            set_cross_edges(cg, 6, {3: edges((6, 9))}, time_stamp=T1)
+            set_cross_edges(cg, 7, {3: edges((7, 9))}, time_stamp=T2)
+            rows = pending_rows(cg)
+        alike = [row for row in rows if isinstance(row, RowsAlike)]
+        assert [
+            (row.node_ids.tolist(), row.cells, row.time_stamp) for row in alike
+        ] == [([5, 7], {PARENT: 60}, T1), ([8], {PARENT: 70}, T1)]
+        others = [row for row in rows if not isinstance(row, RowsAlike)]
+        assert {(row.node, row.time_stamp): PARENT in row.cells for row in others} == {
+            (60, T1): True,
+            (70, T1): False,
+            (6, T1): True,
+            (7, T2): False,
+        }
+
+    def test_an_id_that_must_not_be_written_is_met_wherever_it_stands(self):
+        """One among the children, or the parent, of rows alike going out unseen."""
+        cg, met = _Graph(), []
+        with edit_scope(cg):
+            set_children(cg, 60, ids(5, 6), time_stamp=T1)
+            set_children(cg, 70, ids(60), time_stamp=T1)
+            pending_rows(cg, met.append)
+        assert set(met[0].tolist()) == {5, 6, 60, 70}
 
     def test_cross_edges_replace_the_node_s_whole(self):
         """A layer the last statement dropped still answered, or still written."""
@@ -834,6 +873,12 @@ class TestOnGraph:
                 row_key, column, _, time_stamp = record
                 cell = (row_key, column.family_id, column.key, time_stamp)
                 stated[id(record)] = [cell]
+            elif isinstance(record, RowsAlike):
+                stated[id(record)] = [
+                    (key, column.family_id, column.key, record.time_stamp)
+                    for key in serializers.serialize_uint64_batch(record.node_ids)
+                    for column in record.cells
+                ]
         cells = [cell for record in batch for cell in stated[id(record)]]
         assert len(cells) > len(batch) > 0
         assert len(cells) == len(set(cells))
@@ -893,18 +938,21 @@ class _Model:
     correction, then storage; a `stored` read answers a correction, then storage."""
 
     def __init__(self, parents, children):
+        #: Each cell written, by its node, its time stamp and its column.
+        self.cells = {}
         self.storage = {PARENT: parents, CHILD: children}
         self.written = {PARENT: {}, CHILD: {}}
         self.seeds = {PARENT: {}, CHILD: {}}
         self.corrected = {PARENT: {}, CHILD: {}}
         self.created = set()
 
-    def state(self, node, children, stored) -> None:
+    def state(self, node, children, stored, time_stamp=T1) -> None:
         cells = [(PARENT, child, node) for child in children]
         cells.append((CHILD, node, tuple(children)))
         for column, key, value in cells:
             if not stored:
                 self.written[column][key] = value
+                self.cells[key, time_stamp, column] = value
             elif key not in self.written[column]:
                 self.seeds[column][key] = value
         if not stored:
@@ -924,6 +972,10 @@ class _Model:
                 cells.clear()
                 cells.update(moved)
         self.created = {real.get(node, node) for node in self.created}
+        self.cells = {
+            (real.get(node, node), *of): swapped(value)
+            for (node, *of), value in self.cells.items()
+        }
 
     def answer(self, column, node, stored):
         """The value a read answers for `node`'s cell of `column`; None for no row."""
@@ -965,16 +1017,31 @@ class _EditAgainstAModel(RuleBasedStateMachine):
         node=st.sampled_from((11, 12, *_REAL)),
         kids=st.lists(st.sampled_from((*range(1, 7), 61, 62)), min_size=1, max_size=3),
         stored=st.booleans(),
+        time_stamp=st.sampled_from((T1, T1, T2)),
     )
-    def state(self, node, kids, stored):
+    def state(self, node, kids, stored, time_stamp):
         # A node among its own children would state its parent cell twice in one fact.
         kids = list(dict.fromkeys(kid for kid in kids if kid != node)) or [1]
-        set_children(self.cg, node, ids(*kids), time_stamp=T1, stored=stored)
-        self.model.state(node, kids, stored)
+        set_children(self.cg, node, ids(*kids), time_stamp=time_stamp, stored=stored)
+        self.model.state(node, kids, stored, time_stamp)
 
     @rule(column=_COLUMNS, node=st.sampled_from(_OLD), value=_values(_OLD))
     def correct(self, column, node, value):
         _correct_both(self.cg, self.model, column, node, value)
+
+    @invariant()
+    def rows(self):
+        """Each cell written is in one row of its node and time stamp, with the last value
+        stated for it."""
+        for held in (rows_by_key(self.cg), written_cells(self.cg)):
+            cells = {
+                (int(node), time_stamp, column): (
+                    tuple(value.tolist()) if column is CHILD else int(value)
+                )
+                for (node, time_stamp), row in held.items()
+                for column, value in row.items()
+            }
+            assert cells == self.model.cells
 
     @precondition(lambda self: not self.swapped)
     @rule()

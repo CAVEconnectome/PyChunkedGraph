@@ -211,6 +211,7 @@ CLIENT_CALLS: tuple[str, ...] = (
     "renew_lock_by_row_key",
     "unlock_root",
     "unlock_indefinitely_locked_root",
+    "release_root",
     "unlock_by_row_key",
     "unlock_indefinitely_locked_by_row_key",
 )

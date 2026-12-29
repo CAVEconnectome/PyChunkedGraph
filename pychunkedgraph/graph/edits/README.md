@@ -62,6 +62,7 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 - The points of one colour are first tied together, so the cut never runs between them.
 - When both colours lie in one supervoxel, there is no edge between them to cut. The supervoxel itself is [cut in two](sv_split/README.md) first.
 - Edges outside the box can still hold the two sides together. The object then stays one, and a further split where they meet parts it.
+- [How a split finds its cut](CUTTING.md) goes through it step by step.
 
 ### How does the graph stay right
 1. An edit joins and parts only what it was asked to, and builds each new node from edges between supervoxels.

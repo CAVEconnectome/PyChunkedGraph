@@ -56,9 +56,10 @@ def _process(monkeypatch, client, landing, mixed=False):
     kind, seen, held = type(client), [], []
     write = kind.write
 
-    def landed(self, rows, root_ids=None, operation_id=None, **named):
-        # The first of the two alone is fenced by the roots' locks; the last is next.
-        rows, last, kept = list(rows), root_ids is None, None
+    def landed(self, rows, slow_retry=True, **named):
+        # The first of the two alone is not sent again after a while; the last is next.
+        # Those of `RowsAlike` one by one, as each lands by itself.
+        rows, last, kept = self._each_row(rows), slow_retry, None
         if seen == (["first"] if last else []):
             seen.append("last" if last else "first")
             if mixed and not last:
@@ -67,7 +68,8 @@ def _process(monkeypatch, client, landing, mixed=False):
             log = held[0].row_key if held else None
             kept = landing([*held, *(row for row in rows if row.row_key != log)], last)
             rows = [*held, *rows]
-        write(self, rows if kept is None else kept, root_ids, operation_id, **named)
+        rows = rows if kept is None else kept
+        write(self, rows, slow_retry=slow_retry, **named)
         if kept is not None:
             raise Gone
 

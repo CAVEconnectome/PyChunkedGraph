@@ -563,32 +563,37 @@ def spy(monkeypatch, owner, name, record) -> None:
     monkeypatch.setattr(owner, name, spied)
 
 
-def while_written(monkeypatch, client, act, landed=()) -> None:
+def while_written(monkeypatch, client, act, landed=(), some=None) -> None:
     """
     Run `act` once, while the next edit writes: between its two writes or, given nodes
-    `landed`, in the second, once the rows of these alone are in storage.
+    `landed`, in the second, once the rows of these alone are in storage. With `some`,
+    which parts the rows of the first in two, it runs once the ones have landed.
     """
     kind, done = type(client), []
     keys = {serializers.serialize_uint64(np.uint64(node)) for node in landed}
     write = kind.write
 
-    def landing(self, rows, root_ids=None, operation_id=None, **named):
-        # Only the first of the two is fenced by the roots' locks.
-        fenced = root_ids is not None
+    def landing(self, rows, slow_retry=True, **named):
+        # The first of the two alone is not sent again after a while.
+        first = not slow_retry
+        send = partial(write, self, slow_retry=slow_retry, **named)
         due = "acted" not in done
-        due &= "fenced" in done and not fenced if keys else fenced
-        if fenced:
-            done.append("fenced")
+        due &= "first" in done and not first if keys else first
+        if first:
+            done.append("first")
         if not due:
-            write(self, rows, root_ids, operation_id, **named)
+            send(rows)
             return
         done.append("acted")
+        rows = self._each_row(rows)
         now = [row for row in rows if not keys or row.row_key in keys]
-        write(self, now, root_ids, operation_id, **named)
-        act()
         left = [row for row in rows if keys and row.row_key not in keys]
+        if some is not None:
+            now, left = some(rows)
+        send(now)
+        act()
         if left:
-            write(self, left, root_ids, operation_id, **named)
+            send(left)
 
     monkeypatch.setattr(kind, "write", landing)
 

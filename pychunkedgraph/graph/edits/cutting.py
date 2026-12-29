@@ -154,9 +154,7 @@ class LocalMincutGraph:
             self.cross_chunk_edge_remapping,
         ) = merge_cross_chunk_edges_graph_tool(cg_edges, cg_affs)
 
-        # save this representative mapping for supervoxel splitting
-        # passed along with SupervoxelSplitRequiredError
-        self.sv_remapping = dict(complete_mapping)
+        self._representatives = complete_mapping
 
         dt = time.time() - time_start
         if logger is not None:
@@ -207,6 +205,12 @@ class LocalMincutGraph:
             logger.debug("Graph creation: %.2fms" % (dt * 1000))
 
         self._create_fake_edge_property(mapped_affs)
+
+    @property
+    def sv_remapping(self) -> dict[np.uint64, np.uint64]:
+        """By supervoxel, the one that represents it, for the split of a supervoxel that a
+        `SupervoxelSplitRequiredError` asks for."""
+        return dict(self._representatives)
 
     def _build_gt_graph(self, edges, affs):
         """
