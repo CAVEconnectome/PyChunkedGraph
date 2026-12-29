@@ -653,7 +653,7 @@ class TestStaleNamesReplaced:
         cg, sv, far, _ = _far_cut(gen_graph)
         pairs = edges([sv["a"], sv["bz"]])
         partners = np.array([far], dtype=np.uint64)
-        found, lost, _, apart = stale._far_parents(cg, pairs, partners, None)
+        found, lost, apart = stale._far_parents(cg, pairs, partners, None)
         assert found.far.size == 0 and lost.tolist() == [far]
         assert apart.tolist() == [cg.get_parent(sv["bz"])]
 
@@ -686,7 +686,7 @@ class TestStaleNamesReplaced:
         """
         After `a1` and `a` are cut apart, `a`'s old level 2 node and its old parent are
         both stale, one chain. The edge from `b1` to `a` lies under each, so neither is
-        left unpaired or lost, and `a`'s new level 2 node takes their place.
+        lost, and `a`'s new level 2 node takes their place.
         """
         cg, sv = _row_of_chunks(gen_graph)
         near_a = cg.get_parent(sv["a"])
@@ -936,6 +936,27 @@ class TestGroupingAndWriteBack:
                 {4: edges([above_a, far], [above_a, gone])},
                 unresolved=unresolved_damage(cg, None),
             )
+
+    @pytest.mark.timeout(60)
+    def test_every_node_whose_partner_nothing_replaces_is_told_at_once(self, gen_graph):
+        """An edit meets all of them in one run, and a repair needs no round for each."""
+        cg, sv, _, gone, above_a = self._two_cuts(gen_graph)
+        told, above_e = [], above(cg, sv["e"])
+        get_latest_edges_wrapper(
+            cg,
+            {4: edges([above_a, gone], [above_e, gone])},
+            unresolved=told.append,
+        )
+        [unreplaced] = told
+        assert {(int(one.node), *one.lost.tolist()) for one in unreplaced} == {
+            (above_a, gone),
+            (above_e, gone),
+        }
+        with pytest.raises(DamagedHierarchy) as raised:
+            unresolved_damage(cg, None)(unreplaced)
+        assert [found.nodes[0] for found in raised.value.findings] == [
+            one.node for one in unreplaced
+        ]
 
     @pytest.mark.timeout(60)
     @pytest.mark.parametrize("first", ["b1", "bz"])
@@ -1461,14 +1482,14 @@ class TestUnresolvedDamage:
         unresolved = unresolved_damage(None, None, warn=True)
         lost = np.array([7], dtype=np.uint64)
         with pytest.raises(AssertionError, match="Edge not found: 5 has no child"):
-            unresolved(5, 3, stale.Unresolved.NO_CHILD_EDGE, lost, lost[:0])
+            unresolved([stale.Unreplaced(5, 3, stale.Unresolved.NO_CHILD_EDGE, lost)])
 
     def test_the_warning_answer_logs_where_nothing_replaces(self, monkeypatch):
         said = []
         monkeypatch.setattr(proof.logger, "warning", said.append)
         lost = np.array([7], dtype=np.uint64)
         unresolved_damage(None, None, warn=True)(
-            5, 3, stale.Unresolved.NO_REPLACEMENT, lost, lost[:0]
+            [stale.Unreplaced(5, 3, stale.Unresolved.NO_REPLACEMENT, lost)]
         )
         assert said == [
             "Edge not found: 5 names no node at layer 3 in place of [7]; None"

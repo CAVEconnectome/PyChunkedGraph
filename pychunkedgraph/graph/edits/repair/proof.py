@@ -18,7 +18,7 @@ from ... import types
 from ...cache import added_pairs, beside, new_nodes
 from ...chunks.hierarchy import get_chunk_coords_over
 from ...chunks.utils import get_chunk_ids_from_coords
-from ...edges.stale import Unresolved, UnresolvedFn
+from ...edges.stale import Unreplaced, Unresolved, UnresolvedFn
 from ...edges.stale import _lines, get_new_nodes, lay_under
 from ...edges.utils import active_pairs, both_ways, cx_cells, cx_columns, cx_rows
 from ...edges.utils import edge_file_pairs, flat
@@ -225,19 +225,14 @@ def _reads(one: np.ndarray, other: np.ndarray) -> bool:
     return one.size <= other.size
 
 
-def _unjoined(
-    cg, edges: np.ndarray, parent_ts, removed: np.ndarray = types.empty_2d
-) -> np.ndarray:
+def _ends_of(cg, edges: np.ndarray) -> list[_Sides]:
     """
-    Whether each of the cx edges `edges`, rows of a node and a cx partner of it, replaced
-    or live, is proved false: no supervoxel edge joins the two, less `removed`, those the
-    open edit cuts, whatever any cx edges above level 2 say. Every edge joining two
-    subtrees is among the cross edges of either one's level 2 nodes, so the side with
-    fewer of them, the node's on a tie, is read, those of all of `edges` together. A
-    partner the open edit made has no stored time and is read as the edit leaves it; a
-    reader `ValueError` is undecided, and not proved.
+    What asks whether a supervoxel edge joins the two ends of each of the cx edges
+    `edges`, rows of a node and a cx partner of it, replaced or live. Every edge joining
+    two subtrees is among the cross edges of either one's level 2 nodes, so the side with
+    fewer of them, the node's on a tie, is read. A partner the open edit made has no
+    stored time and is read as the edit leaves it.
     """
-    edges = np.asarray(edges, dtype=NODE_ID).reshape(-1, 2)
     # One walk of all fills the request's cache for the walk of each.
     _level2_under(cg, unique(edges))
     under = {node: _level2_under(cg, node[None]) for node in unique(edges)}
@@ -249,7 +244,44 @@ def _unjoined(
             asked.append(_Sides(mine, theirs, partner[None], stored))
         else:
             asked.append(_Sides(theirs, mine, node[None]))
-    return _none_joined(cg, asked, parent_ts, removed)
+    return asked
+
+
+def _unjoined(
+    cg, edges: np.ndarray, parent_ts, removed: np.ndarray = types.empty_2d
+) -> np.ndarray:
+    """
+    Whether each of the cx edges `edges`, as `_ends_of` takes them, is proved false: no
+    supervoxel edge joins the two, less `removed`, those the open edit cuts, whatever any
+    cx edges above level 2 say. All of them are read together; a reader `ValueError` is
+    undecided, and not proved.
+    """
+    edges = np.asarray(edges, dtype=NODE_ID).reshape(-1, 2)
+    return _none_joined(cg, _ends_of(cg, edges), parent_ts, removed)
+
+
+def joining(cg, node: np.uint64, partner: np.uint64, parent_ts) -> np.ndarray | None:
+    """
+    Every supervoxel edge that counts and joins `node` to its cx partner `partner`, the
+    end under `node` first: none where `_unjoined` proves the cx edge false, and None
+    where a read cannot settle it.
+    """
+    [side] = _ends_of(cg, np.array([[node, partner]], dtype=NODE_ID))
+    near = _near(cg, side.read, side.others)
+    rest = _edited(cg, setdiff1d(side.read, near), parent_ts)
+    nodes = unique(np.concatenate([near, rest]).astype(NODE_ID))
+    if nodes.size == 0:
+        return types.empty_2d
+    try:
+        held = _edge_pairs(cg, nodes, parent_ts)
+    except ValueError:
+        return None
+    pairs = np.concatenate([types.empty_2d, *held.values()]).astype(NODE_ID)
+    at = np.zeros(len(pairs), dtype=NODE_ID)
+    pairs = pairs[_leading(cg, pairs[:, 1], at, [side], parent_ts)]
+    pairs = pairs[_counted(cg, pairs, parent_ts, types.empty_2d)]
+    # The side read is the partner's where that one has fewer level 2 nodes.
+    return pairs if side.onto[0] == partner else pairs[:, ::-1]
 
 
 def _led_there(
@@ -656,35 +688,40 @@ def _led_to(
 def unresolved_damage(cg, parent_ts, warn: bool = False) -> UnresolvedFn:
     """
     What stale resolution's unreplaced cx partners mean to an edit: they raise as
-    damage, or with `warn`, the upgrade's case, are logged, but where no child records
-    an edge, which always raises.
+    damage, all of them at once, or with `warn`, the upgrade's case, are logged, but
+    where no child records an edge, which always raises.
     """
 
-    def unresolved(
-        node: int, layer: int, why: Unresolved, lost: np.ndarray, unpaired: np.ndarray
-    ) -> None:
-        del unpaired
-        # `PARTNER_APART` holds the node beside each of its cx partners.
-        nodes = (
-            cx_rows(node, lost).ravel() if why is Unresolved.APART else [node, *lost]
-        )
-        found = [Finding(UNRESOLVED[why], layer, nodes)]
-        if why is Unresolved.NO_CHILD_EDGE:
-            raise DamagedHierarchy(
-                f"Edge not found: {node} has no child with an edge at layer"
-                f" {layer} in place of {lost}; {parent_ts}",
-                found,
-            )
-        if why is Unresolved.NO_SUPERVOXEL_EDGE:
-            what = f"{node} has no supervoxel edge at layer {layer} to {lost.tolist()}"
-        elif why is Unresolved.APART:
-            what = f"{node} sits apart above layer {layer} from {lost.tolist()}"
-        else:
-            what = f"{node} names no node at layer {layer} in place of {lost.tolist()}"
-        what = f"{what}; {parent_ts}"
-        if warn:
-            logger.warning(f"Edge not found: {what}")
-            return
-        raise DamagedHierarchy(f"Edge not found: {what}", found)
+    def unresolved(unreplaced: list[Unreplaced]) -> None:
+        raised = []
+        for one in unreplaced:
+            what = f"Edge not found: {_told(one)}; {parent_ts}"
+            if warn and one.why is not Unresolved.NO_CHILD_EDGE:
+                logger.warning(what)
+            else:
+                raised.append((what, one))
+        if raised:
+            # The first says what failed; the findings say the rest.
+            found = [_finding(one) for _, one in raised]
+            raise DamagedHierarchy(raised[0][0], found)
 
     return unresolved
+
+
+def _finding(one: Unreplaced) -> Finding:
+    """The finding of `one`: `PARTNER_APART` holds the node beside each partner."""
+    apart = one.why is Unresolved.APART
+    nodes = cx_rows(one.node, one.lost).ravel() if apart else [one.node, *one.lost]
+    return Finding(UNRESOLVED[one.why], one.layer, nodes)
+
+
+def _told(one: Unreplaced) -> str:
+    """`one` in words."""
+    node, layer, why, lost = one
+    if why is Unresolved.NO_CHILD_EDGE:
+        return f"{node} has no child with an edge at layer {layer} in place of {lost}"
+    if why is Unresolved.NO_SUPERVOXEL_EDGE:
+        return f"{node} has no supervoxel edge at layer {layer} to {lost.tolist()}"
+    if why is Unresolved.APART:
+        return f"{node} sits apart above layer {layer} from {lost.tolist()}"
+    return f"{node} names no node at layer {layer} in place of {lost.tolist()}"

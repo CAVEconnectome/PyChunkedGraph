@@ -46,7 +46,8 @@ from ...cache import CHILD, CROSS, PARENT
 from ...cache import Rows, forget, new_nodes, newest_cells, stated_cx
 from ...cache import written_rows
 from ...chunks.hierarchy import get_chunk_coords_over
-from ...edges.stale import Staleness, Unresolved, get_latest_edges_wrapper
+from ...edges.stale import Staleness, Unreplaced, Unresolved
+from ...edges.stale import get_latest_edges_wrapper
 from ...edges.stale import _holds_none, get_ancestors, get_new_nodes, get_stale_nodes
 from ...edges.stale import resolve_names
 from ...edges.utils import both_ways, cx_columns, cx_rows, flat, in2d
@@ -56,7 +57,7 @@ from ...utils import flatgraph
 from ..edits import EditFacts
 from ..utils import _reaching
 from .exceptions import DamagedHierarchy
-from .proof import Evidence, _unjoined, backed, unbacked
+from .proof import Evidence, _unjoined, backed, joining, unbacked
 from .records import UNRESOLVED, Damage, Finding
 
 NODE_ID = basetypes.NODE_ID
@@ -1498,8 +1499,11 @@ class Asked:
         self._cg, self._parent_ts = cg, parent_ts
         #: Which nodes are stale.
         self.stale = Staleness(cg, parent_ts)
-        #: Each node met with its stale cx partners that resolution cannot replace.
+        #: Each node met with its stale cx partners that resolution cannot replace, told
+        #: as `by_pairs` tells it.
         self.unresolved: list[Finding] = []
+        # A node and such a partner -> what `_ends` gives of them.
+        self._behind: dict[tuple[int, int], dict[int, np.ndarray]] = {}
         # Whether told, and a layer -> the cx edges resolution was asked of, each a node
         # and its partner; and by layer those it gave in the place of the stale ones, from
         # both ends.
@@ -1557,18 +1561,68 @@ class Asked:
         rows = np.concatenate([self._now.get(layer, types.empty_2d), both_ways(rows)])
         self._now[layer] = unique(rows.astype(NODE_ID), axis=0)
 
-    def _lost(self, tell, node, layer, why, lost, unpaired) -> None:
-        """What stale resolution tells of `node`: nodes that sit apart from it, though in
+    def _lost(self, tell: bool, unreplaced: list[Unreplaced]) -> None:
+        """What stale resolution tells of nodes: others that sit apart from one, though in
         a stale partner's place, which are its cx partners now; or, where `tell`, partners
         nothing replaces."""
-        del unpaired
-        nodes = [node, *lost.tolist()]
-        if why is Unresolved.APART:
-            self._name(layer, cx_rows(node, lost))
-            nodes = cx_rows(node, lost).ravel()
-        elif not tell:
-            return
-        self.unresolved.append(Finding(UNRESOLVED[why], layer, nodes))
+        for node, layer, why, lost in unreplaced:
+            nodes = [node, *lost.tolist()]
+            if why is Unresolved.APART:
+                self._name(layer, cx_rows(node, lost))
+                nodes = cx_rows(node, lost).ravel()
+            elif not tell:
+                continue
+            self.unresolved += self.by_pairs([Finding(UNRESOLVED[why], layer, nodes)])
+
+    def by_pairs(self, findings: Iterable[Finding]) -> list[Finding]:
+        """
+        `findings`, each cx partner nothing replaces told by the supervoxel edges behind
+        it. Where some join its two sides, the two belong together, though the nodes
+        between have lost it: the level 2 nodes over their ends are each other's cx
+        partners from now on, `_name`, and found apart in its place. One nothing joins
+        stays as it is, for the sort to prove false, and so does one a read cannot settle
+        or an end of whose edges no live object holds, which ends the edit.
+        """
+        told = []
+        for found in findings:
+            if found.kind not in (Damage.NO_REPLACEMENT, Damage.NO_CHILD_EDGE):
+                told.append(found)
+                continue
+            node, *partners = found.nodes
+            ends = {partner: self._ends(node, partner) for partner in partners}
+            for by_layer in ends.values():
+                for layer, rows in by_layer.items():
+                    self._name(layer, rows)
+                    told.append(Finding(Damage.PARTNER_APART, layer, rows.ravel()))
+            left = [partner for partner in partners if not ends[partner]]
+            if left:
+                told.append(Finding(found.kind, found.layer, [node, *left]))
+        return told
+
+    def _ends(self, node: int, partner: int) -> dict[int, np.ndarray]:
+        """
+        By layer, the level 2 nodes now over the two ends of each supervoxel edge that
+        joins `node` to its stale cx partner `partner`, a row each. None at all where no
+        edge joins the two, where a read cannot settle it, or where an end of any lies in
+        no live object: nothing tells where that one belongs, and the rest would hide it.
+        """
+        if (node, partner) not in self._behind:
+            cg, at = self._cg, self._parent_ts
+            pairs = joining(cg, NODE_ID.type(node), NODE_ID.type(partner), at)
+            pairs = types.empty_2d if pairs is None else pairs
+            over = cg.get_parents(pairs.ravel(), time_stamp=at, fail_to_zero=True)
+            over = np.asarray(over, dtype=NODE_ID)
+            tops = np.zeros(over.size, dtype=NODE_ID)
+            tops[over != 0] = roots_of(cg, over[over != 0], at)
+            if not live(cg, tops, at).all():
+                pairs = over = types.empty_2d
+            layers = np.asarray(cg.get_cross_chunk_edges_layer(pairs))
+            rows = over.reshape(-1, 2)
+            self._behind[node, partner] = {
+                layer: unique(rows[layers == layer], axis=0)
+                for layer in unique(layers).tolist()
+            }
+        return self._behind[node, partner]
 
 
 def damaged(
