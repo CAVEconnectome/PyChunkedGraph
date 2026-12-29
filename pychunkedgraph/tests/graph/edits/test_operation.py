@@ -17,7 +17,7 @@ from kvdbclient import read_scope
 from kvdbclient.base import counter_key
 
 from ...helpers import SV, NoMetaGraph, build_graph
-from ...helpers import spy, store_graph, to_label
+from ...helpers import last_operation, spy, store_graph, to_label, written_cells
 from ..test_check import _two_rounds
 from ..test_repair import _flags, _named, _split, _two_objects
 from ....graph import attributes, basetypes, cache
@@ -183,7 +183,7 @@ class TestLogRecord:
             with pytest.raises(LockingError, match="held by another"):
                 ends = dict(source_ids=sv["a"], sink_ids=sv["b"])
                 cg.remove_edges("test_user", **ends, mincut=False)
-        failed, root = cg.id_client.get_max_operation_id(), cg.get_root(sv["a"])
+        failed, root = last_operation(cg), cg.get_root(sv["a"])
         for take in (cg.undo_operation, cg.redo_operation):
             assert take("test_user", failed).new_root_ids.size == 0
             assert set(cg.get_roots(list(sv.values()))) == {root}
@@ -266,7 +266,7 @@ class TestWhatIsAsked:
             with pytest.raises(Exception, match="it failed"):
                 cg.add_edges("test_user", pair, affinities=[0.3])
         assert cg.get_root(pair[0]) != cg.get_root(pair[1])
-        op = cg.client.get_max_operation_id()
+        op = last_operation(cg)
         status = cg.client.read_node(op, properties=_LOGS.Status)
         assert status[0].value == _LOGS.StatusCodes.EXCEPTION.value
         cg.add_edges("test_user", pair, affinities=[0.3])

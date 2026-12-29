@@ -15,7 +15,8 @@ from itertools import count
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph
+from ...helpers import SV, build_graph, last_operation, spy, tree_shapes
+from ...helpers import while_written, write_cell
 from ....graph import attributes, basetypes, operation, serializers, waiting_edits
 from ....graph.edits import locks, unfinished
 from ....graph.edits.repair import gate
@@ -95,10 +96,6 @@ def _after(landed: int, rng):
         return [rows[at] for at in rng.permutation(len(rows))[: left[0]]]
 
     return landing
-
-
-def _last_operation(cg) -> np.uint64:
-    return np.uint64(cg.id_client.get_max_operation_id())
 
 
 def _new_roots(cg, operation_id) -> np.ndarray:
@@ -288,7 +285,7 @@ def test_the_next_edit_finishes_one_that_died_after_any_number_of_rows(
         old, was_joined = set(graph.roots().values()), graph.joined()
         if _run(monkeypatch, cg.client, _after(rows, rng), ask, mixed) is not None:
             break
-        died = _last_operation(cg)
+        died = last_operation(cg)
         if unfinished.has_ended(cg, died):
             graph.assert_whole(graph.landed(died))
             assert graph.joined() != was_joined and not mixed
@@ -327,7 +324,7 @@ def test_the_next_edit_finishes_one_whose_try_died_after_any_number_of_rows(
         ready()
         old, died_at = set(graph.roots().values()), _after(rng.integers(12), rng)
         assert _run(monkeypatch, cg.client, died_at, ask) is None
-        died = _last_operation(cg)
+        died = last_operation(cg)
         if _run(monkeypatch, cg.client, _after(rows, rng), ask) is not None:
             break
         if unfinished.has_ended(cg, died):
@@ -378,7 +375,7 @@ def test_a_half_whose_root_landed_alone_stays_closed(graph, monkeypatch, edited)
         return [row for one, row in zip(ids, rows) if one == new]
 
     assert _run(monkeypatch, cg.client, one_root, graph.split) is None
-    died = _last_operation(cg)
+    died = last_operation(cg)
     (landed,) = graph.landed(died)
     graph.assert_whole(old)
     half, other = "ab" if cg.get_root(graph.sv["a"]) == landed else "ba"
@@ -406,7 +403,7 @@ def test_one_process_finishes_a_dead_edit(graph, monkeypatch):
     cg, rng = graph.cg, np.random.default_rng(1)
     graph.split()
     assert _run(monkeypatch, cg.client, _after(6, rng), graph.merge) is None
-    died, beside = _last_operation(cg), copy.copy(cg)
+    died, beside = last_operation(cg), copy.copy(cg)
     ends = np.array([graph.sv["a"], graph.sv["a1"]], dtype=np.uint64)
 
     def cut():
@@ -434,7 +431,7 @@ def test_a_dead_edit_is_left_as_it_is(graph, monkeypatch, why):
     cg, rng = graph.cg, np.random.default_rng(1)
     graph.split()
     assert _run(monkeypatch, cg.client, _after(0, rng), graph.merge) is None
-    died, roots = _last_operation(cg), graph.roots()
+    died, roots = last_operation(cg), graph.roots()
     if why == "it may live":
         monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(minutes=20))
     if why == "no gate":
@@ -455,10 +452,11 @@ def test_a_dead_edit_that_split_supervoxels_is_not_run_again(graph, monkeypatch)
     cg, rng = graph.cg, np.random.default_rng(1)
     graph.split()
     assert _run(monkeypatch, cg.client, _after(0, rng), graph.merge) is None
-    died, roots = _last_operation(cg), graph.roots()
+    died, roots = last_operation(cg), graph.roots()
     chunk = cg.get_chunk_id(cg.get_parent(graph.sv["a"]))
     with locks.IndefiniteL2ChunkLock(cg, [chunk], died):
-        pass
+        # Longer than a cell's time tells apart, as the writes of any split are.
+        time.sleep(0.002)
     graph.assert_refused(graph.merge, died)
     assert graph.roots() == roots and not graph.sent
     assert not cg.client.read_node(died, properties=_LOCK)
@@ -471,7 +469,7 @@ def test_no_root_opens_before_the_last_log_row(graph, monkeypatch, sent):
     once it is `sent`, the objects stay closed, and the next try sends its own."""
     cg, rng, old = graph.cg, np.random.default_rng(1), set(graph.roots().values())
     assert _run(monkeypatch, cg.client, _after(9, rng), graph.split) is None
-    died = _last_operation(cg)
+    died = last_operation(cg)
 
     def ends(user_id, result):
         if sent:
@@ -511,7 +509,7 @@ def test_an_edit_that_died_taking_its_locks_is_dropped(graph, monkeypatch):
         patch.setattr(kind, "lock_roots_indefinitely", one_lock)
         with pytest.raises(Gone):
             graph.merge()
-    died = _last_operation(cg)
+    died = last_operation(cg)
     for half in ("a", "b"):
         graph.split(half, f"{half}1")
     assert not graph.sent and not graph.joined()
@@ -563,7 +561,7 @@ def _each_dying_once(monkeypatch, module, mixed) -> list[np.uint64]:
                 made = _run(monkeypatch, cg.client, landing, ask, mixed)
                 if made is not None:
                     return made
-                operation_id = _last_operation(cg)
+                operation_id = last_operation(cg)
                 died.append(operation_id)
                 if unfinished.has_ended(cg, operation_id):
                     new = _new_roots(cg, operation_id)

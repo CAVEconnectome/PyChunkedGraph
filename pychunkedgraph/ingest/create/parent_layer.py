@@ -7,6 +7,8 @@ Functions for creating parents in level 3 and above
 import math
 import datetime
 import multiprocessing as mp
+from collections import Counter
+from typing import NamedTuple
 from typing import Optional
 from typing import Sequence
 
@@ -20,6 +22,7 @@ from ...graph.utils import chunked
 from ...graph.utils import flatgraph
 from ...graph.chunkedgraph import ChunkedGraph
 from ...graph.edges.utils import concatenate_cross_edge_dicts
+from ...graph.new_ids import draw
 from ...graph.utils import filter_failed_node_ids
 from ...graph.chunks.hierarchy import get_children_chunk_coords
 from .cross_edges import get_children_chunk_cross_edges
@@ -136,6 +139,42 @@ def _read_chunk(children_ids_shared, cg: ChunkedGraph, layer_id: int, chunk_coor
     return row_ids
 
 
+#: More rows of new nodes than so many are not held, but written.
+ROWS_HELD = 100_000
+
+
+class _NewNode(NamedTuple):
+    """A node a chunk's build makes: its ID, its layer and its children."""
+
+    node_id: np.uint64
+    layer: int
+    children: np.ndarray
+
+
+def _new_nodes(cg, layer_id, pcoords, components, node_layer_d) -> list[_NewNode]:
+    """
+    The node over each of `components`: at the layer of the chunk or, over a lone child,
+    at the layer of its lowest cross edge from there up, the root's where it has none.
+    """
+    layers = [
+        (
+            node_layer_d.get(children[0], cg.meta.layer_count)
+            if len(children) == 1
+            else layer_id
+        )
+        for children in components
+    ]
+    x, y, z = pcoords
+    chunks = cg.get_parent_chunk_id_dict(cg.get_chunk_id(layer=layer_id, x=x, y=y, z=z))
+    sizes = Counter(layers)
+    drawn = draw(cg, {chunks[layer]: size for layer, size in sizes.items()})
+    ids = {layer: iter(drawn[chunks[layer]]) for layer in sizes}
+    return [
+        _NewNode(next(ids[layer]), layer, children)
+        for layer, children in zip(layers, components)
+    ]
+
+
 def _write_connected_components(
     cg, layer, pcoords, components, time_stamp, n_processes: int = 1
 ):
@@ -146,27 +185,28 @@ def _write_connected_components(
     if layer < cg.meta.layer_count:
         node_layer_d = get_chunk_nodes_cross_edge_layer(cg, layer, pcoords, n_processes)
 
+    # Here and not in the tasks: each would ask the counters of every layer above too.
+    nodes = _new_nodes(cg, layer, pcoords, components, node_layer_d)
     if n_processes <= 1:
-        _write(cg, layer, pcoords, components, node_layer_d, time_stamp)
+        _write(cg, layer, nodes, time_stamp)
         return
 
-    task_size = int(math.ceil(len(components) / n_processes / 10))
-    chunked_ccs = chunked(components, task_size)
+    task_size = int(math.ceil(len(nodes) / n_processes / 10))
     cg_info = cg.get_serialized_info()
-    multi_args = []
-    for ccs in chunked_ccs:
-        args = (cg_info, layer, pcoords, ccs, node_layer_d, time_stamp)
-        multi_args.append(args)
+    multi_args = [
+        (cg_info, layer, pcoords, task, time_stamp)
+        for task in chunked(nodes, task_size)
+    ]
     with mp.Pool(processes=min(len(multi_args), n_processes)) as pool:
         pool.map(_write_components_helper, multi_args)
 
 
 def _write_components_helper(args):
-    cg_info, layer, pcoords, ccs, node_layer_d, time_stamp = args
+    cg_info, layer, pcoords, nodes, time_stamp = args
     # See _read_chunk_helper: keep the failure picklable.
     try:
         cg = ChunkedGraph(**cg_info)
-        _write(cg, layer, pcoords, ccs, node_layer_d, time_stamp)
+        _write(cg, layer, nodes, time_stamp)
     except Exception as exc:
         raise RuntimeError(
             f"_write failed at layer {layer} chunk {tuple(map(int, pcoords))}: {exc!r}"
@@ -211,55 +251,27 @@ def _children_rows(
     return rows, children_cx_edges
 
 
-def _write(
-    cg: ChunkedGraph,
-    layer_id,
-    parent_coords,
-    components,
-    node_layer_d,
-    ts,
-):
-    parent_layers = range(layer_id, cg.meta.layer_count + 1)
-    cc_connections = {l: [] for l in parent_layers}
-    for node_ids in components:
-        layer = layer_id
-        if len(node_ids) == 1:
-            layer = node_layer_d.get(node_ids[0], cg.meta.layer_count)
-        cc_connections[layer].append(node_ids)
-
+def _write(cg: ChunkedGraph, layer_id, nodes: Sequence[_NewNode], ts):
     rows = []
-    x, y, z = parent_coords
-    parent_chunk_id = cg.get_chunk_id(layer=layer_id, x=x, y=y, z=z)
-    parent_chunk_id_dict = cg.get_parent_chunk_id_dict(parent_chunk_id)
-    for parent_layer in parent_layers:
-        if len(cc_connections[parent_layer]) == 0:
-            continue
-        parent_chunk_id = parent_chunk_id_dict[parent_layer]
-        reserved_parent_ids = cg.id_client.create_node_ids(
-            parent_chunk_id,
-            size=len(cc_connections[parent_layer]),
-            root_chunk=parent_layer == cg.meta.layer_count,
-        )
-        for i_cc, children in enumerate(cc_connections[parent_layer]):
-            parent = reserved_parent_ids[i_cc]
-            if layer_id == 3:
-                # when layer 3 is being processed, children chunks are at layer 2
-                # layer 2 chunks at this time will only have atomic cross edges
-                cx_edges_d = cg.get_atomic_cross_edges(children)
-            else:
-                cx_edges_d = cg.get_cross_chunk_edges(children, stored=True)
-            _rows, cx_edges = _children_rows(cg, parent, children, cx_edges_d, ts)
-            rows.extend(_rows)
-            row_id = serializers.serialize_uint64(parent)
-            val_dict = {attributes.Hierarchy.Child: children}
-            parent_cx_edges_d = concatenate_cross_edge_dicts(cx_edges, unique=True)
-            for layer in range(parent_layer, cg.meta.layer_count):
-                if not layer in parent_cx_edges_d:
-                    continue
-                col = attributes.Connectivity.CrossChunkEdge[layer]
-                val_dict[col] = parent_cx_edges_d[layer]
-            rows.append(cg.client.mutate_row(row_id, val_dict, ts))
-            if len(rows) > 100000:
-                cg.client.write(rows)
-                rows = []
+    for parent, parent_layer, children in nodes:
+        if layer_id == 3:
+            # when layer 3 is being processed, children chunks are at layer 2
+            # layer 2 chunks at this time will only have atomic cross edges
+            cx_edges_d = cg.get_atomic_cross_edges(children)
+        else:
+            cx_edges_d = cg.get_cross_chunk_edges(children, stored=True)
+        _rows, cx_edges = _children_rows(cg, parent, children, cx_edges_d, ts)
+        rows.extend(_rows)
+        row_id = serializers.serialize_uint64(parent)
+        val_dict = {attributes.Hierarchy.Child: children}
+        parent_cx_edges_d = concatenate_cross_edge_dicts(cx_edges, unique=True)
+        for layer in range(parent_layer, cg.meta.layer_count):
+            if not layer in parent_cx_edges_d:
+                continue
+            col = attributes.Connectivity.CrossChunkEdge[layer]
+            val_dict[col] = parent_cx_edges_d[layer]
+        rows.append(cg.client.mutate_row(row_id, val_dict, ts))
+        if len(rows) > ROWS_HELD:
+            cg.client.write(rows)
+            rows = []
     cg.client.write(rows)

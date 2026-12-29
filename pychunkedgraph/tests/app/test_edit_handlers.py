@@ -4,6 +4,7 @@ in its write, as the handlers of a click do."""
 
 import copy
 import io
+import itertools
 import json
 import logging
 import pickle
@@ -16,6 +17,7 @@ import numpy as np
 import pytest
 from flask import Flask, g
 from kvdbclient import read_scope
+from kvdbclient.base import OPERATION_IDS_END
 
 from ... import get_logger
 from ...app import app_utils, configure_app
@@ -24,10 +26,11 @@ from ...app.segmentation import common
 from ...graph import ChunkedGraph, attributes, exceptions, waiting_edits
 from ...graph.edits import locks, unfinished
 from ...graph.operation import MergeOperation
+from ...graph.segmenthistory import SegmentHistory, get_all_log_entries
 from ...graph.sv_lookup import main as sv_lookup
 from ..graph.waiting_edits.helpers import AskedTogether
-from ..helpers import SV, SegmentationVolume, StorageReads, build_graph, spy
-from ..helpers import while_written
+from ..helpers import SV, SegmentationVolume, StorageReads, build_graph
+from ..helpers import last_operation, spy, while_written
 
 
 @pytest.fixture
@@ -173,7 +176,7 @@ def test_merges_that_wait_are_answered_each_and_meshed_together(
             return common.handle_merge("test")
 
     def waits() -> int:
-        log = dict(start_id=np.uint64(0), end_id=np.uint64(10**6))
+        log = dict(start_id=np.uint64(0), end_id=OPERATION_IDS_END)
         return len(cg.client.read_nodes(**log, properties=attributes.Concurrency.Lock))
 
     old, another = cg.get_roots(svs), np.uint64(10**9)
@@ -228,7 +231,8 @@ def test_merges_made_as_one_edit_are_told_one_by_one(app, gen_graph, monkeypatch
     with app.test_request_context():
         g.auth_user = {"id": "anyone"}
         late = common.tabular_change_log_recent("test")
-    assert late["operation_id"].tolist() == ids and late["is_merge"].all()
+    late = late.set_index("operation_id").loc[ids]
+    assert late["is_merge"].all()
     assert late["combined_operation_id"].tolist() == [combined] * 2
     assert late["user_id"].tolist() == ["user 0", "user 1"]
     until = time.time() + 60
@@ -237,6 +241,36 @@ def test_merges_made_as_one_edit_are_told_one_by_one(app, gen_graph, monkeypatch
         with app.test_request_context(query_string=whose):
             g.auth_user = {"id": "anyone"}
             assert common.all_user_operations("test")["operation_id"] == [one]
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("step", [1, -1], ids=["rising", "falling"])
+def test_the_logs_go_by_time_whatever_the_ids(app, gen_graph, monkeypatch, step):
+    """Of a table, of a person and of an object: each edit in its turn. One undone is not
+    told of its person, one redone is, and one undone again is not."""
+    cg, svs = _two_objects(gen_graph)
+    ids = map(np.uint64, itertools.count(10**6, step))
+    monkeypatch.setattr(cg.id_client, "create_operation_id", ids.__next__)
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    merge = cg.add_edges("person", svs, affinities=[0.3]).operation_id
+    made, stands = [merge], []
+    for again in (cg.undo_operation, cg.redo_operation, cg.undo_operation):
+        made.append(again("person", merge).operation_id)
+        whose = {"user_id": "person", "end_time": time.time() + 60}
+        with app.test_request_context(query_string=whose):
+            g.auth_user = {"id": "anyone"}
+            stands.append(common.all_user_operations("test")["operation_id"])
+            every = common.all_user_operations("test", include_undone=True)
+            late = common.tabular_change_log_recent("test")
+        assert every["operation_id"] == late["operation_id"].tolist() == made
+        assert late["timestamp"].is_monotonic_increasing
+    assert stands == [[], [merge], []]
+    history = SegmentHistory(cg, cg.get_root(svs[0]))
+    assert history.past_operation_ids().tolist() == made
+    assert history.tabular_changelog()["operation_id"].tolist() == made
+    assert [entry.log_type for entry in get_all_log_entries(cg)] == [
+        *("merge", "split", "merge", "split")
+    ]
 
 
 @pytest.fixture
@@ -291,17 +325,19 @@ def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
     edits = {
         "merge": merge,
         "split": lambda: cg.remove_edges("anyone", mincut=False, **ends),
-        "undo": lambda: cg.undo_operation("anyone", np.uint64(2)),
-        "redo": lambda: cg.redo_operation("anyone", np.uint64(2)),
+        "undo": lambda: cg.undo_operation("anyone", made["split"]),
+        "redo": lambda: cg.redo_operation("anyone", made["split"]),
     }
-    for operation_id, (kind, edit) in enumerate(edits.items(), 1):
+    made = {}
+    for kind, edit in edits.items():
         before = set(map(str, cg.get_roots(svs)))
         printed.seek(0)
         printed.truncate()
         edit()
+        made[kind] = last_operation(cg)
         (line,) = printed.getvalue().splitlines()
         *named, old, _, new, took = line.partition("] ")[2].split()
-        assert named == [cg.graph_id, str(operation_id), kind]
+        assert named == [cg.graph_id, str(made[kind]), kind]
         assert set(old.split(",")) == before
         assert set(new.split(",")) == set(map(str, cg.get_roots(svs)))
         assert re.fullmatch(r"\d+\.\d\ds", took)
@@ -388,7 +424,7 @@ def dead(gen_graph, monkeypatch) -> tuple[ChunkedGraph, np.ndarray, int]:
         with pytest.raises(_Gone):
             cg.add_edges("first", svs, affinities=[0.3])
     monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
-    return cg, svs, int(cg.id_client.get_max_operation_id())
+    return cg, svs, int(last_operation(cg))
 
 
 def _click(app: Flask, cg: ChunkedGraph, svs: np.ndarray, **asked) -> list[int]:

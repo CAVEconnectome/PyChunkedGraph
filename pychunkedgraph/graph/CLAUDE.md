@@ -14,6 +14,7 @@
 | `meta.py` | the graph's settings: its chunks, its layers and where its files are |
 | `chunks/` | the layer and the chunk an ID names, and a chunk's parent and children |
 | `cache.py` | what an edit has stated and not written, and what a request has read |
+| `new_ids.py` | new node IDs from the counters of their chunks, for edits and for the ingest |
 | `edges/` | edges between nodes, and what becomes of one when an edit replaces a node |
 | `edits/` | the steps of an edit, the gate and the repair |
 | `waiting_edits/` | edits that wait for a busy object, and merges made together |
@@ -29,6 +30,8 @@
 | a chunk's parent is worked out from its coordinates, up to the one chunk of the root layer | `chunks/hierarchy.py` |
 | a node that no edge joins to another in the next layer has its parent at the first layer where it has such an edge, or at the root; the layers between have no row for it | `ingest/create/parent_layer.py`, `CreateParentNodes` in `edits/edits.py` |
 | an edit reads no order and no time from an ID: two counters of one chunk can hand out the same one | an edit looks every new ID up in storage before it uses it, `IdMaker.real_ids` in `edits/ids.py` |
+| operations are told in the order they were made, which their IDs do not give | the times in their log rows, `in_time_order` in `segmenthistory.py` |
+| the time before which nobody edited is the end of the ingest, in the graph's settings; only a graph with none there has its log looked through | `get_earliest_timestamp` in `chunkedgraph.py` |
 | an edit asks the counters for IDs once, at its end, and only for nodes it writes: every edit meets at the counters, and a run made again builds nodes nobody will see | `IdMaker` in `edits/ids.py` |
 | the number of layers and the bounds of the chunks are worked out from the size of the segmentation and of a chunk | `ChunkedGraphMeta` in `meta.py` |
 | the children a node lists never change, but where a supervoxel is split | an edit writes a child list only for a node it makes, `set_children` in `cache.py` |

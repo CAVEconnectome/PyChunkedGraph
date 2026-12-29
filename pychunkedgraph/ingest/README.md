@@ -51,6 +51,7 @@ layer 2      a   b       c          each chunk: which of its supervoxels hang to
 |---|---|
 | a layer is built only when the one under it is finished | a node is made of all its children, and one that came later would have no place |
 | one machine builds a chunk at a time, and the chunk is done only when its build ended well | a chunk built by two would have every node twice |
+| a chunk's build asks each counter of IDs once, for all the nodes it makes there | the many builds under one large box all make nodes in it, and would wait at its one counter |
 | the build and the edits make trees of one shape | an edit works the same on a node of either |
 | an edge above the lowest layer stands for an edge between two supervoxels under it | whatever is wrong above can be worked out again from below |
 

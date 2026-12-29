@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from kvdbclient.base import OPERATION_COUNT_BITS
 
 from pychunkedgraph.graph import chunkedgraph
 from pychunkedgraph.graph import meta as meta_module
@@ -92,6 +93,7 @@ class TestCustomData:
     def test_what_is_not_set_has_a_default(self):
         meta = _meta()
         assert meta.READ_ONLY is False and meta.ocdbt_seg is False
+        assert meta.sharded_operation_ids is False
         assert meta.split_bounding_offset == (240, 240, 24)
         with pytest.raises(AssertionError, match="ocdbt"):
             meta.ws_ocdbt
@@ -354,3 +356,27 @@ def test_a_copied_table_saves_its_rewritten_meta_on_first_open(
     first, later = open_at(1000), open_at(2000)
     assert later.graph_config.ID == "test"
     assert later.custom_data["mesh"] == first.custom_data["mesh"]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("asks", [False, True], ids=["one row", "many rows"])
+def test_a_table_s_operations_are_counted_as_its_settings_say(
+    gen_graph, monkeypatch, asks
+):
+    """By a graph object given the settings, and by one that opens the table by name."""
+    graph = gen_graph(n_layers=4)
+    custom_data = {"sharded_operation_ids": True} if asks else {}
+    meta = ChunkedGraphMeta(
+        graph.meta.graph_config, graph.meta.data_source, custom_data
+    )
+    graph.update_meta(meta, overwrite=True)
+    monkeypatch.setattr(
+        chunkedgraph, "get_client_class", lambda _type: lambda *_, **__: graph.client
+    )
+    for named in ({"meta": meta}, {"graph_id": "test"}):
+        # The client comes as a table of the other kind would leave it.
+        graph.client.sharded_operation_ids = not asks
+        ids = chunkedgraph.ChunkedGraph(**named).id_client
+        made = [int(ids.create_operation_id()) for _ in range(3)]
+        assert {one >> OPERATION_COUNT_BITS > 0 for one in made} == {asks}
+        assert asks or made == sorted(made)

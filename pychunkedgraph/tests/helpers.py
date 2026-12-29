@@ -6,7 +6,7 @@ import warnings
 from collections import defaultdict, namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, UTC
-from functools import reduce, wraps
+from functools import partial, reduce, wraps
 from types import ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
 from unittest.mock import MagicMock
@@ -15,7 +15,8 @@ import numpy as np
 
 from ..graph.edges import Edges
 from ..graph.edges import EDGE_TYPES
-from ..graph import attributes, basetypes, get_valid_timestamp, serializers
+from ..graph import attributes, basetypes, cache, get_valid_timestamp, serializers
+from ..graph.segmenthistory import in_time_order
 from ..ingest.create.atomic_layer import add_atomic_chunk
 from ..ingest.create.parent_layer import add_parent_chunk
 
@@ -229,6 +230,7 @@ BUILD_CODE = (
     "pychunkedgraph.graph.chunk",
     "pychunkedgraph.graph.edges.",
     "pychunkedgraph.graph.meta",
+    "pychunkedgraph.graph.new_ids",
     "pychunkedgraph.graph.ocdbt.meta",
     "pychunkedgraph.graph.utils",
     "pychunkedgraph.ingest",
@@ -491,6 +493,62 @@ def write_cell(cg, node: int, column, value, time_stamp=None) -> None:
         time_stamp=get_valid_timestamp(time_stamp),
     )
     cg.client.write([row])
+
+
+def leaves_of(cg, node: int) -> tuple[int, ...]:
+    """The supervoxels under a node, in order."""
+    leaves = cg.get_subgraph([np.uint64(node)], leaves_only=True)
+    return tuple(np.sort(leaves).tolist())
+
+
+#: A node told by its layer and the supervoxels under it.
+Shape = tuple[int, tuple[int, ...]]
+
+
+def tree_shapes(
+    cg, ids: np.ndarray
+) -> dict[Shape, tuple[list[Shape], dict[int, list[tuple[Shape, Shape]]]]]:
+    """The trees over the supervoxels `ids`, each node told by its shape: its children,
+    and its cross edges by layer. IDs aside, two graphs of one segmentation in which the
+    same was done hold the same."""
+    shape = {int(one): (1, (int(one),)) for one in ids}
+
+    def shape_of(node) -> Shape:
+        node = int(node)
+        if node not in shape:
+            layer = int(cg.get_chunk_layer(np.uint64(node)))
+            shape[node] = layer, leaves_of(cg, node)
+        return shape[node]
+
+    found, level = {}, np.unique(cg.get_roots(ids))
+    while level.size:
+        cells = cg.get_cross_chunk_edges(level)
+        for node, children in cg.get_children(level).items():
+            by_layer = {
+                int(layer): sorted((shape_of(one), shape_of(far)) for one, far in rows)
+                for layer, rows in cells[node].items()
+                if len(rows)
+            }
+            found[shape_of(node)] = sorted(map(shape_of, children)), by_layer
+        level = np.unique(cg.get_children(level, flatten=True))
+        level = level[cg.get_chunk_layers(level) > 1]
+    return found
+
+
+def written_cells(cg) -> cache.Rows:
+    """Every cell the edit open on `cg` writes, by node and time stamp, then by column:
+    `written_rows`, and `written_parents` by child."""
+    cells = {key: dict(row) for key, row in cache.written_rows(cg).items()}
+    for one in cache.written_parents(cg):
+        for child in one.children.tolist():
+            row = cells.setdefault((child, one.time_stamp), {})
+            row[attributes.Hierarchy.Parent] = one.parent
+    return cells
+
+
+def last_operation(cg) -> np.uint64:
+    """The operation made last, as the times in the log tell."""
+    return in_time_order(cg.client.read_log_entries())[-1]
 
 
 def spy(monkeypatch, owner, name, record) -> None:

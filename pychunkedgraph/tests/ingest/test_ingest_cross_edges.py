@@ -212,6 +212,62 @@ class TestSeveralProcesses:
             assert [len(cg.get_children(parent)) for parent in parents] == [1, 1]
 
     @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("n_processes", [1, 3])
+    def test_a_job_asks_each_counter_once(
+        self, gen_graph, in_line, monkeypatch, n_processes
+    ):
+        """For all its nodes, whatever tasks it splits into: here three of one node, two of
+        them in its own chunk's parent, and one in its own."""
+        cg = _two_lone_nodes(gen_graph)
+        for x in (0, 1):
+            alone = label(cg, SV(x=x, seg=5))
+            create_chunk(cg, vertices=[alone], edges=[], timestamp=fake_timestamp())
+        asked, create = [], type(cg.id_client).create_node_ids
+
+        def counted(client, chunk_id, size, root_chunk=False):
+            asked.append((cg.get_chunk_layer(chunk_id), size, root_chunk))
+            return create(client, chunk_id, size, root_chunk=root_chunk)
+
+        monkeypatch.setattr(type(cg.id_client), "create_node_ids", counted)
+        in_line(cg)
+        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=n_processes)
+        assert sorted(asked) == [(3, 1, False), (4, 1, False), (5, 2, True)]
+        svs = [SV(), SV(x=1), SV(seg=5), SV(x=1, seg=5)]
+        svs = np.array([label(cg, one) for one in svs], dtype=basetypes.NODE_ID)
+        parents = cg.get_parents(cg.get_parents(svs))
+        assert cg.get_chunk_layers(parents).tolist() == [3, 4, 5, 5]
+        assert np.unique(parents).size == 4
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("n_processes", [1, 3])
+    def test_the_nodes_of_a_job_that_died_are_passed_over(
+        self, gen_graph, in_line, monkeypatch, n_processes
+    ):
+        """Once it is run again: what the layer above reads of its chunk is the last run's
+        alone."""
+        cg = _two_lone_nodes(gen_graph)
+        lone, write = _lone_nodes(cg), cg.client.write
+
+        def dies(rows, **named):
+            write(rows, **named)
+            raise RuntimeError("the process is gone")
+
+        in_line(cg)
+        with monkeypatch.context() as patch:
+            patch.setattr(cg.client, "write", dies)
+            with pytest.raises(RuntimeError, match="the process is gone"):
+                add_parent_chunk(cg, 3, [0, 0, 0], n_processes=n_processes)
+        died = cg.get_parents(lone, fail_to_zero=True)
+        assert died.any()
+        add_parent_chunk(cg, 3, [0, 0, 0], n_processes=n_processes)
+        again = cg.get_parents(lone)
+        assert not np.isin(again, died).any()
+        read = parent_layer._read_chunk([], cg, 3, [0, 0, 0])
+        assert read.tolist() == [
+            node for node in again if cg.get_chunk_layer(node) == 3
+        ]
+
+    @pytest.mark.timeout(60)
     def test_task_failure_reaches_the_caller(self, gen_graph, in_line, monkeypatch):
         """A task that cannot open the graph fails the whole call, citing the step."""
         cg = _two_lone_nodes(gen_graph)

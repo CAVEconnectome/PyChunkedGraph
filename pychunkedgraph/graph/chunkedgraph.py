@@ -76,6 +76,7 @@ class ChunkedGraph:
             self._meta = _client.read_table_meta()
             _client._lock_expiry = self._meta.graph_config.ROOT_LOCK_EXPIRY
 
+        _client.sharded_operation_ids = self._meta.sharded_operation_ids
         self._client = _client
         self._id_client = _client
         self.mock_edges = None  # hack for unit tests
@@ -1216,30 +1217,43 @@ class ChunkedGraph:
         return get_proofread_root_ids(self, start_time, end_time)
 
     def get_earliest_timestamp(self):
-        """Half a second before the first edit or, with none yet, the end of the ingest."""
-        logs = attributes.OperationLogs
-        rows = self.client.read_nodes(
-            node_ids=np.arange(100, dtype=np.uint64),
-            properties=[logs.OperationTimeStamp, logs.RootID],
-        ).values()
-        if rows:
-            # Of the first by time, not by number: an edit that waited for its turn is made
-            # after others that were asked later. And by its first try, the last cell of a
-            # row: one finished after its process died logs a later time beside its own.
-            first = min(
-                (
-                    row[logs.OperationTimeStamp][-1].value
-                    if logs.OperationTimeStamp in row
-                    else row[logs.RootID][-1].timestamp
-                )
-                for row in rows
-            )
-            return first - datetime.timedelta(milliseconds=500)
-        # no ops: the ingest-completion boundary stamped during the root-layer build
+        """
+        A time after the whole ingest and before every edit: the end of the ingest, which
+        the settings hold. Of a graph whose settings hold none, half a second before its
+        first edit; the epoch, of one with no edit either.
+        """
         stamped = self.meta.custom_data.get("earliest_ts")
         if stamped is not None:
             return datetime.datetime.fromisoformat(stamped)
-        return datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
+        first = self._first_edit_time()
+        if first is None:
+            return datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
+        return first - datetime.timedelta(milliseconds=500)
+
+    def _first_edit_time(self) -> datetime.datetime | None:
+        """
+        When the first edit was made, looked for among the first 100 operations of the
+        counter row whose edits are the oldest and, where it has none, of every other row.
+        The first by time, not by number: an edit that waited for its turn is made after
+        others asked later. And by its first try, the last cell of a row: one finished
+        after its process died logs a later time beside its own.
+        """
+        logs, (oldest, *others) = attributes.OperationLogs, base.OPERATION_ROWS
+        for counters in ([oldest], others):
+            rows = self.client.read_nodes(
+                node_ids=np.concatenate([row.ids(1, 100) for row in counters]),
+                properties=[logs.OperationTimeStamp, logs.RootID],
+            )
+            if rows:
+                return min(
+                    (
+                        row[logs.OperationTimeStamp][-1].value
+                        if logs.OperationTimeStamp in row
+                        else row[logs.RootID][-1].timestamp
+                    )
+                    for row in rows.values()
+                )
+        return None
 
     def get_operation_ids(self, node_ids: typing.Sequence):
         response = self.client.read_nodes(node_ids=node_ids)

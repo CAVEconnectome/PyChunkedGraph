@@ -37,7 +37,7 @@ from pychunkedgraph.graph.edits.sv_split.edits import copy_parents_and_add_linea
 from pychunkedgraph.io import edges as io_edges
 from pychunkedgraph.profiler import get_profiler
 
-from ..helpers import SV, build_graph, label, write_cell
+from ..helpers import SV, build_graph, label, last_operation, write_cell
 
 
 class TestStartingIn:
@@ -573,7 +573,7 @@ class TestStoredEdgesAsOfATime:
         monkeypatch.setattr(io_edges, "get_chunk_edges", lambda *_, **__: {})
         edge, root = [sv["d"], sv["c1"]], cg.get_root(sv["d"])
         node = np.array([cg.get_parent(sv["d"])], dtype=basetypes.NODE_ID)
-        _, merged = cg.client.read_log_entry(1)
+        _, merged = cg.client.read_log_entry(last_operation(cg))
 
         def held(time_stamp) -> list[bool]:
             found, _ = cg.get_l2_agglomerations(nodes, time_stamp=time_stamp)
@@ -597,7 +597,7 @@ class TestStoredEdgesAsOfATime:
         """It moves each edge of the supervoxel it replaces to the new ones: one it leaves
         out names a supervoxel no tree lists, and is lost at every time."""
         cg, sv, _ = chunked
-        _, merged = cg.client.read_log_entry(1)
+        _, merged = cg.client.read_log_entry(last_operation(cg))
         box = np.array([[0, 0, 0], np.array(cg.meta.graph_config.CHUNK_SIZE) * 4])
         found, *_ = _fetch_subgraph_for_edges(
             cg,
@@ -630,7 +630,7 @@ class TestStoredEdgesAsOfATime:
             np.ones(len(joined), dtype=basetypes.EDGE_AFFINITY),
             np.ones(len(joined), dtype=basetypes.EDGE_AREA),
         )
-        _, merged = cg.client.read_log_entry(1)
+        _, merged = cg.client.read_log_entry(last_operation(cg))
         now, replaced = get_valid_timestamp(None), {old: parts}
         with cache.edit_scope(cg):
             rows = copy_parents_and_add_lineage(cg, 9, replaced, time_stamp=now)

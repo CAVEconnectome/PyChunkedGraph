@@ -37,7 +37,9 @@ class _Counted:
         self.meta = SimpleNamespace(layer_count=4)
         self.stored = {int(node) for node in stored}
         self.counters, self.asked, self.read = {}, [], []
-        self.id_client = SimpleNamespace(create_node_ids=self._create)
+        self.id_client = SimpleNamespace(
+            create_node_ids=self._create, takes_turns=False
+        )
         self.client = _Client()
         self.client.read_nodes = self._read_nodes
 

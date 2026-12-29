@@ -5,8 +5,9 @@ from math import inf
 import numpy as np
 import pytest
 
-from ..helpers import SV, build_graph, create_chunk, fake_timestamp, label
+from ..helpers import SV, build_graph, create_chunk, fake_timestamp, label, spy
 from ...graph import serializers
+from ...ingest.create import parent_layer
 from ...ingest.create.parent_layer import add_parent_chunk
 
 
@@ -73,6 +74,23 @@ def test_two_far_ends_of_a_volume_are_two_roots_at_the_top(gen_graph):
     cg, sv = build_graph(gen_graph, 5, places)
     roots = cg.get_roots(list(sv.values()))
     assert len(set(roots)) == 2 and cg.get_chunk_layers(roots).tolist() == [5, 5]
+
+
+@pytest.mark.timeout(30)
+def test_the_rows_of_a_chunk_of_many_nodes_go_out_in_several_writes(
+    gen_graph, monkeypatch
+):
+    """Here once there is more than one: a node's own and its child's."""
+    cg = gen_graph(n_layers=3)
+    ts, svs = fake_timestamp(), [label(cg, SV(seg=at)) for at in (1, 2, 3)]
+    create_chunk(cg, vertices=svs, timestamp=ts)
+    monkeypatch.setattr(parent_layer, "ROWS_HELD", 1)
+    written = []
+    client = type(cg.client)
+    spy(monkeypatch, client, "write", lambda _, rows, **__: written.append(len(rows)))
+    add_parent_chunk(cg, 3, [0, 0, 0], time_stamp=ts, n_processes=1)
+    assert written[:4] == [2, 2, 2, 0]
+    assert len(set(cg.get_roots(svs))) == 3
 
 
 @pytest.mark.timeout(30)

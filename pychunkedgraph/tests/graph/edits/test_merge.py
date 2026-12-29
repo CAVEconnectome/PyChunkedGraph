@@ -213,11 +213,15 @@ class TestGraphMerge:
             )
         res_new = cg.client.read_all_rows()
         res_new.consume_all()
-        res_new.rows.pop(b"ioperations", None)
-        res_new.rows.pop(b"00000000000000000001", None)
+        # Beside its log row, below every node's, and the row that counted it.
+        rows = {
+            key: row
+            for key, row in res_new.rows.items()
+            if not key.startswith((attributes.OperationLogs.key, b"0000"))
+        }
 
         # Check
-        if res_old.rows != res_new.rows:
+        if res_old.rows != rows:
             warn(
                 "Rows were modified when merging a pair of already connected supervoxels. "
                 "While probably not an error, it is an unnecessary operation."

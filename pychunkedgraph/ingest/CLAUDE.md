@@ -22,6 +22,7 @@
 | a layer is built only once the one under it is finished | a person starts the jobs of each layer |
 | the chunks of a layer are built in any order, by any number of workers: a layer can have ten million chunks | a chunk reads the layers under it alone |
 | one worker builds a chunk at a time, and the chunk counts as done only when its build has ended well | the chunk's lock, `pipeline/ingest/worker.py` |
+| a chunk's build asks each counter once, before its tasks start, for all the nodes it makes there | `_new_nodes` in `create/parent_layer.py`, by `draw` in `graph/new_ids.py`, which edits use as well |
 | what a build that stopped halfway left in the table is never taken for a node | of the nodes that list the same highest child, the one with the highest ID is read, `filter_failed_node_ids` in `graph/utils/generic.py` |
 | a graph's settings hold a time just above that of the last roots built, which tells an object no one has edited from an edited one | `earliest_ts`, which `add_parent_chunk` writes with the root layer |
 

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from kvdbclient.base import OPERATION_ROWS
 
 from ..helpers import SV, build_graph
 from ...graph import attributes, serializers
@@ -271,24 +272,45 @@ class TestTimestamps:
         assert normalized[0] >= plain[0]
 
     @pytest.mark.timeout(30)
-    def test_the_earliest_is_just_before_the_first_edit(self, merged):
-        """An edit asked before it that was made after it leaves that as it is, and so does
+    def test_no_edit_moves_the_earliest(self, two_chunks, monkeypatch):
+        """Nor is the log looked at for it."""
+        cg, sv = two_chunks
+        ingested = datetime.fromisoformat(cg.meta.custom_data["earliest_ts"])
+        ends = dict(source_ids=sv["a0"], sink_ids=sv["a1"], mincut=False)
+        split = cg.remove_edges("TestUser", **ends)
+        _, edited = cg.client.read_log_entry(split.operation_id)
+        for read in ("read_nodes", "read_node"):
+            monkeypatch.setattr(cg.client, read, lambda **_: pytest.fail("read"))
+        assert cg.get_earliest_timestamp() == ingested < edited
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("number", [0, 1, 256])
+    def test_with_no_end_of_ingest_told_it_is_just_before_the_first_edit(
+        self, two_chunks, number
+    ):
+        """Whichever row counted that one, and though the row's first was never logged. An
+        edit asked before it that was made after it leaves that as it is, and so does
         another try at it, as one that finishes it after its process died."""
-        cg, logs = merged.cg, attributes.OperationLogs
-        ts = cg.get_earliest_timestamp()
-        first = cg.client.read_log_entry(merged.operation_id)[0]
-        first = first[logs.OperationTimeStamp]
-        assert ts == first - timedelta(milliseconds=500)
-        later = {logs.OperationTimeStamp: first + timedelta(seconds=8), logs.UserID: ""}
-        for number in (0, merged.operation_id):
-            key = serializers.serialize_uint64(np.uint64(number))
-            cg.client.write([cg.client.mutate_row(key, later)])
-            assert cg.get_earliest_timestamp() == ts
+        cg, logs = two_chunks[0], attributes.OperationLogs
+        del cg.meta.custom_data["earliest_ts"]
+        assert cg.get_earliest_timestamp() == datetime.fromtimestamp(0, tz=UTC)
+        first = datetime(2026, 6, 1, 12, tzinfo=UTC)
+
+        def logged(one: np.uint64, seconds: int) -> None:
+            time = first + timedelta(seconds=seconds)
+            cells = {logs.OperationTimeStamp: time, logs.UserID: ""}
+            key = serializers.serialize_uint64(one)
+            cg.client.write([cg.client.mutate_row(key, cells)])
+
+        waited, made, later = OPERATION_ROWS[number].ids(2, 4)
+        logged(made, 0)
+        for one in (waited, made, later, OPERATION_ROWS[9].ids(1, 1)[0]):
+            logged(one, 8)
+            before = cg.get_earliest_timestamp()
+            assert before == first - timedelta(milliseconds=500)
 
     @pytest.mark.timeout(30)
-    def test_with_no_edit_it_is_the_one_ingest_stamped_above_every_root(
-        self, two_chunks
-    ):
+    def test_it_is_the_one_ingest_stamped_above_every_root(self, two_chunks):
         cg, sv = two_chunks
         boundary = cg.get_earliest_timestamp()
         assert boundary == datetime.fromisoformat(cg.meta.custom_data["earliest_ts"])

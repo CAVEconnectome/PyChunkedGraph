@@ -8,7 +8,14 @@ from networkx.algorithms.dag import ancestors as nx_ancestors
 
 from pychunkedgraph.graph import attributes
 from pychunkedgraph.graph import basetypes
-from pychunkedgraph.graph.waiting_edits.log import by_merge, individual
+from pychunkedgraph.graph.waiting_edits.log import LogRow, by_merge, individual
+
+
+def in_time_order(rows: dict[np.uint64, LogRow]) -> np.ndarray:
+    """The operations of `rows`, log rows by operation ID, in the order they were made: by
+    time, which IDs tell nothing of, and by ID where several have one."""
+    order = sorted(rows, key=lambda one: (rows[one]["timestamp"], one))
+    return np.array(order, dtype=basetypes.OPERATION_ID)
 
 
 class SegmentHistory:
@@ -170,8 +177,7 @@ class SegmentHistory:
             combined_list = []
 
             operation_ids = self.past_operation_ids(root_id=root_id)
-            sorted_operation_ids = np.sort(operation_ids)
-            for operation_id in sorted_operation_ids:
+            for operation_id in operation_ids:
                 entry = self.log_entry(operation_id)
                 is_merge_list.append(entry.is_merge)
                 timestamp_list.append(entry.timestamp)
@@ -195,7 +201,7 @@ class SegmentHistory:
             all_user_ids.extend(user_list)
             tabular_changelogs[root_id] = DataFrame.from_dict(
                 {
-                    "operation_id": sorted_operation_ids,
+                    "operation_id": operation_ids,
                     "timestamp": timestamp_list,
                     "user_id": user_list,
                     "before_root_ids": before_root_ids_list,
@@ -288,6 +294,8 @@ class SegmentHistory:
         return {"merge_edges": added_edges, "merge_edge_coords": added_edge_coords}
 
     def past_operation_ids(self, root_id=None):
+        """The operations that led to `root_id`, or to every root, in the order they were
+        made."""
         if root_id is None:
             root_ids = self.root_ids
         else:
@@ -302,12 +310,12 @@ class SegmentHistory:
             return np.array([], dtype=int)
 
         ancs = set(ancs)
-        operation_ids = [
-            operation_id
+        past = {
+            operation_id: self._log_rows[operation_id]
             for operation_id, replaced in self.operation_id_root_id_dict.items()
             if operation_id != 0 and not ancs.isdisjoint(replaced)
-        ]
-        return np.sort(np.array(operation_ids, dtype=basetypes.OPERATION_ID))
+        }
+        return in_time_order(past)
 
     def tabular_changelog(self, root_id=None, filtered=False):
         if len(self.root_ids) == 1:
@@ -462,13 +470,6 @@ class LogEntry:
 
 
 def get_all_log_entries(cg):
-    log_entries = []
-    log_rows = individual(cg.client.read_log_entries())
-    for operation_id in range(cg.client.get_max_operation_id()):
-        try:
-            log_entries.append(
-                LogEntry(log_rows[operation_id], log_rows[operation_id]["timestamp"])
-            )
-        except KeyError:
-            continue
-    return log_entries
+    """The log entry of each operation, in the order they were made."""
+    rows = individual(cg.client.read_log_entries())
+    return [LogEntry(rows[one], rows[one]["timestamp"]) for one in in_time_order(rows)]

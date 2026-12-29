@@ -392,6 +392,13 @@ class ChunkedGraphMeta:
         return self.custom_data.get("READ_ONLY", False)
 
     @property
+    def sharded_operation_ids(self) -> bool:
+        """Whether this table opts in to operation IDs from many counter rows, in no order,
+        so that no row is asked by every edit; else one row counts them. To be set once
+        every server of the table has a kvdbclient that finds the logs of such IDs."""
+        return self.custom_data.get("sharded_operation_ids", False)
+
+    @property
     def sv_split_threshold(self) -> int:
         return self.ocdbt_config.sv_split_threshold
 

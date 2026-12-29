@@ -4,17 +4,14 @@ IDs a writing `finish` makes of the last round's, with one counter call per chun
 one read. Each edit scope the operation opens holds a reference to its maker.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-
 import numpy as np
 from kvdbclient.id_arrays import isin
 
 from .. import basetypes
 from .. import types
+from ..new_ids import draw
 
 
-# TODO: move placeholder IDs, this maker and `swap_ids` of `cache.py`, to a common place
-# for edits and ingest: `ingest/create` asks the counters for real IDs as it builds.
 class IdMaker:
     """
     The new node IDs of one operation, made real once, at its end. The build takes
@@ -29,15 +26,12 @@ class IdMaker:
     RESERVED = 1_000_000
     #: The most IDs one counter call asks for once a chunk asks again.
     MOST = 2**16
-    #: The most counter calls made side by side.
-    SIDE_BY_SIDE = 32
 
     def __init__(self):
         # chunk -> the segment its next placeholder takes, run on across rounds.
         self._next = {}
-        # chunk -> (the highest segment a counter may hand out, whether it is the root
-        # chunk, whose counter is sharded).
-        self._chunks = {}
+        # chunk -> the highest segment a counter may hand out.
+        self._highest = {}
         # Each round's placeholders: chunk -> arrays, in the order handed out.
         self.rounds: list[dict[int, list[np.ndarray]]] = []
 
@@ -48,16 +42,15 @@ class IdMaker:
     def take(self, cg, chunk, count: int) -> np.ndarray:
         """`count` placeholders in `chunk`, the next in its sequence, ascending."""
         chunk = int(chunk)
-        if chunk not in self._chunks:
+        if chunk not in self._highest:
             limit = int(cg.get_segment_id_limit(np.uint64(chunk)))
             if limit <= self.RESERVED:
                 raise RuntimeError(f"chunk {chunk} has no room for placeholders")
-            root = cg.get_chunk_layer(np.uint64(chunk)) == cg.meta.layer_count
-            self._chunks[chunk] = (limit - self.RESERVED, bool(root))
+            self._highest[chunk] = limit - self.RESERVED
             self._next[chunk] = limit - self.RESERVED + 1
         first = self._next[chunk]
         end = first + int(count)
-        if end - 1 > self._chunks[chunk][0] + self.RESERVED:
+        if end - 1 > self._highest[chunk] + self.RESERVED:
             raise RuntimeError(f"chunk {chunk} ran out of placeholders")
         self._next[chunk] = end
         made = np.arange(first, end, dtype=basetypes.NODE_ID) | np.uint64(chunk)
@@ -97,7 +90,7 @@ class IdMaker:
         short = {chunk: ids.size for chunk, ids in wanted.items()}
         size = dict(short)
         while short:
-            drawn = self._drawn(cg, {chunk: size[chunk] for chunk in short})
+            drawn = draw(cg, {chunk: size[chunk] for chunk in short})
             stored = cg.client.read_nodes(node_ids=np.concatenate(list(drawn.values())))
             taken = np.fromiter(stored, dtype=basetypes.NODE_ID, count=len(stored))
             for chunk, ids in drawn.items():
@@ -110,24 +103,7 @@ class IdMaker:
         real = {}
         for chunk, ids in wanted.items():
             made = np.concatenate(free[chunk])[: ids.size]
-            if np.any((made ^ np.uint64(chunk)) > self._chunks[chunk][0]):
+            if np.any((made ^ np.uint64(chunk)) > self._highest[chunk]):
                 raise RuntimeError(f"chunk {chunk}'s counter reached its placeholders")
             real.update(zip(ids.tolist(), made))
         return real
-
-    def _drawn(self, cg, sizes: dict[int, int]) -> dict[int, np.ndarray]:
-        """
-        Each chunk's next `sizes[chunk]` IDs from its counter, the calls side by side.
-        """
-
-        def draw(chunk):
-            return cg.id_client.create_node_ids(
-                np.uint64(chunk), size=sizes[chunk], root_chunk=self._chunks[chunk][1]
-            )
-
-        chunks = list(sizes)
-        if len(chunks) == 1:
-            return {chunks[0]: draw(chunks[0])}
-        workers = min(len(chunks), self.SIDE_BY_SIDE)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return dict(zip(chunks, pool.map(draw, chunks)))

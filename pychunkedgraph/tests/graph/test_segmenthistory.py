@@ -132,7 +132,6 @@ def test_a_root_nobody_edited_has_no_history(two_apart):
 
 
 def test_every_entry_of_the_log(parted):
-    """`get_all_log_entries` stops before the newest operation."""
     cg, svs, merged_root, roots, operations = parted
     history = SegmentHistory(cg, roots[0])
     merge, split = (history.log_entry(one) for one in operations)
@@ -144,7 +143,7 @@ def test_every_entry_of_the_log(parted):
         assert (user, kind, at) == (entry.user_id, entry.log_type, entry.timestamp)
         assert its_roots.tolist() == made
         assert str(entry) == f"{user},{kind},{its_roots},{at}"
-    assert [str(one) for one in get_all_log_entries(cg)] == [str(merge)]
+    assert [str(one) for one in get_all_log_entries(cg)] == [str(merge), str(split)]
 
 
 @pytest.mark.parametrize("merges", [True, False])

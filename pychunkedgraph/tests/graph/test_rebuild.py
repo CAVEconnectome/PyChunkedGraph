@@ -10,9 +10,8 @@ from datetime import timedelta
 import numpy as np
 import pytest
 
-from ..helpers import StorageReads, above, edges, fake_timestamp, partners, spy
-from ..helpers import while_written
-from ..helpers import write_cell
+from ..helpers import StorageReads, above, edges, fake_timestamp, last_operation
+from ..helpers import partners, spy, while_written, write_cell
 from ...graph import attributes, operation, waiting_edits
 from ...graph.edges import Edges
 from ...graph.edits import unfinished
@@ -426,7 +425,7 @@ def _dies(monkeypatch, cg, edit, landed) -> int:
     while_written(monkeypatch, cg.client, die, landed=landed)
     with pytest.raises(RuntimeError, match="gone"):
         edit()
-    return int(cg.id_client.get_max_operation_id())
+    return int(last_operation(cg))
 
 
 @pytest.mark.timeout(180)
