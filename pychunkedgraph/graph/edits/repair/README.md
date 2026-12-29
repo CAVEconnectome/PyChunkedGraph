@@ -51,7 +51,9 @@
 - The new objects name all the objects they came from.
 - The tree around the changed place does not contradict itself.
 
-- It looks at what an edit writes and at what lies next to it, and at nothing else: every check costs every edit.
+- It looks at what an edit writes and at what lies next to it.
+- A split can take two parts from each other that an edge deeper down still joins, so there it looks below the parts next to the changed place as well. A merge takes none from each other but where damage makes it, and there it looks too.
+- It looks at nothing else: every check costs every edit.
 - So it does not see damage elsewhere in the object, nor what no stored fact tells.
 
 ### How is it known what belongs together

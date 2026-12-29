@@ -753,19 +753,10 @@ def test_detached_keeps_a_held_node_under_a_skipped_node(gen_graph):
 
 @dataclass(frozen=True)
 class _Request:
-    """
-    One keyed read of a client: the nodes it reads, the columns it asks for, and whether
-    the client's read cache keeps the rows it lacks.
-    """
+    """One keyed read of a client: the nodes it reads and the columns it asks for."""
 
     nodes: np.ndarray
     columns: list
-    keep: bool
-
-    def of_path(self) -> bool:
-        """Whether it asks for the Parent column, as only a read of path and frontier
-        nodes does."""
-        return any(column is _PARENT for column in self.columns)
 
     def cx_layers(self, cg) -> list[int]:
         """The layers of the cx edge columns it asks for, ascending."""
@@ -777,74 +768,57 @@ def _requests(monkeypatch, cg) -> list[_Request]:
     """Each read of nodes' newest cells `cg`'s client makes from now, in order."""
     reads, read_newest = [], cg.client.read_newest
 
-    def counted(node_ids, columns, end_time=None, end_time_inclusive=False, keep=True):
-        reads.append(_Request(np.asarray(node_ids), list(columns), keep))
-        return read_newest(node_ids, columns, end_time, end_time_inclusive, keep)
+    def counted(node_ids, columns, *until):
+        reads.append(_Request(np.asarray(node_ids), list(columns)))
+        return read_newest(node_ids, columns, *until)
 
     monkeypatch.setattr(cg.client, "read_newest", counted)
     return reads
 
 
-def _assert_columns(cg, tree: check.Tree, reads: list[_Request]) -> None:
-    """
-    Each of `reads` of path and frontier nodes asks every cx column, the rows the read
-    cache lacks kept; each other, of deep nodes, those from the lowest `needed` of its
-    nodes up, with `keep=False`.
-    """
-    layers = list(cg.meta.cross_edge_layers)
-    for read in reads:
-        lowest = 0 if read.of_path() else tree.needed[tree.find(read.nodes)].min()
-        assert read.cx_layers(cg) == [layer for layer in layers if layer >= lowest]
-        assert read.keep is read.of_path()
-
-
 @pytest.mark.timeout(120)
-def test_the_tree_is_read_in_at_most_two_requests_a_level(gen_graph, monkeypatch):
+def test_a_level_of_the_tree_is_one_read(gen_graph, monkeypatch):
     """
     Three levels under a root: the root, its children, and their level 2 children,
-    whose own children are not read. Seeded at `r`'s level 2 node, a level's path and
-    frontier nodes are one request and its deep nodes another, whether a level holds
-    two nodes or six, or the levels of two trees at once: four for `r`'s tree, whose
-    last level holds both, two for the other object's, all deep, and six for both. A
-    request of path and frontier nodes asks every cx column; a deep one those from the
-    lowest `needed` of its nodes up, none for a tree no seed reaches.
+    whose own children are not read. Seeded at `r`'s level 2 node, a level is one read of
+    each of its nodes, whether it holds two or six, path, frontier and deep ones, or the
+    levels of two trees at once.
     """
     cg, sv = _two_objects(gen_graph)
     wide, narrow = cg.get_root(sv["q"]), cg.get_root(sv["w"])
     path = _path(cg, sv["r"])
     reads = _requests(monkeypatch, cg)
     sizes = []
-    for roots, count in (([wide], 4), ([narrow], 2), ([wide, narrow], 6)):
+    for roots in ([wide], [narrow], [wide, narrow]):
         del reads[:]
         tree = check.read_tree(cg, roots, path)
         sizes.append(tree.nodes.size)
-        assert len(reads) == count <= 2 * 3
-        _assert_columns(cg, tree, reads)
+        assert len(reads) == 3
+        read = np.concatenate([one.nodes for one in reads])
+        assert np.sort(read).tolist() == tree.nodes.tolist()
     assert sizes == [1 + 3 + 6, 1 + 1 + 2, 14]
 
 
 @pytest.mark.timeout(120)
-def test_a_deep_request_asks_the_cx_columns_from_the_level_s_lowest_needed(
-    gen_graph, monkeypatch
-):
+def test_a_deep_node_gives_the_tree_only_what_can_spread_from_it(gen_graph):
     """
     Seeded at `b`'s level 2 node in a five layer graph, the layer 3 node over `a` is
     deep under the frontier layer 4 node over it, so it keeps its cx edges from layer
-    3, and the level 2 nodes under it theirs from layer 4: the deep requests ask the cx
-    columns at layers 3 and 4, then at 4 alone, while every other asks them all.
+    3, and `a`'s level 2 node under it its own from layer 4, not the one to `a1` at layer
+    2. Neither gives its parent, nor any level 2 node its supervoxels.
     """
     cg, sv = _skipping(gen_graph)
-    namer = above(cg, sv["a"])
+    namer, low = above(cg, sv["a"]), cg.get_parent(sv["a"])
     assert cg.get_chunk_layer(cg.get_parent(namer)) == 4
-    root, path = cg.get_root(sv["a"]), _path(cg, sv["b"])
-    reads = _requests(monkeypatch, cg)
-    tree = check.read_tree(cg, [root], path)
-    _assert_columns(cg, tree, reads)
-    deep = [read.cx_layers(cg) for read in reads if not read.of_path()]
-    assert deep == [[3, 4], [4]]
-    at = tree.find([namer, cg.get_parent(sv["a"])])
+    assert partners(cg, low, 2) == [cg.get_parent(sv["a1"])]
+    tree = check.read_tree(cg, [cg.get_root(sv["a"])], _path(cg, sv["b"]))
+    at = tree.find([namer, low])
     assert tree.kind[at].tolist() == [check.DEEP, check.DEEP]
     assert tree.needed[at].tolist() == [3, 4]
+    kept = [tree.cx_layer[tree.cx_node == one].tolist() for one in at]
+    assert kept == [[4], [4]]
+    assert tree.own[at].tolist() == [0, 0] and not tree.parent_read[at].any()
+    assert (tree.layers[tree.lists[:, 0]] > 2).all()
 
 
 def _stored_rules(cg, tree: check.Tree) -> list[Finding]:
@@ -1245,15 +1219,15 @@ def test_a_near_tree_is_the_whole_one_s_path_and_frontier(gen_graph, monkeypatch
 
 
 @pytest.mark.timeout(120)
-def test_a_kept_tree_is_read_again_from_what_was_kept(gen_graph, monkeypatch):
-    """With `kept` a second read of the tree asks storage nothing, and gives the same."""
+def test_a_tree_is_read_again_from_what_was_kept(gen_graph, monkeypatch):
+    """A second read of the tree in an edit asks storage nothing, and gives the same."""
     cg, sv, _ = _interior(gen_graph)
     root, path = cg.get_root(sv["a"]), _path(cg, sv["a"])
     reads = _reads(monkeypatch, cg)
     with cache.request_scope(cg):
-        first = check.read_tree(cg, [root], path, kept=True)
+        first = check.read_tree(cg, [root], path)
         reads.phase = "again"
-        again = check.read_tree(cg, [root], path, kept=True)
+        again = check.read_tree(cg, [root], path)
     assert reads.asked[None] and not reads.asked["again"]
     for one in fields(check.Tree):
         assert np.array_equal(getattr(first, one.name), getattr(again, one.name)), one
@@ -1317,8 +1291,7 @@ def test_a_partner_below_a_skipped_node_is_found_by_the_fill(gen_graph, monkeypa
     reads = _requests(monkeypatch, cg)
     tree = check.read_tree(cg, [root], _path(cg, sv["a"]))
     opened = [read for read in reads if shut in read.nodes]
-    assert len(opened) == 1 and opened[0].cx_layers(cg) == []
-    assert not opened[0].of_path() and not opened[0].keep
+    assert len(opened) == 1 and opened[0].columns == [_CHILD]
     row = (tree.cx_node == tree.find([node])[0]) & (tree.cx_partner == name)
     assert tree.partner_at[row].tolist() == tree.find([name]).tolist()
     whole = check.read_tree(cg, [root], _path(cg, *sv.values()))

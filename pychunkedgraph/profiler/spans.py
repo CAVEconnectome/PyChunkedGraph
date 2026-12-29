@@ -161,6 +161,7 @@ SPANS: tuple[Span, ...] = (
     # Beside the rebuild, under the stage that began each: what the gate works out ahead,
     # and the supervoxel edges the gate and the rebuild's own proof count.
     Span("gate_ahead", f"{_REPAIR}.gate:_work_ahead"),
+    Span("evidence", f"{_REPAIR}.proof:Evidence._foresee"),
     Span("evidence", f"{_REPAIR}.proof:Evidence._work_out"),
     Span("gate_judge", f"{_REPAIR}.check:judge"),
     Span("gate_writes", f"{_REPAIR}.writes:check_writes"),

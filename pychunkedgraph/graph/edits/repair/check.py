@@ -6,15 +6,18 @@ The tree under the edit's new roots is walked, a level a pass, into one `Tree`, 
 node classed by the path of its seeds: path, the seeds and their ancestors; frontier, a
 child a path node lists; deep, the rest. Path and frontier nodes are read and judged
 whole; a deep node only for the cx layers through which its damage can spread into the
-path, read with `keep=False`, so the client's read cache keeps none of its rows, and for
-every cx cell the edit wrote, whatever its class. A deep node is read only in the shell
-of its frontier chunk, the level 2 chunks within `SHELL` of a face, or when a path or
-frontier node lists it; a fill then reaches the nodes the walk skipped that a kept row
-names. With no path every node is a path node, and the tree is read and judged whole. A
-repair reads the stored trees the same way, `judge_stored`, along the path of the damage.
-Each rule is one function over the tree's arrays. A breach is a `Finding`; `judge`
-returns them all, and `damaged` states them as the one failure the edit raises. No stale
-cx partner is resolved: one the edit's own record calls stale is left as it is.
+path, and for every cx cell the edit wrote, whatever its class. A deep node is read only
+in the shell of its frontier chunk, the level 2 chunks within `SHELL` of a face, or when
+a path or frontier node lists it; a fill then reaches the nodes the walk skipped that a
+kept row names. The gate of an edit that only joins leaves the shell out: an edge there
+goes against what such an edit made only where that left two frontier nodes further apart
+than it found them, `_put_apart`. A level is one read, whose rows the client's read cache
+keeps for the rest of the edit. With no path every node is a path node, and the tree is
+read and judged whole. A repair reads the stored trees the same way, `judge_stored`, along
+the path of the damage. Each rule is one function over the tree's arrays. A breach is a
+`Finding`; `judge` returns them all, and `damaged` states them as the one failure the edit
+raises.
+No stale cx partner is resolved: one the edit's own record calls stale is left as it is.
 """
 
 from dataclasses import dataclass, replace
@@ -148,26 +151,18 @@ def _read_level(
     columns: tuple[attributes._Attribute | attributes._AttributeArray, ...],
     end_time: datetime,
     lowest: int = CROSS,
-    keep: bool = True,
     stored: bool = False,
 ) -> NewestCells:
     """
     Each of `nodes`' newest cells of `columns` at `end_time` as the edit open on `cg`
     leaves them, by `newest_cells`: one keyed read of storage, the cx edge columns at
-    layer `lowest` and above with the others, for the nodes the edit leaves there, its
-    `keep` the client's, so a row the read cache lacks is kept only with `keep`; of the
+    layer `lowest` and above with the others, for the nodes the edit leaves there; of the
     cells the edit states only those columns, its cx edge cells at every layer, for
     `read_tree` to drop. With `stored` the edit's are left out. No read when no column is
     asked.
     """
     return newest_cells(
-        cg,
-        nodes,
-        columns,
-        time_stamp=end_time,
-        keep=keep,
-        lowest=lowest,
-        stored=stored,
+        cg, nodes, columns, time_stamp=end_time, lowest=lowest, stored=stored
     )
 
 
@@ -357,35 +352,20 @@ def _read_classes(
     level: np.ndarray,
     layers: np.ndarray,
     kind: np.ndarray,
-    needed: np.ndarray,
     end_time: datetime,
-    kept: bool,
     stored: bool,
 ) -> NewestCells:
     """
-    The cells of a level's nodes `read_tree` judges, by `_read_level`, each node by its
-    place in `level`: of its path and
-    frontier nodes, the parent, the cx edges and, above level 2, the children; of its
-    deep nodes, the children above level 2 and the cx edges from the lowest of their
-    `needed` up, no parent, read with `keep=False` unless `kept`: a row the client's read
-    cache keeps is cut from it, and one it lacks is read for those cells alone and kept
-    nowhere.
-    Each class is one read for the nodes above level 2 and one for those at it, so a
-    level whose nodes share a layer is at most two.
+    The cells of a level's nodes `read_tree` takes, by one `_read_level`, each node by
+    its place in `level`: the cx edges, the children of a node above level 2, and the
+    parent of a path or frontier node. A deep node's parent is judged nowhere, and what a
+    level 2 node lists are supervoxels.
     """
-    deep, upper = kind == DEEP, layers > 2
-    lowest = int(needed[deep].min()) if deep.any() else 0
-    asked = (
-        (~deep & upper, (_PARENT, _CHILD, _CROSS_EDGES), CROSS, True),
-        (~deep & ~upper, (_PARENT, _CROSS_EDGES), CROSS, True),
-        (deep & upper, (_CHILD, _CROSS_EDGES), lowest, kept),
-        (deep & ~upper, (_CROSS_EDGES,), lowest, kept),
-    )
-    parts = []
-    for nodes, columns, floor, keep in asked:
-        cells = _read_level(cg, level[nodes], columns, end_time, floor, keep, stored)
-        parts.append(cells.placed(np.flatnonzero(nodes)))
-    return NewestCells.joined(parts)
+    columns = (_PARENT, _CHILD, _CROSS_EDGES)
+    cells = _read_level(cg, level, columns, end_time, stored=stored)
+    left_out = (cells.column == PARENT) & (kind == DEEP)[cells.row]
+    left_out |= (cells.column == CHILD) & (layers <= 2)[cells.row]
+    return cells.picked(~left_out)
 
 
 def read_tree(
@@ -396,8 +376,8 @@ def read_tree(
     writes: Writes | None = None,
     *,
     near: bool = False,
-    kept: bool = False,
     ahead: "_Walk | None" = None,
+    judged: Staleness | None = None,
 ) -> Tree:
     """
     The tree under `roots` as of `time_stamp` along `path`, seeds and their ancestors,
@@ -412,6 +392,11 @@ def read_tree(
     whose region holds a node the tree lacks that a kept row names, or that holds a
     cell the edit wrote, reading their Child cell alone, until none holds one.
 
+    With `judged`, the record of an edit that only joins, the shell is left out, and
+    `_Walk.placed`, which seeks live nodes alone, stands for the fill. Where that edit
+    left two frontier nodes further apart than it found them, as damage can make it,
+    `_put_apart`, all is read as without.
+
     A node listed again stays under the parent that listed it first, and keeps the
     class it was first given. Each pass's cx edges are laid out at once by `level_cx`,
     each cell's partners once, a deep node's below its `needed` dropped, the open
@@ -422,18 +407,17 @@ def read_tree(
     `Tree.judged()` is the whole tree.
 
     With `near` the walk ends at the nodes the frontier lists: every deep node is shut
-    and the fill opens none. With `kept` the client's read cache keeps the deep nodes'
-    rows as it does the others', for a tree read again along a longer path. `ahead`, a
-    `walk_ahead` of the nodes an edit's path will list, stands for the walk below them
-    when it is that walk, by `_Walk.takes`; when it is not, every node is read here.
+    and the fill opens none. `ahead`, a `walk_ahead` of the nodes an edit's path will
+    list, stands for the walk below them when it is that walk, by `_Walk.takes`; when it
+    is not, every node is read here.
     """
     end_time = get_valid_timestamp(time_stamp)
     if path is not None:
         path = unique(np.asarray(list(path), dtype=NODE_ID))
     cells = types.empty_2d if writes is None else writes.cx_cells
     written = frozenset((int(node), int(layer)) for node, layer in cells)
-    walk = _Walk(cg, path, end_time, written, near=near, kept=kept, ahead=ahead)
-    roots = np.unique(np.array(list(roots), dtype=NODE_ID))
+    walk = _Walk(cg, path, end_time, written, near=near, ahead=ahead, judged=judged)
+    roots = unique(np.array(list(roots), dtype=NODE_ID))
     kind, spread_from, needed = _classes(
         roots,
         path,
@@ -447,38 +431,39 @@ def read_tree(
         np.zeros(roots.size, dtype=NODE_ID),
         np.zeros(roots.size, dtype=bool),
     )
-    opened = _Level.none()
-    while True:
-        if whole.nodes.size == 0:
-            if ahead is not None:
-                if not walk.takes(ahead):
-                    return read_tree(
-                        cg, roots, path, time_stamp, writes, near=near, kept=kept
-                    )
-                walk.join(ahead)
-                ahead = None
-            # The walk is done; the fill's passes open what it seeks.
-            opened = walk.fill()
-            if opened.nodes.size == 0:
-                break
-        whole, opened = walk.read(whole, opened), _Level.none()
-    return walk.tree()
+    walk.go(whole)
+    if ahead is not None:
+        if not walk.takes(ahead):
+            named = dict(near=near, judged=judged)
+            return read_tree(cg, roots, path, time_stamp, writes, **named)
+        walk.join(ahead)
+    if judged is None:
+        while (opened := walk.fill()).nodes.size:
+            walk.go(_Level.none(), opened)
+        return walk.tree()
+    tree = walk.tree()
+    if _put_apart(cg, tree, end_time):
+        return read_tree(cg, roots, path, time_stamp, writes, near=near)
+    return walk.placed(tree)
 
 
-def walk_ahead(cg, nodes: np.ndarray, time_stamp: datetime | None) -> "_Walk":
+def walk_ahead(
+    cg, nodes: np.ndarray, time_stamp: datetime | None, judged: Staleness | None
+) -> "_Walk":
     """
     The walk below `nodes`, stored nodes an edit's new nodes will list, by storage as of
-    `time_stamp`: what `read_tree` reads below them, whatever the edit makes above.
+    `time_stamp`: what `read_tree` reads below them, by the same `judged`, whatever the
+    edit makes above. With `judged` it goes on to what storage's rows name, `placed`.
     """
     nodes = unique(np.asarray(nodes, dtype=NODE_ID))
     end_time = get_valid_timestamp(time_stamp)
-    walk = _Walk(cg, types.empty_1d, end_time, frozenset(), stored=True)
+    walk = _Walk(cg, types.empty_1d, end_time, frozenset(), stored=True, judged=judged)
     # The floors of their own rows are the path's to give: every row is kept here.
     zeros = np.zeros(nodes.size, dtype=np.int64)
     level = _Level(nodes, np.full(nodes.size, FRONTIER, dtype=np.int8), zeros, zeros)
-    whole = walk.enter(level, np.zeros(nodes.size, dtype=NODE_ID), zeros > 0)
-    while whole.nodes.size:
-        whole = walk.read(whole, _Level.none())
+    walk.go(walk.enter(level, np.zeros(nodes.size, dtype=NODE_ID), zeros > 0))
+    if judged is not None:
+        walk.placed(walk.tree())
     return walk
 
 
@@ -563,12 +548,34 @@ def _in_shell(cg, nodes: np.ndarray, spread_from: np.ndarray) -> np.ndarray:
     return ((first - low < SHELL) | (high - last < SHELL)).any(axis=1)
 
 
+def _put_apart(cg, tree: Tree, time_stamp: datetime) -> bool:
+    """
+    Whether the edit left two frontier nodes of `tree` further apart than it found them:
+    at some layer under two nodes, where the stored parents as of `time_stamp`, the tree
+    the edit found, had them under one. An edge from a node below one to a node below the
+    other then goes against the tree. One between any other two that goes against it went
+    against the tree the edit found.
+    """
+    kept = np.flatnonzero(tree.kind == FRONTIER)
+    at = tree.nodes[kept].copy()
+    for layer in range(3, cg.meta.layer_count + 1):
+        while (low := (at != 0) & (cg.get_chunk_layers(at) < layer)).any():
+            asked, where = unique(at[low], return_inverse=True)
+            named = dict(time_stamp=time_stamp, fail_to_zero=True, stored=True)
+            at[low] = cg.get_parents(asked, **named)[where]
+        now = tree.climb(kept, layer)
+        over = unique(np.column_stack([at, now.astype(NODE_ID)]), axis=0)[:, 0]
+        if ((over[1:] == over[:-1]) & (over[1:] != 0)).any():
+            return True
+    return False
+
+
 class _Walk:
     """
     What `read_tree`'s loop has met, a pass's arrays appended in step: the nodes it
     entered, each with the parent listing it first and its class; the parent cells it
     read; the cx rows it kept; the nodes listed again and every listing. The shut
-    nodes, entered and not read, wait for the fill.
+    nodes, entered and not read, wait for the fill, or for `placed`.
     """
 
     def __init__(
@@ -579,12 +586,16 @@ class _Walk:
         written: frozenset[tuple[int, int]],
         *,
         near: bool = False,
-        kept: bool = False,
         stored: bool = False,
         ahead: "_Walk | None" = None,
+        judged: Staleness | None = None,
     ) -> None:
         self.cg, self.path, self.end_time, self.written = cg, path, end_time, written
-        self.near, self.kept, self.stored = near, kept, stored
+        self.near, self.stored = near, stored
+        #: The record of an edit that only joins, whose gate reads; None for any other.
+        self.judged = judged
+        #: What lies over the nodes `placed` seeks: a shut one is opened once it is met.
+        self.over_sought = types.empty_1d
         #: The nodes a walk made ahead began from, entered here and not read.
         self.begun = types.empty_1d if ahead is None else ahead.nodes[1]
         self.writers = unique(np.array([node for node, _ in written], dtype=NODE_ID))
@@ -606,9 +617,9 @@ class _Walk:
         """
         Enter `level`, nodes the tree did not hold, each under its first lister in
         `listing_parent`; the nodes to read whole: path and frontier nodes, and deep
-        nodes a path or frontier node lists, `by_judged`, under no frontier node, or in
-        the shell, but with `near` path and frontier nodes alone. The rest are shut, each
-        keeping only the cx cells the edit wrote, as the edit states them.
+        nodes a path or frontier node lists, `by_judged`, under no frontier node, or, with
+        no `judged`, in the shell, but with `near` path and frontier nodes alone. The rest
+        are shut, each keeping only the cx cells the edit wrote, as the edit states them.
         """
         self.nodes.append(level.nodes)
         self.listing_parents.append(listing_parent)
@@ -619,6 +630,7 @@ class _Walk:
         whole = level.kind != DEEP
         if not self.near:
             whole |= by_judged | (level.spread_from >= self.nowhere)
+        if not self.near and self.judged is None:
             deep = np.flatnonzero(~whole)
             whole[deep] = _in_shell(self.cg, level.nodes[deep], level.spread_from[deep])
         shut = level[~whole]
@@ -634,17 +646,19 @@ class _Walk:
 
     def takes(self, ahead: "_Walk") -> bool:
         """
-        Whether `ahead`, a `walk_ahead`, is what this walk would read below the path: each
-        node it began from entered here as a frontier node, and no node was met twice by
-        either or by both, since which lister comes first is the order of one walk.
+        Whether `ahead`, a `walk_ahead`, is what this walk would read below the path: made
+        by the same `judged`, each node it began from entered here as a frontier node, and
+        no node met twice by either or by both, since which lister comes first is the
+        order of one walk.
         """
         nodes, kinds = np.concatenate(self.nodes), np.concatenate(self.kinds)
         below = np.concatenate([types.empty_1d, *ahead.nodes[2:]])
         again = np.concatenate([*self.again, *ahead.again])
         return (
-            again.size == 0
-            and np.isin(self.begun, nodes[kinds == FRONTIER]).all()
-            and not np.isin(below, nodes).any()
+            ahead.judged is self.judged
+            and again.size == 0
+            and isin(self.begun, nodes[kinds == FRONTIER]).all()
+            and not isin(below, nodes).any()
         )
 
     def join(self, ahead: "_Walk") -> None:
@@ -699,16 +713,9 @@ class _Walk:
         cg = self.cg
         layers = cg.get_chunk_layers(whole.nodes)
         cells = _read_classes(
-            cg,
-            whole.nodes,
-            layers,
-            whole.kind,
-            whole.needed,
-            self.end_time,
-            self.kept,
-            self.stored,
+            cg, whole.nodes, layers, whole.kind, self.end_time, self.stored
         )
-        filled = _read_level(cg, opened.nodes, (_CHILD,), self.end_time, keep=self.kept)
+        filled = _read_level(cg, opened.nodes, (_CHILD,), self.end_time)
         own = cells.picked(cells.column == PARENT)
         parents = np.zeros(whole.nodes.size, dtype=NODE_ID)
         parents[own.row] = own.values
@@ -753,6 +760,19 @@ class _Walk:
             by_judged[new],
         )
 
+    def go(self, whole: _Level, opened: _Level | None = None) -> None:
+        """Read `whole` and `opened`, and what they list, a level a pass, until a pass
+        leaves nothing to read."""
+        opened = _Level.none() if opened is None else opened
+        while whole.nodes.size or opened.nodes.size:
+            whole = self.read(whole, opened)
+            opened = self.open(isin(self.shut.nodes, self.over_sought))
+
+    def open(self, held: np.ndarray) -> _Level:
+        """The shut nodes where `held`, taken from the shut."""
+        opened, self.shut = self.shut[held], self.shut[~held]
+        return opened
+
     def fill(self) -> _Level:
         """
         The shut nodes the next pass opens, taken from the shut, their Child cell alone
@@ -760,14 +780,43 @@ class _Walk:
         a node holding a cell the edit wrote, that the tree does not hold. None with
         `near`.
         """
-        shut = self.shut
-        if self.near or shut.nodes.size == 0:
+        if self.near or self.shut.nodes.size == 0:
             return _Level.none()
         partners = np.concatenate([rows[2] for rows in self.cx_rows])
-        sought = np.setdiff1d(np.union1d(partners, self.writers), self.seen)
-        opened = _reaching(self.cg, shut.nodes, sought)
-        self.shut = shut[~opened]
-        return shut[opened]
+        sought = setdiff1d(union1d(partners, self.writers), self.seen)
+        return self.open(_reaching(self.cg, self.shut.nodes, sought))
+
+    def placed(self, tree: Tree) -> Tree:
+        """
+        `tree`, what was read, and the shut nodes over each node it lacks, `_sought`, down
+        to that one, their Child cell alone read: by the parents stored over it, or, where
+        no shut node is among them, by the regions that can hold it, `_reaching`; but in a
+        walk made ahead by the parents alone, as what they do not tell can be on the path.
+        """
+        while self.shut.nodes.size and (sought := self._sought(tree)).size:
+            top = self.cg.meta.layer_count
+            self.over_sought = get_ancestors(self.cg, sought, top, self.end_time)
+            opened = self.open(isin(self.shut.nodes, self.over_sought))
+            if opened.nodes.size == 0 and not self.stored:
+                opened = self.open(_reaching(self.cg, self.shut.nodes, sought))
+            if opened.nodes.size == 0:
+                break
+            self.go(_Level.none(), opened)
+            tree = self.tree()
+        return tree
+
+    def _sought(self, tree: Tree) -> np.ndarray:
+        """
+        The nodes `tree` lacks that hold a cell the edit wrote, or that a kept row names
+        as a cx partner and the edit's record does not call stale. Those that only a row
+        below its node's frontier layer names, kept to tell groups by, are left out where
+        the children of every path and frontier node are one group without them.
+        """
+        named = tree.partner_at < 0
+        if not groups_apart(tree):
+            named &= tree.spreading()
+        partners = _live(self.cg, unique(tree.cx_partner[named]), self.judged)
+        return setdiff1d(union1d(partners, self.writers), tree.nodes)
 
     def tree(self) -> Tree:
         """The `Tree` of every node entered, shut nodes included."""
@@ -963,18 +1012,30 @@ def partners_elsewhere(cg, tree: Tree, judged: Staleness) -> list[Finding]:
     partners = unique(tree.cx_partner[outside])
     if partners.size == 0:
         return []
-    children = cg.get_children(partners)
-    held = np.array([len(children[partner]) > 0 for partner in partners], dtype=bool)
-    partners = partners[held]
-    replaced = judged.replaces(partners)
-    stale = np.concatenate([partners[replaced], judged.among(partners[~replaced])])
-    live = outside & ~np.isin(tree.cx_partner, stale)
+    stale = setdiff1d(partners, _live(cg, partners, judged, rowless=True))
+    live = outside & ~isin(tree.cx_partner, stale)
     return findings_by_layer(
         Damage.PARTNER_ELSEWHERE,
         tree.cx_layer[live],
         tree.nodes[tree.cx_node[live]],
         tree.cx_partner[live],
     )
+
+
+def _live(
+    cg, nodes: np.ndarray, judged: Staleness, rowless: bool = False
+) -> np.ndarray:
+    """
+    Those of `nodes`, each once, that `judged`, the edit's record, does not call stale.
+    One with no row is never asked of it, since no edit replaced it; it counts with
+    `rowless` alone.
+    """
+    children = cg.get_children(nodes) if nodes.size else {}
+    held = np.array([len(children[node]) > 0 for node in nodes], dtype=bool)
+    asked = nodes[held]
+    asked = asked[~judged.replaces(asked)]
+    live = setdiff1d(asked, judged.among(asked))
+    return union1d(live, nodes[~held]) if rowless else live
 
 
 def cx_edges_not_lifted(tree: Tree, new: np.ndarray) -> list[Finding]:
@@ -1413,7 +1474,7 @@ def judge_stored(
     whether it is stale, a node above level 2 by one chain of first children under it,
     down to a supervoxel, and that one's climb.
     """
-    tree = read_tree(cg, roots, path, parent_ts, near=near, kept=True)
+    tree = read_tree(cg, roots, path, parent_ts, near=near)
     if near:
         found = [*parent_links(tree), *listed_twice(tree), *placements(cg, tree)]
     else:

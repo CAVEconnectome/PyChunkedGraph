@@ -60,7 +60,7 @@ def _work_ahead(
     `rewritten`, the level 2 nodes the build can write cx edges on.
     """
     counted = evidence.begin(rewritten)
-    walk = walk_ahead(cg, siblings, parent_ts)
+    walk = walk_ahead(cg, siblings, parent_ts, _joining(evidence, judged))
     # Its findings are the whole tree's to give: asked here, `judged` has its answers.
     partners_elsewhere(cg, walk.tree(), judged)
     if counted is not None:
@@ -68,6 +68,13 @@ def _work_ahead(
         with suppress(Exception):
             counted.result()
     return walk
+
+
+def _joining(edit: EditFacts | Evidence, judged: Staleness) -> Staleness | None:
+    """`judged`, by which the gate leaves out what an edit that only joins cannot have got
+    wrong; None where `edit` cuts, as that can part any two nodes it keeps and which is
+    told too late to read beside the build, and in a repair, which mends any damage."""
+    return None if edit.repaired or edit.removed.size else judged
 
 
 def gate(cg, facts: EditFacts, judged: Staleness) -> None:
@@ -101,7 +108,8 @@ def check_edit(cg, edit: EditFacts, judged: Staleness) -> None:
         with suppress(Exception):
             walk = edit.ahead.result()
     path = new_nodes(cg)
-    tree = read_tree(cg, edit.new_roots, path, edit.parent_ts, writes, ahead=walk)
+    how = dict(ahead=walk, judged=_joining(edit, judged))
+    tree = read_tree(cg, edit.new_roots, path, edit.parent_ts, writes, **how)
     found = judge(cg, tree, edit, judged, writes)
     if found:
         raise damaged(tree, found, new_nodes(cg))

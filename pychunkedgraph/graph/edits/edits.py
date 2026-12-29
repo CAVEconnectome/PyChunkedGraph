@@ -1225,10 +1225,11 @@ class CreateParentNodes:
             set_children(self.cg, parent, cc_ids, time_stamp=self._time_stamp)
             if self._repaired:
                 self._homed.update(cc_ids.tolist())
-            # No gate judges a stitch-mode edit: this is its one check of shared children.
             if not self.stitch_mode:
                 continue
 
+            # TODO: not used. The gate checks every edit but those in stitch mode, which
+            # only tests ask for. Remove this once the gate judges stitch mode too.
             try:
                 sanity_check_single(self.cg, parent, self._opid)
             except AssertionError:

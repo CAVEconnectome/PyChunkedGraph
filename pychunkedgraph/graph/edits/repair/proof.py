@@ -17,10 +17,13 @@ from ... import basetypes
 from ... import types
 from ...cache import added_pairs, beside, new_nodes
 from ...chunks.hierarchy import get_chunk_coords_over
+from ...chunks.utils import get_chunk_ids_from_coords
 from ...edges.stale import Unresolved, UnresolvedFn
 from ...edges.stale import _lines, get_new_nodes, lay_under
-from ...edges.utils import active_pairs, both_ways, cx_rows, edge_file_pairs, flat
-from ...edges.utils import in2d, in2d_either_way, sole_listers
+from ...edges.utils import active_pairs, both_ways, cx_cells, cx_columns, cx_rows
+from ...edges.utils import edge_file_pairs, flat
+from ...edges.utils import in2d, in2d_either_way, listed_by, listing_index
+from ...edges.utils import sole_listers
 
 from .exceptions import DamagedHierarchy
 from .history import still_edges, untouched_joins
@@ -32,6 +35,9 @@ NODE_ID = basetypes.NODE_ID
 
 # The chunks of a proof's first read; each read after it takes twice as many.
 _FIRST_BATCH = 16
+# How many supervoxel edges are asked at first behind a cx edge to a node above level 2,
+# which does not list their far ends itself.
+_FIRST_EDGES = 4
 
 
 def _edge_pairs(cg, nodes: np.ndarray, parent_ts) -> dict[int, np.ndarray]:
@@ -366,6 +372,21 @@ def _apart(cg, sides: list[tuple[np.ndarray, np.ndarray]], parent_ts) -> np.ndar
     return _none_joined(cg, asked, parent_ts)
 
 
+def _alike(rows: np.ndarray, among: np.ndarray, most: int) -> np.ndarray:
+    """The places of each of `rows` and of the first `most` of `among` like it, a row for
+    each such two, those of one of `rows` in the order of `among`."""
+    _, number = unique(np.concatenate([among, rows]), axis=0, return_inverse=True)
+    number, asked = np.split(number.reshape(-1), [len(among)])
+    order = np.argsort(number, kind="stable")
+    start = np.searchsorted(number[order], asked)
+    many = np.searchsorted(number[order], asked, side="right") - start
+    many = np.minimum(many, most)
+    within = np.arange(many.sum()) - np.repeat(np.cumsum(many) - many, many)
+    return np.column_stack(
+        [np.repeat(np.arange(len(rows)), many), order[np.repeat(start, many) + within]]
+    )
+
+
 class Evidence:
     """
     The supervoxel edges that count for level 2 nodes in one edit, each node's worked out
@@ -373,7 +394,8 @@ class Evidence:
     parents that tells by, those still edges by their history; and the pairs the open edit
     adds, which storage does not hold yet, less `removed`, the pairs the edit cuts. None
     of them depends on what the edit states after its pairs, so they can be worked out
-    beside it.
+    beside it. One edge proves a cx edge, and `met` asks after no more where it finds one;
+    `of` tells all of them, each a climb of its two ends.
     """
 
     def __init__(
@@ -387,7 +409,11 @@ class Evidence:
         self._counts = still_edges if repaired else partial(active_pairs, stored=True)
         self._cg = cg
         self.removed = np.asarray(removed, dtype=basetypes.NODE_ID).reshape(-1, 2)
+        #: Each node's pairs, whether they count or not; and those that count.
+        self._held: dict[int, np.ndarray] = {}
         self._pairs: dict[int, np.ndarray] = {}
+        #: The far ends of the pairs climbed from, whose rows are read.
+        self._climbed = types.empty_1d
         self._begun: list[tuple[set[int], Begun]] = []
 
     def given(self, pairs: dict[int, np.ndarray]) -> None:
@@ -396,15 +422,128 @@ class Evidence:
         self._pairs.update(pairs)
 
     def begin(self, nodes: np.ndarray) -> Begun | None:
-        """Work out those of `nodes` not begun yet beside the edit, for `of` to give; None
-        when there is none."""
+        """Read what tells the pairs of those of `nodes` not begun yet beside the edit,
+        for `met` and `of` to go on from; None when there is none."""
         begun = {node for held, _ in self._begun for node in held}
         new = set(np.asarray(nodes).tolist()) - begun
         if not new:
             return None
         asked = np.array(sorted(new), dtype=NODE_ID)
-        self._begun.append((new, beside(self._cg, lambda: self._work_out(asked))))
+        if self.repaired:
+            work = partial(self._work_out, asked)
+        else:
+            # What the edit has stated by now of the nodes it made, before it states more.
+            made = asked[isin(asked, new_nodes(self._cg))]
+            cells = self._cg.get_cross_chunk_edges(made, time_stamp=self.time_stamp)
+            work = partial(self._foresee, asked, cells)
+        self._begun.append((new, beside(self._cg, work)))
         return self._begun[-1][1]
+
+    def _foresee(self, nodes: np.ndarray, made: dict[int, dict]) -> None:
+        """
+        Hold the pairs of `nodes`, and climb from the first behind each cx edge they have:
+        by the cells `made` gives of those the edit made, by storage's of any other. The
+        edit restates most of these cx edges, some to partners it makes anew, and `met`
+        then finds the rows it asks for read.
+        """
+        stored = nodes[~isin(nodes, np.fromiter(made, dtype=NODE_ID, count=len(made)))]
+        cells = self._cg.get_cross_chunk_edges(
+            stored, stored=True, time_stamp=self.time_stamp
+        )
+        holders, pairs = self._hold(nodes)
+        cx = cx_columns([*cx_cells(made), *cx_cells(cells)])
+        self._count(pairs[unique(self._first(holders, pairs, *cx)[:, 1])])
+
+    def _wait_for(self, nodes: np.ndarray) -> None:
+        """Take in what was begun of any of `nodes`."""
+        for held, begun in self._begun:
+            if held.intersection(nodes.tolist()) and not begun.done:
+                # What it raises, if it is a node's asked here, is raised again later.
+                with suppress(Exception):
+                    begun.result()
+
+    def met(
+        self, nodes: np.ndarray, layers: np.ndarray, partners: np.ndarray
+    ) -> np.ndarray:
+        """
+        Whether one of the first pairs asked behind each of the cx edges given in step, a
+        level 2 node's of `nodes` at a layer to a partner, counts and leads there: of the
+        node's pairs at the layer one whose far end the partner lists, or `_FIRST_EDGES`
+        whose far ends lie in its chunk; of those climbed from before, where there are.
+        It proves none unbacked. False for each where the nodes' pairs are told already,
+        and in a repair, which asks them all at once. Raises `ListedTwice` when two of
+        `nodes` list one supervoxel.
+        """
+        asked, found = unique(nodes), np.zeros(nodes.size, dtype=bool)
+        if self.repaired or all(node in self._pairs for node in asked.tolist()):
+            return found
+        sole_listers(self._cg.get_children(asked))
+        self._wait_for(asked)
+        holders, pairs = self._hold(asked)
+        chosen = self._first(holders, pairs, nodes, layers, partners)
+        first = unique(chosen[:, 1])
+        first = first[self._count(pairs[first])]
+        at = unique(chosen[isin(chosen[:, 1], first), 0])
+        if at.size:
+            cx = nodes[at], layers[at], partners[at]
+            found[at] = _led_to(
+                self._cg, holders[first], pairs[first], cx, self.time_stamp
+            )
+        return found
+
+    def _first(self, holders, pairs, nodes, layers, partners) -> np.ndarray:
+        """
+        The pairs `met` asks at first behind each cx edge, rows of the edge's place and
+        the pair's: of those climbed from before, or else by the order of its chunk.
+        """
+        cg = self._cg
+        known = isin(pairs[:, 1], self._climbed)
+        asked = np.argsort(~known, kind="stable")
+        ends, known = pairs[asked, 1], known[asked]
+        pair_layers = np.asarray(cg.get_cross_chunk_edges_layer(pairs), dtype=NODE_ID)
+        tops, spans = cg.get_chunk_layers_and_coordinates(partners)
+        end_layers, corners = cg.get_chunk_layers_and_coordinates(ends)
+        found = [np.zeros((0, 2), dtype=np.int64)]
+        for top in unique(tops).tolist():
+            at = np.flatnonzero(tops == top)
+            if top == 2:
+                # It lists the far ends that prove it, so any one of these does.
+                lists = cg.get_children(unique(partners[at]))
+                under, over = listed_by(listing_index(lists), ends), partners[at]
+            else:
+                corner = get_chunk_coords_over(cg.meta, corners, end_layers, top)
+                under = get_chunk_ids_from_coords(cg.meta, top, corner)
+                over = get_chunk_ids_from_coords(cg.meta, top, spans[at])
+            cx = np.column_stack([nodes[at], np.asarray(layers, NODE_ID)[at], over])
+            among = np.column_stack([holders[asked], pair_layers[asked], under])
+            two = _alike(cx, among, 1 if top == 2 else _FIRST_EDGES)
+            # Where some of an edge's were climbed from before, these alone.
+            any_known = np.zeros(at.size, dtype=bool)
+            any_known[two[known[two[:, 1]], 0]] = True
+            two = two[known[two[:, 1]] | ~any_known[two[:, 0]]]
+            found.append(np.column_stack([at[two[:, 0]], asked[two[:, 1]]]))
+        found = np.concatenate(found)
+        self._climbed = union1d(self._climbed, pairs[found[:, 1], 1])
+        return found
+
+    def _hold(self, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Each of `nodes`, once for each of its pairs, and beside it the pair, its own
+        supervoxel first, whether it counts or not: each its chunk holds or the open edit
+        adds, but those the edit cuts."""
+        new = [node for node in nodes.tolist() if node not in self._held]
+        if new:
+            of_new = _edge_pairs(self._cg, np.array(new, NODE_ID), self.time_stamp)
+            for node, pairs in of_new.items():
+                self._held[int(node)] = pairs[~in2d_either_way(pairs, self.removed)]
+        pairs = [self._held[node] for node in nodes.tolist()]
+        holders = np.repeat(nodes, [len(one) for one in pairs])
+        return holders, np.concatenate([types.empty_2d, *pairs]).astype(NODE_ID)
+
+    def _count(self, pairs: np.ndarray) -> np.ndarray:
+        """Whether each of `pairs` counts."""
+        added = np.asarray(added_pairs(self._cg), dtype=NODE_ID).reshape(-1, 2)
+        counted = self._counts(self._cg, pairs, self.time_stamp)
+        return counted | in2d(pairs, both_ways(added))
 
     def of(self, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -413,11 +552,7 @@ class Evidence:
         Raises `ListedTwice` when two of `nodes` list one supervoxel.
         """
         sole_listers(self._cg.get_children(nodes))
-        for held, begun in self._begun:
-            if held.intersection(nodes.tolist()) and not begun.done:
-                # What it raises, if it is a node's asked here, is raised again below.
-                with suppress(Exception):
-                    begun.result()
+        self._wait_for(nodes)
         self._work_out(nodes)
         pairs = [self._pairs[node] for node in nodes.tolist()]
         holders = np.repeat(nodes, [len(one) for one in pairs])
@@ -425,22 +560,14 @@ class Evidence:
 
     def _work_out(self, nodes: np.ndarray) -> None:
         """The pairs counted of each of `nodes` not worked out yet, one climb for all."""
-        cg = self._cg
         new = [node for node in np.asarray(nodes).tolist() if node not in self._pairs]
         if not new:
             return
-        owns = _edge_pairs(cg, np.array(new, dtype=NODE_ID), self.time_stamp)
-        holders = np.repeat(np.arange(len(new)), [len(owns[node]) for node in new])
-        pairs = np.concatenate([types.empty_2d, *(owns[node] for node in new)])
-        pairs = pairs.astype(NODE_ID)
-        left = ~in2d_either_way(pairs, self.removed)
-        pairs, holders = pairs[left], holders[left]
-        added = np.asarray(added_pairs(cg), dtype=NODE_ID).reshape(-1, 2)
-        counted = self._counts(cg, pairs, self.time_stamp)
-        counted |= in2d(pairs, both_ways(added))
-        ends = np.searchsorted(holders[counted], np.arange(len(new) + 1))
-        for node, pairs_ in zip(new, np.split(pairs[counted], ends[1:-1])):
-            self._pairs[node] = pairs_
+        _, pairs = self._hold(np.array(new, dtype=NODE_ID))
+        counted = self._count(pairs)
+        ends = np.cumsum([len(self._held[node]) for node in new])[:-1]
+        for node, its, kept in zip(new, np.split(pairs, ends), np.split(counted, ends)):
+            self._pairs[node] = its[kept]
 
 
 def unbacked(
@@ -461,9 +588,11 @@ def unbacked(
     layers, partners = np.asarray(layers), np.asarray(partners, dtype=basetypes.NODE_ID)
     if nodes.size == 0:
         return []
-    holders, pairs = evidence.of(np.unique(nodes))
-    cx = (nodes, layers, partners)
-    backed = _led_to(cg, holders, pairs, cx, evidence.time_stamp)
+    backed = evidence.met(nodes, layers, partners)
+    if (left := ~backed).any():
+        holders, pairs = evidence.of(unique(nodes[left]))
+        cx = nodes[left], layers[left], partners[left]
+        backed[left] = _led_to(cg, holders, pairs, cx, evidence.time_stamp)
     found = []
     for node in unique(nodes[~backed]):
         lost = ~backed & (nodes == node)
