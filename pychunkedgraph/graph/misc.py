@@ -8,6 +8,7 @@ from typing import Sequence
 
 import fastremap
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from . import ChunkedGraph
 from pychunkedgraph.graph import attributes
@@ -103,7 +104,7 @@ def get_delta_roots(
     new_root_ids = np.array(new_root_ids, dtype=np.uint64)
     expired_root_id_candidates = np.array(expired_root_id_candidates, dtype=np.uint64)
     # filter for uniqueness
-    expired_root_id_candidates = np.unique(expired_root_id_candidates)
+    expired_root_id_candidates = unique(expired_root_id_candidates)
 
     # filter out the expired root id's whose creation (measured by the timestamp
     # of their Child links) is after the time_stamp_start

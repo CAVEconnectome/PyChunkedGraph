@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Iterable, Sequence
 
 import numpy as np
+from kvdbclient.id_arrays import isin
 
 from ... import attributes
 from ... import basetypes
@@ -111,7 +112,7 @@ def _under_other_roots(cg, nodes: Sequence[int], roots: Iterable[int]) -> list[s
         return []
     roots = np.array(list(roots), dtype=basetypes.NODE_ID)
     other = (tops != 0) & (tops != nodes)
-    other &= ~np.isin(tops, roots)
+    other &= ~isin(tops, roots)
     return [
         f"{node} is under root {top}, not a root of this edit"
         for node, top in zip(nodes[other].tolist(), tops[other].tolist())

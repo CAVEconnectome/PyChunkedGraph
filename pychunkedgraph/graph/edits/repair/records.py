@@ -11,6 +11,7 @@ from enum import Enum
 from typing import Iterable
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from ... import attributes
 from ... import basetypes
@@ -109,7 +110,7 @@ class Finding:
 def nodes_of(findings: Iterable[Finding]) -> np.ndarray:
     """Every node `findings` hold, each once, sorted."""
     ids = [found.ids for found in findings]
-    return np.unique(np.concatenate([types.empty_1d, *ids]))
+    return unique(np.concatenate([types.empty_1d, *ids]))
 
 
 def unmet(

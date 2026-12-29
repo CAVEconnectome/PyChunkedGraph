@@ -11,6 +11,7 @@ from typing import Callable
 from datetime import datetime
 
 import numpy as np
+from kvdbclient.id_arrays import isin, unique
 import fastremap
 
 from ..meta import ChunkedGraphMeta
@@ -64,10 +65,10 @@ def get_atomic_id_from_coord(
         atomic_id_block = (
             meta.ws_ts[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]].read().result()
         )
-        atomic_ids, atomic_id_count = np.unique(atomic_id_block, return_counts=True)
+        atomic_ids, atomic_id_count = unique(atomic_id_block, return_counts=True)
 
         sorted_atomic_ids = atomic_ids[np.argsort(atomic_id_count)]
-        sorted_atomic_ids = sorted_atomic_ids[~np.isin(sorted_atomic_ids, checked)]
+        sorted_atomic_ids = sorted_atomic_ids[~isin(sorted_atomic_ids, checked)]
 
         for candidate_atomic_id in sorted_atomic_ids:
             if candidate_atomic_id != 0:
@@ -128,7 +129,7 @@ def get_atomic_ids_from_coords(
             ub = upper[point] - read.start
             seg = read.block[lb[0] : ub[0], lb[1] : ub[1], lb[2] : ub[2], 0]
             local_sv_ids.append(fastremap.unique(seg))
-    local_sv_ids = fastremap.unique(np.concatenate(local_sv_ids).astype(np.uint64))
+    local_sv_ids = unique(np.concatenate(local_sv_ids).astype(np.uint64))
     local_parent_ids = get_roots(
         local_sv_ids,
         time_stamp=parent_ts,

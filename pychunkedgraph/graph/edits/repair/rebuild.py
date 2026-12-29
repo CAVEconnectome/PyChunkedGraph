@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, union1d, unique
 
 from ... import basetypes
 from ... import get_valid_timestamp
@@ -74,11 +75,11 @@ def _damaged_in(
     """
     at, apart_at, gone_at, placed_at = map(tree.find, (nodes, apart, gone, placed))
     under = tree.children_of(apart_at[apart_at >= 0])
-    at = np.union1d(at[at >= 0], under)
-    at = np.setdiff1d(at, np.union1d(apart_at, gone_at))
-    wrong = tree.misowned(tree.lists[np.isin(tree.lists[:, 1], at)])
-    unkept = np.union1d(gone_at, placed_at)
-    unkept = tree.lists[np.isin(tree.lists[:, 1], unkept[unkept >= 0])]
+    at = union1d(at[at >= 0], under)
+    at = setdiff1d(at, union1d(apart_at, gone_at))
+    wrong = tree.misowned(tree.lists[isin(tree.lists[:, 1], at)])
+    unkept = union1d(gone_at, placed_at)
+    unkept = tree.lists[isin(tree.lists[:, 1], unkept[unkept >= 0])]
     return at, wrong, unkept
 
 
@@ -88,7 +89,7 @@ def _moved_children(cg, tree: Tree, wrong: np.ndarray, parent_ts) -> dict[int, i
     root, with the one live node listing it: the dead tree was replaced, so that live
     node holds it. A child two live nodes list fails the edit: no stored fact picks one.
     """
-    at = np.unique(wrong[:, 1])
+    at = unique(wrong[:, 1])
     children = tree.nodes[at]
     held = settled(
         cg,
@@ -98,7 +99,7 @@ def _moved_children(cg, tree: Tree, wrong: np.ndarray, parent_ts) -> dict[int, i
     )
     moved, twice = {}, []
     for child in at[~held].tolist():
-        listing_parents = np.unique(tree.listing_parents_of(child))
+        listing_parents = unique(tree.listing_parents_of(child))
         if listing_parents.size > 1:
             twice.append(tree.nodes[child])
         else:
@@ -128,11 +129,11 @@ def _kept(
     unread = tree.nodes[base[tree.kind[base] != PATH]]
     assert unread.size == 0, f"the repair decides on {unread.tolist()}, not judged"
     while True:
-        seeds = np.setdiff1d(base, gone)
+        seeds = setdiff1d(base, gone)
         upper = seeds[tree.layers[seeds] > 2]
         kept = {
             seed
-            for seed, child in tree.lists[np.isin(tree.lists[:, 0], upper)].tolist()
+            for seed, child in tree.lists[isin(tree.lists[:, 0], upper)].tolist()
             if (seed, child) not in drops and tree.own[child] == tree.nodes[seed]
         }
         empty = np.array([at for at in upper.tolist() if at not in kept], dtype=int)
@@ -140,16 +141,16 @@ def _kept(
             left = set(gone.tolist())
             return seeds, {row for row in drops if row[0] not in left}, gone
         ended = tree.up[empty] < 0
-        roots = tree.nodes[empty[ended & ~np.isin(empty, list(emptied))]]
+        roots = tree.nodes[empty[ended & ~isin(empty, list(emptied))]]
         if roots.size:
             raise DamagedHierarchy(
                 f"the repair leaves the roots {roots.tolist()} no child, and no stored"
                 " fact says their objects end"
             )
-        listing = tree.lists[np.isin(tree.lists[:, 1], empty)]
+        listing = tree.lists[isin(tree.lists[:, 1], empty)]
         drops |= {tuple(row) for row in listing.tolist()}
-        gone = np.union1d(gone, empty)
-        base = np.union1d(base, listing[:, 0])
+        gone = union1d(gone, empty)
+        base = union1d(base, listing[:, 0])
 
 
 def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
@@ -171,7 +172,7 @@ def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
         found.ids[:1] if found.kind is Damage.NO_CHILD_EDGE else found.ids
         for found in scope.findings
     ]
-    nodes = np.setdiff1d(np.concatenate([types.empty_1d, *named]), gone)
+    nodes = setdiff1d(np.concatenate([types.empty_1d, *named]), gone)
     apart = np.concatenate([types.empty_1d, *of[Damage.GROUP_APART]])
     placed = np.concatenate([types.empty_1d, *of[Damage.PLACEMENT]])
     at, wrong, unkept = _damaged_in(scope.tree, nodes, apart, gone, placed)
@@ -186,7 +187,7 @@ def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
     child = tree.find(list(taken))
     touched = tree.find(np.concatenate([before.own[child], tree.own[child]]))
     wrong = np.concatenate([tree.misowned(wrong), unkept])
-    base = np.unique(np.concatenate([at, wrong[:, 0], touched]))
+    base = unique(np.concatenate([at, wrong[:, 0], touched]))
     seeds, drops, empty = _kept(tree, base, wrong, emptied)
     dropped = defaultdict(list)
     for listing_parent, child in sorted(drops):
@@ -200,7 +201,7 @@ def _damaged(cg, scope: Scope, parent_ts) -> Seeds:
             for parent, children in dropped.items()
         },
         moved=moved,
-        gone=np.union1d(gone, tree.nodes[empty]).astype(NODE_ID),
+        gone=union1d(gone, tree.nodes[empty]).astype(NODE_ID),
         elsewhere=elsewhere,
     )
 
@@ -224,7 +225,7 @@ def _correct(cg, seeds: Seeds, parent_ts) -> None:
     ).items():
         taken = np.array(takes[int(listing_parent)], dtype=NODE_ID)
         left = seeds.dropped.get(int(listing_parent), types.empty_1d)
-        children = np.setdiff1d(np.union1d(children, taken), left)
+        children = setdiff1d(union1d(children, taken), left)
         correct_children(cg, listing_parent, children, since)
 
 
@@ -236,7 +237,7 @@ def _held(tree: Tree) -> np.ndarray:
     leaves as it is.
     """
     inner = (tree.kind == PATH) & (tree.layers > 2)
-    lists = np.unique(tree.lists[inner[tree.lists[:, 0]]], axis=0)
+    lists = unique(tree.lists[inner[tree.lists[:, 0]]], axis=0)
     tops = np.flatnonzero(tree.up < 0)
     level, cut = np.column_stack([tops, tops]), []
     while level.size:
@@ -249,7 +250,7 @@ def _held(tree: Tree) -> np.ndarray:
         ends = np.cumsum(count)
         at = np.arange(count.sum()) + np.repeat(first - ends + count, count)
         level = np.column_stack([lists[at, 1], np.repeat(roots, count)])
-        level = np.unique(level, axis=0)
+        level = unique(level, axis=0)
     return tree.nodes[np.concatenate(cut)]
 
 
@@ -265,12 +266,12 @@ def _listing(
     if elsewhere.size:
         left = in2d(np.column_stack([holders, svs]), elsewhere)
         svs, holders = svs[~left], holders[~left]
-    shared = np.unique(svs[1:][svs[1:] == svs[:-1]])
+    shared = unique(svs[1:][svs[1:] == svs[:-1]])
     if shared.size == 0:
         return svs, holders
     parents = cg.get_parents(shared, time_stamp=parent_ts, fail_to_zero=True)
     stored = np.zeros(svs.size, dtype=NODE_ID)
-    among = np.isin(svs, shared)
+    among = isin(svs, shared)
     stored[among] = np.asarray(parents, dtype=NODE_ID)[
         np.searchsorted(shared, svs[among])
     ]
@@ -292,9 +293,9 @@ def _touching_pairs(cg, level2: np.ndarray, svs: np.ndarray, parent_ts) -> np.nd
 
     if cg.mock_edges is not None:
         pairs = cg.mock_edges.get_pairs()
-        pairs = pairs[np.isin(pairs, svs).any(axis=1)].astype(NODE_ID)
+        pairs = pairs[isin(pairs, svs).any(axis=1)].astype(NODE_ID)
         return cg.without_replaced_svs(Edges(*pairs.T), svs).get_pairs()
-    chunks = np.unique(cg.get_chunk_ids_from_node_ids(level2))
+    chunks = unique(cg.get_chunk_ids_from_node_ids(level2))
     found = [types.empty_2d]
     for start in range(0, chunks.size, _CHUNKS_A_READ):
         batch = chunks[start : start + _CHUNKS_A_READ]
@@ -303,8 +304,8 @@ def _touching_pairs(cg, level2: np.ndarray, svs: np.ndarray, parent_ts) -> np.nd
         )
         edited = cg.get_edges_from_edits(batch, parent_ts).values()
         pairs = concatenate_edges([*files.values(), *edited]).get_pairs()
-        found.append(pairs[np.isin(pairs[:, 0], svs) | np.isin(pairs[:, 1], svs)])
-    pairs = np.unique(np.concatenate(found).astype(NODE_ID), axis=0)
+        found.append(pairs[isin(pairs[:, 0], svs) | isin(pairs[:, 1], svs)])
+    pairs = unique(np.concatenate(found).astype(NODE_ID), axis=0)
     return cg.without_replaced_svs(Edges(*pairs.T), svs).get_pairs()
 
 
@@ -323,9 +324,9 @@ def _remade(
     nodes `ends`, join inside one node, or that one of the edit's own `joins` joins
     inside one chunk.
     """
-    svs = listed[0][np.isin(listed[1], edited)]
+    svs = listed[0][isin(listed[1], edited)]
     chunks = cg.get_chunk_ids_from_node_ids(ends.ravel()).reshape(ends.shape)
-    inside = np.isin(ends, edited).all(axis=1)
+    inside = isin(ends, edited).all(axis=1)
     inside &= (ends[:, 0] == ends[:, 1]) | (joins & (chunks[:, 0] == chunks[:, 1]))
     groups = components(pairs[inside], svs)
     # A group lies in one level 2 chunk, the chunk of the old node holding it.
@@ -333,7 +334,7 @@ def _remade(
     chunk_of = cg.get_chunk_ids_from_node_ids(listed_by(listed, firsts))
     new_ids = new_ids_by_chunk(cg, chunk_of)
     made = {}
-    for chunk in np.unique(chunk_of).tolist():
+    for chunk in unique(chunk_of).tolist():
         at = np.flatnonzero(chunk_of == chunk)
         for new_id, i in zip(new_ids[chunk], at.tolist()):
             made[int(new_id)] = groups[i]
@@ -356,11 +357,11 @@ def _cx(
     ends, at = ends[at >= 2], at[at >= 2]
     ends = both_ways(ends).astype(NODE_ID)
     at = np.concatenate([at, at])
-    mine = np.isin(ends[:, 0], level2)
+    mine = isin(ends[:, 0], level2)
     ends, at = ends[mine], at[mine]
-    for layer in np.unique(at).tolist():
-        rows = np.unique(ends[at == layer], axis=0)
-        starts, first = np.unique(rows[:, 0], return_index=True)
+    for layer in unique(at).tolist():
+        rows = unique(ends[at == layer], axis=0)
+        starts, first = unique(rows[:, 0], return_index=True)
         for node, edges in zip(starts.tolist(), np.split(rows, first[1:])):
             cx[node][layer] = edges
     return cx
@@ -386,16 +387,16 @@ def repair_edit(
     """
     added = np.asarray(added, dtype=NODE_ID).reshape(-1, 2)
     removed = np.asarray(removed, dtype=NODE_ID).reshape(-1, 2)
-    touched = np.unique(np.concatenate([added.ravel(), removed.ravel()]))
+    touched = unique(np.concatenate([added.ravel(), removed.ravel()]))
     seeds = _damaged(cg, scope, parent_ts)
     # The repair's decisions correct storage before any old row is read, so every read
     # of the edit, a `stored=True` one included, follows the live tree.
     _correct(cg, seeds, parent_ts)
     damaged, upper = seeds.level2, seeds.upper
     own = cg.get_parents(touched, time_stamp=parent_ts, fail_to_zero=True)
-    old_l2 = np.union1d(damaged, np.asarray(own, dtype=NODE_ID)[np.asarray(own) != 0])
+    old_l2 = union1d(damaged, np.asarray(own, dtype=NODE_ID)[np.asarray(own) != 0])
     listed = _listing(cg, old_l2, seeds.elsewhere, parent_ts)
-    old_l2 = np.unique(listed[1])
+    old_l2 = unique(listed[1])
 
     pairs = _touching_pairs(cg, old_l2, listed[0], parent_ts)
     joins = np.repeat([False, True], [len(pairs), len(added)])
@@ -412,9 +413,9 @@ def repair_edit(
     held[~across] &= ends[~across, 0] == ends[~across, 1]
     # An end no live object holds is no object's: its own cells keep the edge for the edit
     # that finds where it belongs.
-    beside = np.setdiff1d(ends[held], old_l2)
+    beside = setdiff1d(ends[held], old_l2)
     dead = beside[~live(cg, roots_of(cg, beside, parent_ts), parent_ts)]
-    held &= ~np.isin(ends, dead).any(axis=1)
+    held &= ~isin(ends, dead).any(axis=1)
     keep = held | joins & (ends != 0).all(axis=1)
     if removed.size:
         keep &= ~in2d_either_way(pairs, removed)
@@ -424,7 +425,7 @@ def repair_edit(
     old_hierarchy_d = _init_old_hierarchy(cg, old_l2, parent_ts=parent_ts)
     # A damaged node beside those over the remade level 2 nodes is replaced as they are,
     # and so are its own ancestors.
-    upper = upper[~np.isin(upper, np.array(list(old_hierarchy_d), dtype=NODE_ID))]
+    upper = upper[~isin(upper, np.array(list(old_hierarchy_d), dtype=NODE_ID))]
     root = cg.get_chunk_layers(upper) == cg.meta.layer_count
     old_hierarchy_d.update((node, {cg.meta.layer_count: node}) for node in upper[root])
     if not root.all():
@@ -441,7 +442,7 @@ def repair_edit(
 
     new_old_id_d, old_new_id_d = defaultdict(set), defaultdict(set)
     for new_id, svs in made.items():
-        for old in np.unique(listed_by(listed, svs)).tolist():
+        for old in unique(listed_by(listed, svs)).tolist():
             new_old_id_d[new_id].add(old)
             old_new_id_d[old].add(new_id)
     create_parents = CreateParentNodes(

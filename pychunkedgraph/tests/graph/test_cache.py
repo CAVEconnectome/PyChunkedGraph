@@ -41,8 +41,9 @@ from pychunkedgraph.graph.cache import (
     take,
 )
 from pychunkedgraph.graph.edits import locks
-from kvdbclient import read_scope
-from kvdbclient.base import SharedCell, SimpleClient, WholeRow
+from kvdbclient import overlap, read_scope
+from kvdbclient.base import RowsAlike, SharedCell, SimpleClient
+from kvdbclient.rows import WholeRow
 
 from ..helpers import SV, Cell, StorageReads, build_graph, edges
 
@@ -73,6 +74,7 @@ class _Client:
     of every read that reached it."""
 
     read_newest = SimpleClient.read_newest
+    newest_cells = staticmethod(SimpleClient.newest_cells)
 
     def __init__(self, rows: dict[int, dict[object, object]] | None = None):
         self.rows, self.asked = rows or {}, []

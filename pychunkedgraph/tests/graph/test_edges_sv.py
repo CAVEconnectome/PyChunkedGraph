@@ -1,12 +1,15 @@
 """The edges of supervoxels split in fragments: where each of the old ones goes."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from scipy.spatial import cKDTree
 
-from pychunkedgraph.graph import basetypes
+from pychunkedgraph.graph import attributes, basetypes
 from pychunkedgraph.graph.exceptions import PostconditionError
 from pychunkedgraph.graph.edits.sv_split.edges import (
+    _compact_chunk_edges,
     _get_new_edges,
     _expand_partners,
     _compute_partner_distances,
@@ -124,6 +127,21 @@ def test_a_partner_that_is_split_too_is_each_of_its_fragments():
     )
     assert set(partners) == fragments
     assert list(affinities) == [0.9, 0.9] and list(areas) == [100, 100]
+
+
+def test_the_kept_edges_of_a_chunk_lose_those_of_what_is_split_again():
+    """At either end; the new ones come after what is left."""
+    kept = attributes.Connectivity
+    columns = kept.CompactedSplitEdges, kept.CompactedAffinity, kept.CompactedArea
+    before = [[1, 2], [2, 3], [4, 5]], [0.1, 0.2, 0.3], [10, 20, 30]
+    cells = {
+        column: [SimpleNamespace(value=np.array(value))]
+        for column, value in zip(columns, before)
+    }
+    new = np.array([[6, 7]]), np.array([0.4]), np.array([40])
+    found = _compact_chunk_edges(cells, *new, np.array([2]))
+    found = [found[column].tolist() for column in columns]
+    assert found == [[[4, 5], [6, 7]], [0.3, 0.4], [30, 40]]
 
 
 class TestValidateSplitEdges:

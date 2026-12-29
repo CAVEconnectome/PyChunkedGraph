@@ -8,6 +8,7 @@ from typing import Optional
 from typing import Sequence
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from .. import exceptions as cg_exceptions
 from ..utils import segmentation_blocks
@@ -99,7 +100,7 @@ def resolve_supervoxels_at_coords(
     search_node_ids = node_ids[three_d_idx][search_idx_in_3d]
     search_coords = coordinates[three_d_idx][search_idx_in_3d]
 
-    for root_id in np.unique(search_node_ids):
+    for root_id in unique(search_node_ids):
         root_mask = search_node_ids == root_id
         sub_search_coords = search_coords[root_mask]
         resolved = _resolve_3d_with_root(cg, sub_search_coords, root_id, max_dist_steps)

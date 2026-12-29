@@ -9,6 +9,7 @@ from typing import Iterable
 from functools import lru_cache
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 
 def get_chunks_boundary(voxel_boundary, chunk_size) -> np.ndarray:
@@ -109,7 +110,7 @@ def get_chunk_coordinates_each(meta, ids: np.ndarray) -> np.ndarray:
     """`get_chunk_coordinates` of each of `ids`, of any layers, a row each."""
     layers = get_chunk_layers(meta, ids)
     coordinates = np.zeros((len(layers), 3), dtype=int)
-    for layer in np.unique(layers):
+    for layer in unique(layers):
         at = layers == layer
         coordinates[at] = get_chunk_coordinates_multiple(meta, np.asarray(ids)[at])
     return coordinates
@@ -243,7 +244,7 @@ def get_bounding_children_chunks(
     mask = np.all(chunks < cg_meta.layer_chunk_bounds[children_layer], axis=1)
     result = chunks[mask]
     if return_unique:
-        return np.unique(result, axis=0) if result.size else result
+        return unique(result, axis=0) if result.size else result
     return result
 
 

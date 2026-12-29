@@ -1,5 +1,6 @@
 import fastremap
 import numpy as np
+from kvdbclient.id_arrays import intersect1d, isin, unique
 import itertools
 import time
 
@@ -96,8 +97,8 @@ def merge_cross_chunk_edges_graph_tool(
 
     if len(mapping) > 0:
         mapping = np.concatenate(mapping)
-    u_nodes = np.unique(edges)
-    u_unmapped_nodes = u_nodes[~np.isin(u_nodes, mapping)]
+    u_nodes = unique(edges)
+    u_unmapped_nodes = u_nodes[~isin(u_nodes, mapping)]
     unmapped_mapping = np.concatenate(
         [u_unmapped_nodes.reshape(-1, 1), u_unmapped_nodes.reshape(-1, 1)], axis=1
     )
@@ -168,7 +169,7 @@ class LocalMincutGraph:
             )
 
         if len(cross_chunk_edge_mapping) > 0:
-            unique_src, counts = np.unique(
+            unique_src, counts = unique(
                 cross_chunk_edge_mapping[:, 0], return_counts=True
             )
             assert counts.max() == 1, (
@@ -186,7 +187,7 @@ class LocalMincutGraph:
 
         # Detect source/sink overlap after cross-chunk remapping
         # (both sides mapped to the same representative → need SV split)
-        overlap = np.intersect1d(self.sources, self.sinks)
+        overlap = intersect1d(self.sources, self.sinks)
         if len(overlap) > 0:
             msg = (
                 "Source and sink supervoxels share a cross-chunk edge representative. "
@@ -223,10 +224,10 @@ class LocalMincutGraph:
         # Compute vertex indices valid for the raw graph
         # (these differ from source_graph_ids/sink_graph_ids which are for weighted_graph)
         self.source_graph_ids_raw = np.where(
-            np.isin(self.unique_supervoxel_ids_raw, self.sources)
+            isin(self.unique_supervoxel_ids_raw, self.sources)
         )[0]
         self.sink_graph_ids_raw = np.where(
-            np.isin(self.unique_supervoxel_ids_raw, self.sinks)
+            isin(self.unique_supervoxel_ids_raw, self.sinks)
         )[0]
 
         self.source_edges = list(itertools.product(self.sources, self.sources))
@@ -254,11 +255,9 @@ class LocalMincutGraph:
         ) = flatgraph.build_gt_graph(comb_edges, comb_affs, make_directed=True)
 
         self.source_graph_ids = np.where(
-            np.isin(self.unique_supervoxel_ids, self.sources)
+            isin(self.unique_supervoxel_ids, self.sources)
         )[0]
-        self.sink_graph_ids = np.where(np.isin(self.unique_supervoxel_ids, self.sinks))[
-            0
-        ]
+        self.sink_graph_ids = np.where(isin(self.unique_supervoxel_ids, self.sinks))[0]
 
         if self.logger is not None:
             self.logger.debug(f"{self.sinks}, {self.sink_graph_ids}")
@@ -503,8 +502,8 @@ class LocalMincutGraph:
         max_sinks = 0
         i = 0
         for cc in ccs_test_post_cut:
-            num_sources = np.count_nonzero(np.isin(self.source_graph_ids, cc))
-            num_sinks = np.count_nonzero(np.isin(self.sink_graph_ids, cc))
+            num_sources = np.count_nonzero(isin(self.source_graph_ids, cc))
+            num_sinks = np.count_nonzero(isin(self.sink_graph_ids, cc))
             if num_sources > max_sources:
                 max_sources = num_sources
                 max_source_index = i
@@ -559,8 +558,8 @@ class LocalMincutGraph:
                 # If connected component contains no sources or no sinks,
                 # remove its nodes from the mincut computation
                 if not (
-                    np.any(np.isin(self.source_graph_ids, cc))
-                    and np.any(np.isin(self.sink_graph_ids, cc))
+                    np.any(isin(self.source_graph_ids, cc))
+                    and np.any(isin(self.sink_graph_ids, cc))
                 ):
                     for node_id in cc:
                         removed[node_id] = True
@@ -594,19 +593,19 @@ class LocalMincutGraph:
         These assertions should not fail. If they do,
         then something went wrong with the graph_tool mincut computation
         """
-        for i_cc in np.unique(partition.a):
+        for i_cc in unique(partition.a):
             # Make sure to read real ids and not graph ids
             cc_list = self.unique_supervoxel_ids[
                 np.array(np.where(partition.a == i_cc)[0], dtype=int)
             ]
 
-            if np.any(np.isin(self.sources, cc_list)):
-                assert np.all(np.isin(self.sources, cc_list))
-                assert ~np.any(np.isin(self.sinks, cc_list))
+            if np.any(isin(self.sources, cc_list)):
+                assert np.all(isin(self.sources, cc_list))
+                assert ~np.any(isin(self.sinks, cc_list))
 
-            if np.any(np.isin(self.sinks, cc_list)):
-                assert np.all(np.isin(self.sinks, cc_list))
-                assert ~np.any(np.isin(self.sources, cc_list))
+            if np.any(isin(self.sinks, cc_list)):
+                assert np.all(isin(self.sinks, cc_list))
+                assert ~np.any(isin(self.sources, cc_list))
 
     def _sink_and_source_connectivity_sanity_check(self, cut_edge_set):
         """
@@ -631,9 +630,9 @@ class LocalMincutGraph:
         illegal_split = False
         try:
             for cc in ccs_test_post_cut:
-                if np.any(np.isin(self.source_graph_ids, cc)):
-                    assert np.all(np.isin(self.source_graph_ids, cc))
-                    assert ~np.any(np.isin(self.sink_graph_ids, cc))
+                if np.any(isin(self.source_graph_ids, cc)):
+                    assert np.all(isin(self.source_graph_ids, cc))
+                    assert ~np.any(isin(self.sink_graph_ids, cc))
                     if (
                         len(self.source_path_vertices) == len(cc)
                         and self.disallow_isolating_cut
@@ -641,9 +640,9 @@ class LocalMincutGraph:
                         if not self.partition_edges_within_label(cc):
                             raise IsolatingCutException("Source")
 
-                if np.any(np.isin(self.sink_graph_ids, cc)):
-                    assert np.all(np.isin(self.sink_graph_ids, cc))
-                    assert ~np.any(np.isin(self.source_graph_ids, cc))
+                if np.any(isin(self.sink_graph_ids, cc)):
+                    assert np.all(isin(self.sink_graph_ids, cc))
+                    assert ~np.any(isin(self.source_graph_ids, cc))
                     if (
                         len(self.sink_path_vertices) == len(cc)
                         and self.disallow_isolating_cut
@@ -695,7 +694,7 @@ class LocalMincutGraph:
             neighbor_svs = self.unique_supervoxel_ids_raw[
                 [int(x) for x in v.out_neighbors()]
             ]
-            if not np.all(np.isin(neighbor_svs, label_svs)):
+            if not np.all(isin(neighbor_svs, label_svs)):
                 return False
         return True
 
@@ -757,17 +756,17 @@ def local_graph(cg, root_id, bbox, time_stamp=None) -> Tuple[Edges, np.ndarray]:
     except ListedTwice as err:
         twice = err.nodes
         level2 = cg.get_subgraph(root_id, nodes_only=True, **box)[2]
-        svs = np.unique(cg.get_children(np.unique(level2), flatten=True))
+        svs = unique(cg.get_children(unique(level2), flatten=True))
         named = dict(time_stamp=time_stamp, fail_to_zero=True)
-        holders = np.unique(cg.get_parents(svs, **named))
+        holders = unique(cg.get_parents(svs, **named))
         holders = holders[holders != 0]
         holders = holders[np.asarray(cg.get_roots(holders, **named)) == root_id]
         held, edges = cg.get_l2_agglomerations(holders, time_stamp=time_stamp)
     edges = concatenate_edges(list(edges))
     supervoxels = np.concatenate([agg.supervoxels for agg in held.values()])
     supervoxels = supervoxels.astype(basetypes.NODE_ID)
-    inside = np.isin(edges.node_ids1, supervoxels)
-    return edges[inside & np.isin(edges.node_ids2, supervoxels)], twice
+    inside = isin(edges.node_ids1, supervoxels)
+    return edges[inside & isin(edges.node_ids2, supervoxels)], twice
 
 
 def run_split_preview(

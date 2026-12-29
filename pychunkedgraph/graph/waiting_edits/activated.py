@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 from kvdbclient.overlap import together
 
 from .. import types
@@ -51,7 +52,7 @@ def activated_in_order(
     it, a fake edge too where that lies in its box; a side of it is whatever they joined.
     """
     asked = np.concatenate([merge.added_edges.ravel() for merge in merges])
-    roots = np.unique(cg.get_roots(asked, assert_roots=True, time_stamp=parent_ts))
+    roots = unique(cg.get_roots(asked, assert_roots=True, time_stamp=parent_ts))
     found = together(*(partial(_near, merge, roots, parent_ts) for merge in merges))
     result, before = [], types.empty_2d
     for merge, (edges, active) in zip(merges, found):

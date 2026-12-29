@@ -34,6 +34,7 @@ from datetime import datetime
 
 import fastremap
 import numpy as np
+from kvdbclient.id_arrays import isin, unique
 
 from .... import get_logger
 from ....profiler import get_profiler
@@ -299,7 +300,7 @@ def _get_new_edges(
     all_affs = np.concatenate(aff_batches)
     all_areas = np.concatenate(area_batches)
     edges_ = np.sort(all_edges.astype(basetypes.NODE_ID), axis=1)
-    edges_, idx = np.unique(edges_, return_index=True, axis=0)
+    edges_, idx = unique(edges_, return_index=True, axis=0)
     return edges_, all_affs[idx], all_areas[idx]
 
 
@@ -333,19 +334,19 @@ def validate_split_edges(edges, affinities, old_new_map, new_id_label_map=None):
         inf_mask = np.isinf(affinities)
         if inf_mask.any():
             inf_edges = edges[inf_mask]
-            is_frag_0 = np.isin(inf_edges[:, 0], all_new_ids_arr)
-            is_frag_1 = np.isin(inf_edges[:, 1], all_new_ids_arr)
+            is_frag_0 = isin(inf_edges[:, 0], all_new_ids_arr)
+            is_frag_1 = isin(inf_edges[:, 1], all_new_ids_arr)
             mixed_mask = is_frag_0 ^ is_frag_1
             if mixed_mask.any():
                 mixed = inf_edges[mixed_mask]
                 mixed_frag0 = is_frag_0[mixed_mask]
                 partners = np.where(mixed_frag0, mixed[:, 1], mixed[:, 0])
                 fragments = np.where(mixed_frag0, mixed[:, 0], mixed[:, 1])
-                unsplit_mask = ~np.isin(partners, all_new_ids_arr)
+                unsplit_mask = ~isin(partners, all_new_ids_arr)
                 if unsplit_mask.any():
                     unsplit_partners = partners[unsplit_mask]
                     unsplit_fragments = fragments[unsplit_mask]
-                    for p in np.unique(unsplit_partners):
+                    for p in unique(unsplit_partners):
                         p_frags = unsplit_fragments[unsplit_partners == p]
                         labels = {
                             new_id_label_map[int(f)]
@@ -366,10 +367,10 @@ def validate_split_edges(edges, affinities, old_new_map, new_id_label_map=None):
                             )
 
     # C. All old SVs have replacement edges
-    edge_svs = np.unique(edges.ravel())
+    edge_svs = unique(edges.ravel())
     for old_id, new_ids in old_new_map.items():
         new_arr = np.array(list(new_ids), dtype=np.uint64)
-        if not np.any(np.isin(new_arr, edge_svs)):
+        if not np.any(isin(new_arr, edge_svs)):
             raise PostconditionError(
                 f"Old SV {old_id} has no replacement edges from fragments {new_ids}"
             )
@@ -403,7 +404,7 @@ def _compact_chunk_edges(prev_data, new_edges, new_affs, new_areas, stale_svs):
         prev_e = prev_cells[-1].value
         prev_a = prev_data[attributes.Connectivity.CompactedAffinity][-1].value
         prev_ar = prev_data[attributes.Connectivity.CompactedArea][-1].value
-        keep = ~np.isin(prev_e[:, 0], stale_svs) & ~np.isin(prev_e[:, 1], stale_svs)
+        keep = ~isin(prev_e[:, 0], stale_svs) & ~isin(prev_e[:, 1], stale_svs)
         new_edges = np.concatenate([prev_e[keep], new_edges])
         new_affs = np.concatenate([prev_a[keep], new_affs])
         new_areas = np.concatenate([prev_ar[keep], new_areas])
@@ -421,13 +422,13 @@ def add_new_edges(
     time_stamp: datetime = None,
 ):
     edges_, affinities_, areas_ = edges_tuple
-    nodes = fastremap.unique(edges_)
+    nodes = unique(edges_)
     chunks = cg.get_chunk_ids_from_node_ids(cg.get_parents(nodes))
     node_chunks = dict(zip(nodes, chunks))
 
     edges, affinities, areas = _edges_to_bidirectional(edges_, affinities_, areas_)
     stale_svs = np.array(list(old_new_map.keys()), dtype=basetypes.NODE_ID)
-    unique_chunks = np.unique(chunks)
+    unique_chunks = unique(chunks)
 
     existing = cg.client.read_nodes(
         node_ids=unique_chunks,

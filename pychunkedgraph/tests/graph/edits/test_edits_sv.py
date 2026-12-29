@@ -17,7 +17,7 @@ from pychunkedgraph.graph.edits.sv_split.edits import (
 )
 from pychunkedgraph.graph import attributes, basetypes
 from pychunkedgraph.graph.cache import edit_scope, newest_cells, pending_rows
-from kvdbclient.base import NewestCells
+from kvdbclient.rows import NewestCells
 
 from ...helpers import Cell
 

@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 import numpy as np
-import fastremap
+from kvdbclient.id_arrays import unique
 from networkx.algorithms.dag import ancestors as nx_ancestors
 
 from pychunkedgraph.graph import attributes
@@ -127,7 +127,7 @@ class SegmentHistory:
             edited_sv_ids.extend(self.log_entry(operation_id).edges_failsafe)
 
         if len(edited_sv_ids) > 0:
-            return fastremap.unique(np.array(edited_sv_ids))
+            return unique(np.array(edited_sv_ids))
         else:
             return np.empty((0), dtype=np.uint64)
 
@@ -186,10 +186,10 @@ class SegmentHistory:
                 )
                 before_root_ids_list.append(before_ids)
                 if entry.is_merge:
-                    is_relevant_list.append(len(np.unique(sv_ids_original_root)) != 1)
+                    is_relevant_list.append(len(unique(sv_ids_original_root)) != 1)
                     is_in_neuron_list.append(np.all(sv_ids_current_root == root_id))
                 else:
-                    is_relevant_list.append(len(np.unique(sv_ids_current_root)) != 1)
+                    is_relevant_list.append(len(unique(sv_ids_current_root)) != 1)
                     is_in_neuron_list.append(np.any(sv_ids_current_root == root_id))
 
             all_user_ids.extend(user_list)
@@ -223,7 +223,7 @@ class SegmentHistory:
             tabular_changelog = self.tabular_changelog(root_id, filtered=filtered)
 
             user_ids = np.array(tabular_changelog[["user_id"]]).reshape(-1)
-            u_user_ids = np.unique(user_ids)
+            u_user_ids = unique(user_ids)
 
             n_splits = 0
             n_mergers = 0
@@ -247,7 +247,7 @@ class SegmentHistory:
             else:
                 # Merges made as one edit can have joined the same object.
                 past_ids = np.concatenate(before_col, dtype=basetypes.NODE_ID)
-                _, first = np.unique(past_ids, return_index=True)
+                _, first = unique(past_ids, return_index=True)
                 past_ids = past_ids[np.sort(first)]
 
             operation_ids = np.array(
@@ -355,7 +355,7 @@ class SegmentHistory:
                 anc_in_degrees = in_degree_dict_vec(ancestors)
                 past_id_mapping[int(root_id)] = ancestors[anc_in_degrees == 0]
 
-        past_ids = fastremap.unique(np.concatenate(list(past_id_mapping.values())))
+        past_ids = unique(np.concatenate(list(past_id_mapping.values())))
         for past_id in past_ids:
             descendants = np.array(
                 list(nx_descendants(self.lineage_graph, past_id)) + [past_id],

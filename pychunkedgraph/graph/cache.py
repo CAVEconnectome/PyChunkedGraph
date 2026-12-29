@@ -26,7 +26,7 @@ from typing import Callable, NamedTuple
 import fastremap
 import numpy as np
 from kvdbclient import overlap, read_scope
-from kvdbclient.base import NewestCells
+from kvdbclient.rows import NewestCells
 
 from pychunkedgraph.graph import attributes
 from pychunkedgraph.graph import basetypes

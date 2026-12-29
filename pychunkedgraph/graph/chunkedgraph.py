@@ -5,6 +5,7 @@ import typing
 import datetime
 
 import numpy as np
+from kvdbclient.id_arrays import isin, union1d, unique
 from pychunkedgraph import __version__
 
 from . import types
@@ -25,7 +26,6 @@ from .sv_lookup import utils as sv_lookup_utils
 from .utils import id_helpers
 from pychunkedgraph.graph import serializers
 from pychunkedgraph.graph import get_valid_timestamp
-from . import utils as misc_utils
 from .edges import EDGE_TYPES
 from .edges import Edges
 from .edges import utils as edge_utils
@@ -433,7 +433,7 @@ class ChunkedGraph:
             for _ in range(int(np.max(stop_layer, initial=0) + 1)):
                 filtered_ids = parent_ids[layer_mask]
                 filtered_stops = stop_layers[layer_mask]
-                unique_ids, inverse = np.unique(filtered_ids, return_inverse=True)
+                unique_ids, inverse = unique(filtered_ids, return_inverse=True)
                 temp_ids = self.get_parents(
                     unique_ids,
                     time_stamp=time_stamp,
@@ -567,7 +567,7 @@ class ChunkedGraph:
             return roots
         roots[broken] = 0
         moved = self._last_moved(node_ids[broken], time_stamp)
-        for stamp in np.unique(moved[moved > _NEVER]):
+        for stamp in unique(moved[moved > _NEVER]):
             those = broken[moved == stamp]
             before = stamp - datetime.timedelta(milliseconds=1)
             roots[those] = self.get_whole_roots(node_ids[those], before)
@@ -580,7 +580,7 @@ class ChunkedGraph:
         moved, nodes = np.full(node_ids.size, _NEVER), node_ids.copy()
         climbing = np.arange(node_ids.size)
         while climbing.size:
-            asked, at = np.unique(nodes[climbing], return_inverse=True)
+            asked, at = unique(nodes[climbing], return_inverse=True)
             cells = self._read_parent_cells(asked, time_stamp)
             newest = [cells[one][0] if cells.get(one) else None for one in asked]
             stamps = [_NEVER if cell is None else cell.timestamp for cell in newest]
@@ -610,7 +610,7 @@ class ChunkedGraph:
         latest_roots = [
             k for k, v in row_dict.items() if not attributes.Hierarchy.NewParent in v
         ]
-        return np.isin(root_ids, latest_roots)
+        return isin(root_ids, latest_roots)
 
     def get_all_parents_dict(
         self,
@@ -836,11 +836,11 @@ class ChunkedGraph:
         """
         from .misc import get_agglomerations
 
-        chunk_ids = np.unique(self.get_chunk_ids_from_node_ids(level2_ids))
+        chunk_ids = unique(self.get_chunk_ids_from_node_ids(level2_ids))
         self.read_chunk_edges_ahead(chunk_ids)
         l2id_children_d = self.get_children(level2_ids)
         listed = np.concatenate([types.empty_1d, *l2id_children_d.values()])
-        supervoxels = np.unique(listed).astype(basetypes.NODE_ID)
+        supervoxels = unique(listed).astype(basetypes.NODE_ID)
         # An edge that starts at none of them is in no agglomeration and joins no two.
         all_chunk_edges = self.chunk_edge_parts(
             chunk_ids, of=supervoxels, time_stamp=time_stamp
@@ -849,7 +849,7 @@ class ChunkedGraph:
 
         if edges_only:
             pairs = all_chunk_edges.get_pairs()
-            return pairs[np.isin(pairs[:, 1], supervoxels)]
+            return pairs[isin(pairs[:, 1], supervoxels)]
 
         twice = edge_utils.sharing(edge_utils.listing_index(l2id_children_d))
         if twice.size:
@@ -891,8 +891,8 @@ class ChunkedGraph:
         """
         if not self.meta.ocdbt_seg or len(edges) == 0:
             return edges
-        all_svs = np.unique(np.concatenate([edges.node_ids1, edges.node_ids2]))
-        unknown_svs = all_svs[~np.isin(all_svs, listed)]
+        all_svs = unique(np.concatenate([edges.node_ids1, edges.node_ids2]))
+        unknown_svs = all_svs[~isin(all_svs, listed)]
         if len(unknown_svs) == 0:
             return edges
         new_id_cells = self.client.read_nodes(
@@ -903,9 +903,7 @@ class ChunkedGraph:
         if not stale_svs:
             return edges
         stale_arr = np.array(list(stale_svs), dtype=np.uint64)
-        keep_m = ~np.isin(edges.node_ids1, stale_arr) & ~np.isin(
-            edges.node_ids2, stale_arr
-        )
+        keep_m = ~isin(edges.node_ids1, stale_arr) & ~isin(edges.node_ids2, stale_arr)
         return edges[keep_m]
 
     def get_node_timestamps(
@@ -1281,7 +1279,7 @@ class ChunkedGraph:
         node_or_chunk_ids = np.array(node_or_chunk_ids, dtype=basetypes.NODE_ID)
         layers = self.get_chunk_layers(node_or_chunk_ids)
         chunk_coords = np.zeros(shape=(len(node_or_chunk_ids), 3), dtype=int)
-        for _layer in misc_utils.unique(layers):
+        for _layer in unique(layers):
             mask = layers == _layer
             _nodes = node_or_chunk_ids[mask]
             chunk_coords[mask] = chunk_utils.get_chunk_coordinates_multiple(

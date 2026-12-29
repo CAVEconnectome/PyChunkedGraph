@@ -7,6 +7,7 @@ one read. Each edit scope the operation opens holds a reference to its maker.
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from kvdbclient.id_arrays import isin
 
 from .. import basetypes
 from .. import types
@@ -74,7 +75,7 @@ class IdMaker:
         """Raise when `ids` hold a placeholder this maker handed out: a holder the swap
         missed, which would reach storage or a caller."""
         ids = np.asarray(ids, dtype=basetypes.NODE_ID)
-        left = ids[np.isin(ids, self.handed())]
+        left = ids[isin(ids, self.handed())]
         if left.size:
             shown = sorted(set(left.tolist()))[:20]
             raise RuntimeError(
@@ -101,7 +102,7 @@ class IdMaker:
             taken = np.fromiter(stored, dtype=basetypes.NODE_ID, count=len(stored))
             for chunk, ids in drawn.items():
                 ids = np.asarray(ids, dtype=basetypes.NODE_ID)
-                ids = ids[~np.isin(ids, taken)]
+                ids = ids[~isin(ids, taken)]
                 free[chunk].append(ids)
                 short[chunk] -= ids.size
             short = {chunk: count for chunk, count in short.items() if count > 0}

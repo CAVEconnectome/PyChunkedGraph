@@ -53,13 +53,18 @@ RUN ls /app/venv/lib/python*/site-packages > /installed.txt \
 # Stage 3: Packages of ours
 ######################################################
 # A release is downloaded; a commit's archive is compiled, for which the final stage has no
-# compiler.
+# compiler, and the libraries it uses are put into its wheel, as the final stage has not
+# all of them.
 FROM ${BASE_IMAGE} AS ours
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc libc6-dev libnghttp2-dev libssl-dev \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=pins /ours.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip wheel --no-deps --wheel-dir /wheels -r ours.txt
+    pip install auditwheel patchelf \
+  && pip wheel --no-deps --wheel-dir /wheels -r ours.txt \
+  && find /wheels -name '*-linux_x86_64.whl' \
+       -exec auditwheel repair --wheel-dir /wheels {} \; -delete
 
 
 ######################################################
