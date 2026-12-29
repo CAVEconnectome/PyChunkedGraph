@@ -5,12 +5,14 @@ A lane reads a file in one way alone: whole, with this process's own credentials
 cannot read so is the caller's to read by `store.kept_store`.
 """
 
+import os
 from typing import Iterable
 from urllib.parse import quote
 
 import google.auth
-from google.auth import exceptions
+from google.auth import environment_vars, exceptions
 from google.auth.transport import requests as auth_requests
+from google.oauth2 import service_account
 from kvdbclient import lanes
 
 _ORIGIN = "https://storage.googleapis.com"
@@ -31,26 +33,46 @@ class _Signer:
         #: Whether the process was found to have none.
         self._none = False
 
+    def find(self):
+        """The credentials, kept once found; None where there are none now. Those of a key
+        file sign each token themselves, as Bigtable's client has them do, so no host is
+        asked for one."""
+        if self._credentials is None and not self._none:
+            try:
+                found, _ = google.auth.default(scopes=_SCOPES)
+            except exceptions.DefaultCredentialsError:
+                self._none = True
+                return None
+            except exceptions.GoogleAuthError:
+                return None
+            if isinstance(found, service_account.Credentials):
+                found = found.with_always_use_jwt_access(True)
+            self._credentials = found
+        return self._credentials
+
     def headers(self) -> tuple[tuple[str, str], ...] | None:
         """The headers that prove it, asked of the credentials each time, whose it is to
         say whether a token is still good; None where nothing can now."""
-        if self._none:
+        credentials, headers = self.find(), {}
+        if credentials is None:
             return None
-        headers: dict[str, str] = {}
-        request = auth_requests.Request()
         try:
-            if self._credentials is None:
-                self._credentials, _ = google.auth.default(scopes=_SCOPES)
-            self._credentials.before_request(request, "GET", _ORIGIN, headers)
-        except exceptions.DefaultCredentialsError:
-            self._none = True
-            return None
+            request = auth_requests.Request()
+            credentials.before_request(request, "GET", _ORIGIN, headers)
         except exceptions.GoogleAuthError:
             return None
         return tuple(headers.items())
 
 
 _SIGNER = _Signer()
+
+
+def read_key() -> None:
+    """Read the key file this process is given, if any, before a file is asked for: those
+    it forks later have it too. With none given, credentials are looked for on hosts that
+    may not answer, which waits for the first file."""
+    if os.environ.get(environment_vars.CREDENTIALS):
+        _SIGNER.find()
 
 
 def ask(folder: str, names: Iterable[str]) -> list[lanes.Answer] | None:

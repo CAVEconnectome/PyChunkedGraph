@@ -1,4 +1,5 @@
 import datetime
+import importlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from flask_cors import CORS
 from rq import Queue
 
 from pychunkedgraph import NOTICE, configure_logging
+from pychunkedgraph.io import bucket
 from pychunkedgraph.logging import jsonformatter
 from pychunkedgraph.profiler import timeline
 
@@ -51,6 +53,14 @@ class CustomJsonEncoder(json.JSONEncoder):
 class CustomJSONProvider(DefaultJSONProvider):
     def dumps(self, obj, **kwargs):
         return super().dumps(obj, default=None, cls=CustomJsonEncoder, **kwargs)
+
+
+def load_ahead() -> None:
+    """Load what the first edit of a process would wait for: graph-tool, and the key that
+    edge files are read with. A server does so before it forks, so that each of its
+    processes has both from its start."""
+    importlib.import_module("pychunkedgraph.graph.utils._graph_tool")
+    bucket.read_key()
 
 
 def create_app(test_config=None):
