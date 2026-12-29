@@ -91,29 +91,54 @@ class TestRootLock:
     def test_a_write_does_not_begin_once_another_took_the_root(
         self, simple_graph, monkeypatch, lets_go
     ):
-        """Its process stood still, between the renewal of its lock and its lock for good,
-        for longer than the first holds."""
+        """Its process stood still, before its lock for good, for longer than the first
+        holds."""
         cg, _, root_id = simple_graph
         lease(cg, SHORT)
         kind, mine = type(cg.client), cg.id_client.create_operation_id()
-        renew = kind.renew_locks
+        lock_for_good = kind.lock_roots_indefinitely
 
-        def stands_still_then(self, root_ids, operation_id):
-            renewed = renew(self, root_ids, operation_id)
+        def stands_still_first(self, **asked):
             time.sleep(SHORT.total_seconds() + 0.1)
             assert self.lock_root(root_id, _ANOTHER_EDIT)
             if lets_go:
                 self.unlock_root(root_id, _ANOTHER_EDIT)
-            return renewed
+            return lock_for_good(self, **asked)
 
-        monkeypatch.setattr(kind, "renew_locks", stands_still_then)
+        monkeypatch.setattr(kind, "lock_roots_indefinitely", stands_still_first)
         with RootLock(cg, root_id, operation_id=mine) as lock:
             with pytest.raises(exceptions.LockingError, match="or by another since"):
-                with locks.IndefiniteRootLock(
-                    cg, mine, root_id, future_root_ids_d=lock.future_root_ids_d
-                ):
+                with locks.IndefiniteRootLock(lock):
                     raise AssertionError("the write began")
         assert cg.client.lock_root_indefinitely(root_id, _ANOTHER_EDIT)
+
+    @pytest.mark.timeout(60)
+    def test_an_edit_asks_three_times_for_each_object(self, simple_graph, monkeypatch):
+        """To hold it, to hold it for good and to let it go, and leaves no lock on it."""
+        cg, sv, _ = simple_graph
+        kind, asked = type(cg.client), []
+        calls = ("lock_root", "renew_lock", "lock_root_indefinitely", "release_root")
+        for name in calls:
+            noted = lambda _, root, *__, name=name, **___: asked.append((name, root))
+            spy(monkeypatch, kind, name, noted)
+        ends, columns = dict(source_ids=sv["a0"], sink_ids=sv["b"], mincut=False), [
+            attributes.Concurrency.Lock,
+            attributes.Concurrency.IndefiniteLock,
+        ]
+        split = None
+        for edit in (
+            lambda: cg.remove_edges("user", **ends),
+            lambda: cg.undo_operation("user", split.operation_id),
+        ):
+            old = np.unique(cg.get_roots(list(sv.values()))).tolist()
+            asked.clear()
+            made = edit()
+            split = split or made
+            held = [
+                (name, root) for name in calls if name != "renew_lock" for root in old
+            ]
+            assert sorted(asked) == sorted(held)
+            assert not cg.client.read_nodes(node_ids=old, properties=columns)
 
 
 class TestWhatALockReads:
@@ -183,16 +208,6 @@ class TestWhatALockReads:
         live = set(roots[cg.is_latest_roots(roots)].tolist())
         assert {int(root) for root in roots if not after[root].size} == live
         assert 1 < len(live) < roots.size
-
-    @pytest.mark.timeout(60)
-    def test_the_lock_of_a_write_finds_them_itself_when_not_told(self, edited):
-        """Handed no successors, it locks for good what replaced a root it was given."""
-        cg, sv, _ = edited
-        root = cg.get_root(sv["a"])
-        assert cg.client.lock_root(root, _ANOTHER_EDIT)
-        with locks.IndefiniteRootLock(cg, _ANOTHER_EDIT, root) as lock:
-            assert lock.acquired and list(lock.root_ids) == [root]
-            assert not lock.future_root_ids_d[root].size
 
 
 class TestATreeHalfWritten:

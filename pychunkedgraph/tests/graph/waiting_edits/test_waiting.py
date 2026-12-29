@@ -580,7 +580,7 @@ def test_a_merge_whose_maker_stands_still_past_its_leases_goes_alone(row, monkey
     (combined,) = row.combined()
     log = row.log(combined)
     assert log[_LOGS.Status] == _CODES.EXCEPTION.value
-    assert "Could not renew locks" in log[_LOGS.OperationException]
+    assert "or by another since" in log[_LOGS.OperationException]
     assert look(leader).operation_id == leader.operation_id
     assert row.parts() == ["abc", "d", "e", "f"] and not row.sent
     for one in (late, leader):
@@ -1052,6 +1052,8 @@ def test_an_edit_that_meets_nobody_asks_storage_what_it_does_with_the_wait_off(
         @wraps(call)
         def count(client, *args, **named):
             asked = [*args, *named.values()]
+            if call.__name__ == "write":
+                asked[0] = client._each_row(asked[0])
             calls.append(
                 (call.__name__, [np.size(one) for one in asked if np.ndim(one)])
             )
@@ -1066,7 +1068,7 @@ def test_an_edit_that_meets_nobody_asks_storage_what_it_does_with_the_wait_off(
         "create_node_ids",
         "create_operation_id",
     )
-    held_ = ("lock_roots", "lock_roots_indefinitely", "renew_locks", "unlock_root")
+    held_ = ("lock_roots", "lock_roots_indefinitely", "renew_locks", "release_root")
     for name in (*reads, *held_, "lock_by_row_key", "get_consolidated_lock_timestamp"):
         monkeypatch.setattr(kind, name, counted(getattr(kind, name)))
     a, b = row.sv["a"], row.sv["b"]

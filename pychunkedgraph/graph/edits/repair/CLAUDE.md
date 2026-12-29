@@ -307,8 +307,8 @@
 - Undecided, never proved: any edge found, or a reader `ValueError`, raised for a supervoxel two level 2 nodes list.
 - Nothing bounds a proof's time but what it reads: a slab is as wide as the two sides' contact.
   - A side costs its subtree's rows: at most 1.8 s for the largest root measured, 14,281 level 2 nodes.
-  - The root lock keeps a long run safe: a renewal needs only that the lock cell holds the edit's id and the root has no `NewParent`.
-  - Once another edit has taken the root after the lock's 3 minutes, the write's renewal fails with `LockingError`, and nothing is written.
+  - The root lock keeps a long run safe: the write's lock for good needs only that the newest lock on the root is the edit's, run out or not, and that the root has no `NewParent`.
+  - Once another edit has taken the root after the lock's 3 minutes, that lock is refused with `LockingError`, and nothing is written.
 - `_reads` owns which side a proof reads: the one with fewer level 2 nodes, the first on a tie.
 - Its limit: the other side's chunks are those of the level 2 nodes its walk lists.
   - A supervoxel whose parent cells climb under that side through a node it does not list can sit in a chunk the slab leaves out.

@@ -14,11 +14,10 @@ from typing import NamedTuple
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph
+from ...helpers import SV, build_graph, written_cells
 from ....io import edge_cache
 from ....io.edges import put_chunk_edges
 from ....graph import basetypes, operation, types
-from ....graph.cache import written_rows
 from ....graph.edges import EDGE_TYPES, Edges
 from ....graph.edges.utils import active_pairs, concatenate_edges
 from ....graph.edits import edits
@@ -200,7 +199,7 @@ def last_stated(monkeypatch) -> dict[int, dict[int, list]]:
 
     def noted(cg, *args):
         stated.clear()
-        stated.update(_cx_edges(cg, {node for node, _ in written_rows(cg)}))
+        stated.update(_cx_edges(cg, {int(node) for node, _ in written_cells(cg)}))
         return pending_rows(cg, *args)
 
     monkeypatch.setattr(edits, "pending_rows", noted)
@@ -358,7 +357,7 @@ def built(monkeypatch) -> list[tuple[list[int], dict]]:
     def noted(cg, create_parents, new_roots, *, check):
         cells = {
             (int(node), column): np.asarray(value).tolist()
-            for (node, _), row in written_rows(cg).items()
+            for (node, _), row in written_cells(cg).items()
             for column, value in row.items()
         }
         held.append((sorted(map(int, new_roots)), cells))

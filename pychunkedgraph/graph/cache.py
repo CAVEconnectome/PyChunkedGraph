@@ -26,6 +26,8 @@ from typing import Callable, NamedTuple
 import fastremap
 import numpy as np
 from kvdbclient import overlap, read_scope
+from kvdbclient.base import RowsAlike
+from kvdbclient.id_arrays import isin
 from kvdbclient.rows import NewestCells
 
 from pychunkedgraph.graph import attributes
@@ -44,6 +46,15 @@ PARENT, CHILD, CROSS = 0, 1, 2
 _NUMBERS = {_PARENT: PARENT, _CHILD: CHILD, _CROSS_EDGES: CROSS}
 #: The cells of an edit by node and time stamp, then by column, as `written_rows` gives.
 Rows = dict[tuple[int, object], dict[attributes._Attribute, object]]
+
+
+class Listed(NamedTuple):
+    """The parent cells of one list of children: `parent` in each child's, at one time."""
+
+    children: np.ndarray
+    parent: object
+    time_stamp: object
+
 
 # The attribute a request holds its reader of edge files in, None until its first read.
 _FILES = "_request_edge_files"
@@ -139,6 +150,56 @@ class _StatedCrossEdges:
         return {cells[layer].column: cells[layer].value for layer in self.layers}
 
 
+class _Parents:
+    """The parents an edit stated, each by a node's whole list of children: thousands of
+    supervoxels share one, so no child has a cell of its own here."""
+
+    __slots__ = ("of", "written", "lists")
+
+    def __init__(self):
+        # child -> the parent readers answer: its last written one, else storage's.
+        self.of = {}
+        # The children with a parent the edit writes.
+        self.written = set()
+        # Each list the edit writes, in the order stated.
+        self.lists: list[Listed] = []
+
+    def state(self, children: np.ndarray, parent, time_stamp, stored: bool) -> None:
+        """Give each of `children` `parent`: a write, or with `stored` storage's value,
+        the older fact, which never replaces a write."""
+        listed = children.tolist()
+        if stored:
+            listed = [child for child in listed if child not in self.written]
+        else:
+            self.written.update(listed)
+            self.lists.append(Listed(children, parent, time_stamp))
+        self.of.update(dict.fromkeys(listed, parent))
+
+    def writes(self) -> list[Listed]:
+        """Each cell the edit writes, once: of the lists that hold a child at one time
+        stamp, the last keeps it."""
+        if sum(one.children.size for one in self.lists) == len(self.written):
+            return self.lists
+        kept, later = [], defaultdict(set)
+        for one in reversed(self.lists):
+            seen = later[one.time_stamp]
+            own = [c for c in dict.fromkeys(one.children.tolist()) if c not in seen]
+            seen.update(own)
+            kept.append(one._replace(children=np.array(own, dtype=basetypes.NODE_ID)))
+        return kept[::-1]
+
+    def swap(self, real: dict[int, np.uint64], lists: list[np.ndarray]) -> None:
+        """Each placeholder of `real` swapped for its real ID; `lists` holds the children
+        of each of `self.lists` swapped already."""
+        get = real.get
+        self.of = {get(child, child): get(up, up) for child, up in self.of.items()}
+        self.written = {get(child, child) for child in self.written}
+        self.lists = [
+            Listed(children, get(one.parent, one.parent), one.time_stamp)
+            for one, children in zip(self.lists, lists)
+        ]
+
+
 # A stated cell's slot holding storage's value rather than a write.
 _SEED = object()
 
@@ -152,7 +213,9 @@ class _Edit:
         # None for an edit that makes no new IDs.
         self.ids = ids
         # column -> node -> what the edit stated of the node's cells in the column.
-        self.stated = {_PARENT: {}, _CHILD: {}, _CROSS_EDGES: {}}
+        self.stated = {_CHILD: {}, _CROSS_EDGES: {}}
+        # The parents it stated, with the children's lists.
+        self.parents = _Parents()
         # column -> node -> the value a repair proved storage should hold, and the time it
         # should hold it from, None for ever. Every read at that time or later answers it,
         # a `stored=True` one included, and a read that is not `stored` answers a
@@ -196,7 +259,7 @@ class _Edit:
         places storage is not asked for: those, and a node the edit created and stated
         nothing of.
         """
-        by_node = {} if stored else self.stated[column]
+        held = {} if stored else self._held(column, asked)
         created = {} if stored else self.created
         corrected = self.corrected.get(column, {})
         known = {
@@ -205,22 +268,39 @@ class _Edit:
             if None in (time_stamp, corrected[node].since)
             or corrected[node].since <= time_stamp
         }
-        known |= by_node.keys() & asked
+        known |= held.keys()
         known |= created.keys() & asked
         if not known:
             return [], []
         cells, places = [], [at for at, node in enumerate(nodes) if node in known]
         for at in places:
             node = nodes[at]
-            if node in by_node:
-                held = by_node[node].held()
-                cells += [(at, number, value) for number, value in held]
+            if node in held:
+                cells += [(at, number, value) for number, value in held[node]]
             elif node in corrected:
                 cells.append((at, _NUMBERS[column], corrected[node].value))
         return cells, places
 
-    def rows(self) -> dict[tuple[int, object], dict[attributes._Attribute, object]]:
-        """(node, time stamp) -> column -> value: each cell the edit writes, once."""
+    def _held(self, column, asked: set[int]) -> dict[int, list[tuple[int, object]]]:
+        """Of `asked`, each node the edit stated cells of in `column`: their numbers and
+        values."""
+        if column is _PARENT:
+            of = self.parents.of
+            return {node: [(PARENT, of[node])] for node in of.keys() & asked}
+        by_node = self.stated[column]
+        return {node: by_node[node].held() for node in by_node.keys() & asked}
+
+    def knows_any(self, nodes: list[int], stored: bool) -> bool:
+        """Whether `cells` would answer anything of `nodes`, or keep storage from being
+        asked of one."""
+        held = [*self.corrected.values()]
+        if not stored:
+            held += [*self.stated.values(), self.parents.of, self.created]
+        return any(one and not one.keys().isdisjoint(nodes) for one in held)
+
+    def rows(self) -> Rows:
+        """(node, time stamp) -> column -> value: each cell the edit writes, once, but the
+        parents, which `parents` has."""
         rows = defaultdict(dict)
         created = self.created
         for column, by_node in self.stated.items():
@@ -228,7 +308,7 @@ class _Edit:
                 born = created.get(node, _UNSTATED)
                 for cell_column, time_stamp, value in stated.writes():
                     # A created node's own row at its creation is built whole below.
-                    if column is not _PARENT and time_stamp == born:
+                    if time_stamp == born:
                         continue
                     rows[(node, time_stamp)][cell_column] = value
         cross_edges = self.stated[_CROSS_EDGES]
@@ -262,6 +342,7 @@ class _Edit:
                     for time_stamp, value in cell.written.items():
                         slots.append((cell, time_stamp))
                         values.append(value)
+        values += [one.children for one in self.parents.lists]
         flat = [
             np.asarray(v, dtype=basetypes.NODE_ID).ravel() for v in (*values, *also)
         ]
@@ -287,6 +368,7 @@ class _Edit:
                 get(node, node): cell for node, cell in by_node.items()
             }
         self.created = {get(node, node): ts for node, ts in self.created.items()}
+        self.parents.swap(real, parts[len(slots) : len(values)])
         return [
             part.reshape(np.shape(array))
             for array, part in zip(also, parts[len(values) :])
@@ -488,11 +570,19 @@ def stated_cx(cg) -> np.ndarray:
 
 def written_rows(cg) -> Rows:
     """
-    Each cell the edit open on `cg` writes, by node and time stamp, then by column, the
-    cells `pending_rows` writes; none with no edit open.
+    Each cell the edit open on `cg` writes, by node and time stamp, then by column, but
+    the parents of the children it lists, `written_parents`: the cells `pending_rows`
+    writes; none with no edit open.
     """
     edit = vars(cg).get(_ATTR)
     return {} if edit is None else edit.rows()
+
+
+def written_parents(cg) -> list[Listed]:
+    """Each parent cell the edit open on `cg` writes, by the lists of children it stated;
+    none with no edit open."""
+    edit = vars(cg).get(_ATTR)
+    return [] if edit is None else edit.parents.writes()
 
 
 def edit_write(fact):
@@ -515,21 +605,21 @@ def edit_write(fact):
     return write
 
 
-@edit_write
 def set_children(cg, node, children, *, time_stamp, stored=False):
     """State that `node` has `children` and each of them has `node` as parent.
 
     The edit creates `node` at `time_stamp` and writes both sides, unless `stored`:
     storage holds the fact, or the caller writes it, and the edit only reads it back.
     """
-    cells = {child: {_PARENT: node} for child in children}
-    cells[node] = {_CHILD: children}
-    if stored:
-        return {
-            key: {column: _Stored(value) for column, value in row.items()}
-            for key, row in cells.items()
-        }
-    return cells
+    children = _frozen(np.asarray(children, dtype=basetypes.NODE_ID))
+    _set_child_cell(cg, node, children, time_stamp=time_stamp, stored=stored)
+    _open_edit(cg).parents.state(children, node, time_stamp, stored)
+
+
+@edit_write
+def _set_child_cell(_, node, children, *, time_stamp, stored):
+    """`node`'s own side of `set_children`."""
+    return {node: {_CHILD: _Stored(children) if stored else children}}
 
 
 class _Corrected(NamedTuple):
@@ -577,7 +667,8 @@ def set_cross_edges(cg, node, edges_by_layer, *, time_stamp, layers=None):
 def pending_rows(
     cg, refuse: Callable[[np.ndarray], None] | None = None, more: Rows | None = None
 ) -> list[object]:
-    """The rows of the open edit's final state, one mutation per node and time stamp.
+    """The rows of the open edit's final state, one mutation per node and time stamp, those
+    that hold a parent alone as `RowsAlike` for each list of children.
 
     A cell written more than once at one time stamp is written once, with its last
     value; a write at another time stamp keeps the value stated for it. A node the edit
@@ -590,24 +681,46 @@ def pending_rows(
     rows = dict(written_rows(cg))
     for key, cells in (more or {}).items():
         rows[key] = {**rows.get(key, {}), **cells}
+    alone = _parents_alone(rows, written_parents(cg))
     if refuse is not None:
-        refuse(_row_ids(rows))
+        refuse(_row_ids(rows, alone))
     mutate_row = cg.client.mutate_row
     return [
         mutate_row(serializers.serialize_uint64(node), row, time_stamp=time_stamp)
         for (node, time_stamp), row in rows.items()
+    ] + [
+        RowsAlike(one.children, {_PARENT: one.parent}, one.time_stamp) for one in alone
     ]
 
 
-def _row_ids(rows: Rows) -> np.ndarray:
-    """Every ID `rows` hold: each row's node and each value of its cells."""
+def _parents_alone(rows: Rows, lists: list[Listed]) -> list[Listed]:
+    """`lists` without the children that `rows` hold a row of at that time, each of which
+    takes its parent into it."""
     nodes = np.fromiter((node for node, _ in rows), basetypes.NODE_ID, len(rows))
+    alone = []
+    for one in lists:
+        left = np.ones(one.children.size, dtype=bool)
+        for at in np.flatnonzero(isin(one.children, nodes)).tolist():
+            row = rows.get((int(one.children[at]), one.time_stamp))
+            if row is not None:
+                row[_PARENT] = one.parent
+                left[at] = False
+        if left.any():
+            alone.append(one._replace(children=one.children[left]))
+    return alone
+
+
+def _row_ids(rows: Rows, lists: list[Listed]) -> np.ndarray:
+    """Every ID `rows` and `lists` hold: each row's node and each value of its cells."""
+    nodes = np.fromiter((node for node, _ in rows), basetypes.NODE_ID, len(rows))
+    parents = np.array([one.parent for one in lists], dtype=basetypes.NODE_ID)
     values = [
         np.asarray(value, dtype=basetypes.NODE_ID).ravel()
         for row in rows.values()
         for value in row.values()
     ]
-    return np.concatenate([nodes, *values])
+    children = [one.children for one in lists]
+    return np.concatenate([nodes, parents, *values, *children])
 
 
 def edge_files(cg, make):

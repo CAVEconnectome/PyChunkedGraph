@@ -39,6 +39,7 @@
 | all cells of an edit hold one time, taken from the storage server | the lock's own time, `GraphEditOperation.execute` in `operation.py` |
 | while an edit writes, or after one died doing so, a lookup gives the last whole tree | `get_whole_roots` in `chunkedgraph.py` |
 | what an edit has stated and not written is kept in one place, and a read answers from it before it asks storage | `newest_cells` in `cache.py` |
+| a child's parent is stated with the whole list of its node's children, and written with it: thousands of supervoxels share one | `set_children` and `_Parents` in `cache.py` |
 | a read with `stored=True` leaves out what the edit stated: a check of the tree as it was must not see the new one | `newest_cells` in `cache.py` |
 | everything an edit reads of the graph is of one time, just before its own | `parent_ts`, which `operation.py` hands to every step |
 | a graph object holds one edit at a time, and a server gives each edit a copy of its own | `edit_scope` in `cache.py`, `get_edit_cg` in `app/app_utils.py` |

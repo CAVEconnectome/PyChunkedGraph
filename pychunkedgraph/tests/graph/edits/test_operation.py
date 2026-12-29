@@ -20,7 +20,7 @@ from ...helpers import SV, NoMetaGraph, build_graph
 from ...helpers import last_operation, spy, store_graph, to_label, written_cells
 from ..test_check import _two_rounds
 from ..test_repair import _flags, _named, _split, _two_objects
-from ....graph import attributes, basetypes, cache
+from ....graph import attributes, basetypes
 from ....graph import operation as operation_module
 from ....graph.cache import edit_scope, new_nodes, request_scope
 from ....graph.edits import edits, err_dump, locks
@@ -361,9 +361,9 @@ class TestNewIds:
         swap, seen = edits.swap_ids, {}
 
         def recorded(cg_, real, also):
-            seen["before"], seen["real"] = cache.written_rows(cg_), real
+            seen["before"], seen["real"] = written_cells(cg_), real
             swapped = swap(cg_, real, also)
-            seen["after"] = cache.written_rows(cg_)
+            seen["after"] = written_cells(cg_)
             return swapped
 
         monkeypatch.setattr(edits, "swap_ids", recorded)

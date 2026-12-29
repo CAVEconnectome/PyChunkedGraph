@@ -1,11 +1,14 @@
 """Tests for pychunkedgraph.graph.utils.flatgraph"""
 
+from itertools import combinations
+
 import numpy as np
 import pytest
 
 from pychunkedgraph.graph.utils.flatgraph import (
     build_gt_graph,
     components,
+    compute_filtered_paths,
     connected_components,
     remap_ids_from_graph,
     neighboring_edges,
@@ -116,6 +119,51 @@ class TestNeighboringEdges:
         assert len(add_v[0]) == 0
         assert len(add_e) == 1
         assert len(add_e[0]) == 0
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_paths_among_points_are_those_a_search_for_each_two_finds(seed):
+    """Whichever of equally long ones, over several edges between two vertices, and none
+    where the vertices left out part two points."""
+    from pychunkedgraph.graph.utils._graph_tool import GraphView, topology
+
+    rng, parted = np.random.default_rng(seed), 0
+    for _ in range(50):
+        count = int(rng.integers(12, 40))
+        line = np.column_stack([np.arange(count - 1), np.arange(1, count)])
+        pairs = np.concatenate([line, rng.integers(0, count, size=(count // 2, 2))])
+        pairs = pairs[pairs[:, 0] != pairs[:, 1]]
+        weights = rng.choice([0.1, 0.2, 0.5], size=len(pairs))
+        graph, capacity, *_ = build_gt_graph(pairs, weights, make_directed=True)
+        points, left_out = np.split(rng.permutation(count)[:8], [5])
+        kept = graph.new_vertex_property("bool", vals=~np.isin(range(count), left_out))
+        view, length = GraphView(graph, vfilt=kept), capacity.copy()
+        length.a = 1 / (length.a + np.finfo(np.float64).eps)
+        each = [
+            topology.shortest_path(view, *map(view.vertex, pair), weights=length)
+            for pair in combinations(points, 2)
+        ]
+        if not all(edges for _, edges in each):
+            with pytest.raises(AssertionError):
+                compute_filtered_paths(graph, capacity, points, left_out)
+            parted += 1
+            continue
+        vertices, edges, lengths = compute_filtered_paths(
+            graph, capacity, points, left_out
+        )
+        assert vertices == [list(map(int, one)) for one, _ in each]
+        ends = [[(int(e.source()), int(e.target())) for e in one] for _, one in each]
+        assert edges == [_edges(graph, *one) for one in ends]
+        assert lengths == [np.sum([length[e] for e in one]) for _, one in each]
+    assert 0 < parted < 50
+
+
+def test_no_path_is_told_beside_an_affinity_that_is_no_number():
+    """Though none would go over its edge."""
+    pairs = np.array([[0, 1], [1, 2], [1, 3]], dtype=np.uint64)
+    graph, capacity, *_ = build_gt_graph(pairs, [0.5, 0.5, np.nan], make_directed=True)
+    with pytest.raises(ValueError, match="not a number"):
+        compute_filtered_paths(graph, capacity, [0, 2], [])
 
 
 @pytest.mark.parametrize("values, mean", [([4, 16], 8.0), ([9], 9.0)])

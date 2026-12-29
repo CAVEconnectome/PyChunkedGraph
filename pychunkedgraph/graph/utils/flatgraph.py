@@ -1,6 +1,7 @@
 # pylint: disable=invalid-name, missing-docstring, c-extension-no-member
 
-from itertools import combinations, chain
+from functools import cache
+from itertools import chain
 
 import fastremap
 import numpy as np
@@ -81,34 +82,10 @@ def components(pairs, ids) -> list[np.ndarray]:
     return [graph_ids[one] for one in connected_components(graph)]
 
 
-def team_paths_all_to_all(graph, capacity, team_vertex_ids):
-    from ._graph_tool import topology
-
-    dprop = capacity.copy()
-    # Use inverse affinity as the distance between vertices.
-    dprop.a = 1 / (dprop.a + np.finfo(np.float64).eps)
-
-    paths_v = []
-    paths_e = []
-    path_affinities = []
-    for i1, i2 in combinations(team_vertex_ids, 2):
-        v_list, e_list = topology.shortest_path(
-            graph,
-            source=graph.vertex(i1),
-            target=graph.vertex(i2),
-            weights=dprop,
-        )
-        paths_v.append(v_list)
-        paths_e.append(e_list)
-        path_affinities.append(np.sum([dprop[e] for e in e_list]))
-
-    return paths_v, paths_e, path_affinities
-
-
 def neighboring_edges(graph, vertex_id):
     """
     Returns vertex and edge lists of a seed vertex,
-    in the same format as team_paths_all_to_all.
+    in the same format as compute_filtered_paths.
     """
     add_v = []
     add_e = []
@@ -136,36 +113,52 @@ def compute_filtered_paths(
     team_vertex_ids,
     intersect_vertices,
 ):
-    """Make a filtered GraphView that excludes intersect vertices and recompute shortest paths"""
-    from ._graph_tool import GraphView
+    """
+    The shortest path between each two of `team_vertex_ids`, in the order of the pairs,
+    that meets none of `intersect_vertices`: its vertices, its edges and its length, an
+    edge's being one over its affinity. One search from a vertex finds its paths to all
+    that follow it. Raises an `AssertionError` where two of them are not connected.
+    """
+    from ._graph_tool import GraphView, topology
 
-    intersection_filter = np.full(graph.num_vertices(), True)
-    intersection_filter[intersect_vertices] = False
-    vfilt = graph.new_vertex_property("bool", vals=intersection_filter)
-    gfilt = GraphView(graph, vfilt=vfilt)
-    paths_v, paths_e, path_affinities = team_paths_all_to_all(
-        gfilt, capacity, team_vertex_ids
-    )
+    kept = np.full(graph.num_vertices(), True)
+    kept[intersect_vertices] = False
+    view = GraphView(graph, vfilt=graph.new_vertex_property("bool", vals=kept))
+    length = capacity.copy()
+    length.a = 1 / (length.a + np.finfo(np.float64).eps)
 
-    # graph-tool will invalidate the vertex and
-    # edge properties if I don't rebase them on the main graph
-    # before tearing down the GraphView
-    new_paths_e = []
-    for pth in paths_e:
-        # An empty path means vertices are not connected, which is disallowed
-        assert len(pth) > 0
-        new_path = []
-        for e in pth:
-            new_path.append(graph.edge(int(e.source()), int(e.target())))
-        new_paths_e.append(new_path)
+    @cache
+    def step(one, other):
+        """The edge from `one` to `other`, and the least length of those between them."""
+        edges = view.get_in_edges(other, [length])
+        return graph.edge(one, other), edges[edges[:, 0] == one, 2].min()
 
-    new_paths_v = []
-    for pth in paths_v:
-        new_path = []
-        for v in pth:
-            new_path.append(graph.vertex(int(v)))
-        new_paths_v.append(new_path)
-    return new_paths_v, new_paths_e, path_affinities
+    paths_v, paths_e, lengths = [], [], []
+    # Raises for one that is among `intersect_vertices`.
+    team = [int(view.vertex(one)) for one in team_vertex_ids]
+    if len(team) > 1 and np.isnan(length.a).any():
+        raise ValueError("An affinity is not a number.")
+    for at, source in enumerate(team[:-1], 1):
+        _, before = topology.shortest_distance(
+            view, source=source, target=team[at:], weights=length, pred_map=True
+        )
+        for target in team[at:]:
+            path = _path_to(target, before.a)
+            assert len(path) > 1, "Two points are not connected."
+            steps = [step(*pair) for pair in zip(path, path[1:])]
+            paths_v.append(path)
+            paths_e.append([edge for edge, _ in steps])
+            lengths.append(np.sum([long for _, long in steps]))
+    return paths_v, paths_e, lengths
+
+
+def _path_to(target: int, before: np.ndarray) -> list[int]:
+    """The vertices to `target` from where its search began, by the one `before` each: a
+    vertex the search began at, or never came to, is before itself."""
+    path = [target]
+    while before[path[-1]] != path[-1]:
+        path.append(int(before[path[-1]]))
+    return path[::-1]
 
 
 def remove_overlapping_edges(paths_v_s, paths_e_s, paths_v_y, paths_e_y):

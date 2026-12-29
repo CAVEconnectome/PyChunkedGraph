@@ -2,14 +2,12 @@
 
 import re
 import threading
-from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 from time import sleep
 from typing import NamedTuple
 from unittest.mock import MagicMock
 
-import networkx as nx
 import numpy as np
 import pytest
 
@@ -133,8 +131,9 @@ def _root_lock(cg, **named) -> RootLock:
 
 
 def _indefinite_root_lock(cg, **named) -> IndefiniteRootLock:
-    later = {"future_root_ids_d": defaultdict(list)}
-    return IndefiniteRootLock(cg, _OPERATION, [_ROOT], **{**later, **named})
+    lock = _root_lock(cg, **named)
+    lock.locked_root_ids = [_ROOT, _LATER]
+    return IndefiniteRootLock(lock)
 
 
 class TestRootLocks:
@@ -160,8 +159,8 @@ class TestRootLocks:
         """How one is made, and the client's calls that take it and let it go."""
         client = cg.client
         if request.param == "for good":
-            unlock = client.unlock_indefinitely_locked_root
-            return _indefinite_root_lock, client.lock_roots_indefinitely, unlock
+            lock = client.lock_roots_indefinitely
+            return _indefinite_root_lock, lock, client.release_root
         return _root_lock, client.lock_roots, client.unlock_root
 
     def test_each_root_locked_is_let_go(self, cg, kind, monkeypatch):
@@ -203,27 +202,19 @@ class TestRootLocks:
             assert lock.operation_id == 42 and lock.lock_acquired
             assert lock.locked_root_ids == [_ROOT, _LATER]
 
-    def test_no_lock_for_good_where_the_other_ran_out(self, cg):
-        cg.client.renew_locks.return_value = False
-        with pytest.raises(exceptions.LockingError, match="Could not renew locks"):
-            with _indefinite_root_lock(cg):
-                raise AssertionError("it is held")
-        cg.client.lock_roots_indefinitely.assert_not_called()
-
-    def test_a_lock_for_good_finds_the_successors_it_is_not_given(
-        self, cg, monkeypatch
-    ):
-        later = nx.DiGraph([(_ROOT, np.uint64(200)), (_ROOT, np.uint64(300))])
-        monkeypatch.setattr(locks, "lineage_graph", lambda *_, **__: later)
-        with _indefinite_root_lock(cg, future_root_ids_d=None) as lock:
-            assert lock.future_root_ids_d[_ROOT].tolist() == [200, 300]
+    def test_a_lock_for_good_asks_once_that_the_other_is_still_the_newest(self, cg):
+        with _indefinite_root_lock(cg) as held:
+            ((_, asked),) = cg.client.lock_roots_indefinitely.call_args_list
+            assert asked["leased"] and asked["root_ids"] == [_ROOT, _LATER]
+        assert not len(held.lock.locked_root_ids)
+        cg.client.renew_locks.assert_not_called()
 
     def test_a_write_that_fails_keeps_its_lock_for_good(self, cg):
         """Some of its rows may be in, so no edit goes on before one finishes it."""
         with pytest.raises(ValueError, match="boom"):
             with _indefinite_root_lock(cg):
                 raise ValueError("boom")
-        cg.client.unlock_indefinitely_locked_root.assert_not_called()
+        cg.client.release_root.assert_not_called()
 
 
 #: The row locks: their kind, the row's key, its length, and three of what each locks.
