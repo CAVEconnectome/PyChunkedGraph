@@ -1,21 +1,27 @@
 """A fork that cannot be made is refused before any write, and the admin endpoint forks a
-table at the requested time."""
+table at the requested time, or as it was before its first edit."""
 
 import inspect
-from datetime import UTC, datetime
+import sys
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from flask import Flask
 from kvdbclient.fork.marker import Hop
 
+from ...app import app_utils
 from ...app.segmentation import common
 from ...app.segmentation.v1 import routes
+from ...fork import create
 from ...graph.exceptions import BadRequest, PreconditionError
 from ...graph.meta import ChunkedGraphMeta
 
 #: The fork time the stand-in fork's marker holds.
 TF = datetime(2026, 11, 25, tzinfo=UTC)
+#: A time a request can name.
+AT = "timestamp=1700000000"
 
 
 def _opened() -> SimpleNamespace:
@@ -32,12 +38,13 @@ def _handle(body, query=""):
         return common.handle_fork("source")
 
 
-def _recorded(monkeypatch) -> list[tuple[str, str, datetime]]:
-    """The calls the handler makes to `create_fork`, stubbed at that boundary."""
+def _recorded(monkeypatch) -> list[tuple[str, str, datetime, bool]]:
+    """The calls the handler makes to `create_fork`, stubbed at that boundary: the source,
+    the fork, its time and whether it is waited for."""
     calls = []
 
-    def created(*args, **_):
-        calls.append(args)
+    def created(*args, wait, **_):
+        calls.append((*args, wait))
         return _opened()
 
     monkeypatch.setattr(common, "create_fork", created)
@@ -64,21 +71,58 @@ def test_a_source_splitting_supervoxels_in_ocdbt_is_refused_writing_nothing(
 
 def test_the_endpoint_forks_at_the_requested_time(monkeypatch):
     calls = _recorded(monkeypatch)
-    _handle({"fork_id": "fork"}, "timestamp=1700000000")
-    assert calls == [("source", "fork", datetime.fromtimestamp(1700000000, UTC))]
+    _handle({"fork_id": "fork"}, AT)
+    at = datetime.fromtimestamp(1700000000, UTC)
+    assert calls == [("source", "fork", at, False)]
 
 
-def test_the_endpoint_forks_now_without_a_timestamp(monkeypatch):
+def test_the_endpoint_forks_before_the_first_edit_without_a_timestamp(
+    split_pair, fork_of, monkeypatch
+):
+    cg, ids, _ = split_pair
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
     calls = _recorded(monkeypatch)
-    before = datetime.now(UTC)
     _handle({"fork_id": "fork"})
-    assert before <= calls[0][2] <= datetime.now(UTC)
+    [(*_, at, wait)] = calls
+    first, second = fork_of(cg, "test_fork", at, wait=wait).get_roots(ids)
+    assert first == second and np.unique(cg.get_roots(ids)).size == 2
+
+
+def test_a_fork_right_after_an_ingest_has_all_of_it(joined, fork_of, monkeypatch):
+    """Its end is settled no sooner than any write's."""
+    cg, _ = joined
+    ended = datetime.now(UTC).replace(microsecond=0)
+    cg.meta.custom_data["earliest_ts"] = ended.isoformat()
+    settling = sys.modules[create.safe_time.__module__]
+    monkeypatch.setattr(settling, "SETTLE", timedelta(seconds=2))
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    calls = _recorded(monkeypatch)
+    _handle({"fork_id": "fork"})
+    [(*_, at, wait)] = calls
+    assert fork_of(cg, "test_fork", at, wait=wait).client.marker.tf == ended
+
+
+@pytest.mark.parametrize("told", [None, datetime.fromtimestamp(0, UTC).isoformat()])
+def test_a_table_that_cannot_tell_when_its_ingest_ended_needs_a_timestamp(
+    joined, monkeypatch, told
+):
+    """Its settings hold no end of it and nobody has edited it, or they hold the epoch, as
+    a migration before the first edit leaves them, whoever edited it since."""
+    cg, _ = joined
+    del cg.meta.custom_data["earliest_ts"]
+    if told is not None:
+        cg.meta.custom_data["earliest_ts"] = told
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    calls = _recorded(monkeypatch)
+    with pytest.raises(BadRequest, match="name a `timestamp`"):
+        _handle({"fork_id": "fork"})
+    assert calls == []
 
 
 def test_the_endpoint_answers_the_fork_time_and_closes_the_fork(monkeypatch):
     fork = _opened()
     monkeypatch.setattr(common, "create_fork", lambda *args, **_: fork)
-    assert _handle({"fork_id": "fork"}) == common.CreatedFork("fork", TF)
+    assert _handle({"fork_id": "fork"}, AT) == common.CreatedFork("fork", TF)
     assert fork.client.closed
 
 
@@ -97,7 +141,7 @@ def test_a_refused_fork_answers_400_with_its_reason(monkeypatch):
 
     monkeypatch.setattr(common, "create_fork", refuse)
     with pytest.raises(BadRequest, match="splits supervoxels in OCDBT") as refused:
-        _handle({"fork_id": "fork"})
+        _handle({"fork_id": "fork"}, AT)
     assert refused.value.status_code == 400
 
 
