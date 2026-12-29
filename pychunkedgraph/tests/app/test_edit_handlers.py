@@ -24,7 +24,7 @@ from ...app import app_utils, configure_app
 from ...app import common as app_common
 from ...app.segmentation import common
 from ...graph import ChunkedGraph, attributes, exceptions, waiting_edits
-from ...graph.edits import locks, unfinished
+from ...graph.edits import cutting, locks, unfinished
 from ...graph.operation import MergeOperation
 from ...graph.segmenthistory import SegmentHistory, get_all_log_entries
 from ...graph.sv_lookup import main as sv_lookup
@@ -370,6 +370,48 @@ def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch)
     assert status == 500 and told == "[500]: Could not acquire root lock"
     assert "/merge refused in " in line and "s: Could not acquire root lock | " in line
     assert line.endswith(f"user 7 | {json.dumps(apart)}")
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("route", ["split", "split_preview"])
+@pytest.mark.parametrize(
+    "affinity, said",
+    [
+        (np.inf, "Local graph somehow only contains cross chunk edges"),
+        (0.5, "Mincut failed. Try with a different set of points."),
+    ],
+)
+def test_a_split_whose_points_give_no_cut_is_one_line_of_the_log(
+    server, gen_graph, monkeypatch, route, affinity, said
+):
+    """As one refused for a lock is, its answer the same but for the trace."""
+    app, printed = server
+    where = {"a": SV(), "b": SV(x=1)}
+    cg, sv = build_graph(
+        gen_graph, n_layers=4, supervoxels=where, edges=[("a", "b", affinity)]
+    )
+    _handled(monkeypatch, cg, np.array([sv["a"], sv["b"]], dtype=np.uint64))
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    if "Mincut" in said:
+        empty = ([], False) if route == "split_preview" else []
+        cut = cutting.LocalMincutGraph
+        monkeypatch.setattr(cut, "compute_mincut", lambda self: empty)
+        said = "Mincut could not find any edges" if route == "split_preview" else said
+    handler = getattr(common, f"handle_{route}")
+    app.add_url_rule(f"/{route}", route, lambda: str(handler("test")), methods=["POST"])
+    root, size = int(cg.get_root(sv["a"])), cg.meta.graph_config.CHUNK_SIZE
+    ends = [[root, 0, 0, 0]], [[root, 2 * size[0], 0, 0]]
+    asked = json.dumps(dict(zip(("sources", "sinks"), ends)))
+    printed.seek(0)
+    printed.truncate()
+    answer = app.test_client().post(f"/{route}", data=asked)
+    assert answer.status_code == 500, answer.get_json()
+    assert "traceback" not in answer.get_json()
+    assert answer.get_json()["message"].startswith(f"[500]: {said}")
+    logged = printed.getvalue()
+    (line,) = [one for one in logged.splitlines() if "split inputs" not in one]
+    assert f"/{route} refused in " in line and f"s: {said}" in line
+    assert line.endswith(f"user 7 | {asked}")
 
 
 def test_a_record_is_printed_once(server):

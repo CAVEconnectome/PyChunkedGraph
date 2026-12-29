@@ -19,7 +19,7 @@ from ..exceptions import (
     PreconditionError,
     SupervoxelSplitRequiredError,
 )
-from ..exceptions import PostconditionError
+from ..exceptions import NoCut
 from ..types import empty_1d
 
 DEBUG_MODE = False
@@ -162,9 +162,7 @@ class LocalMincutGraph:
         time_start = time.time()
 
         if len(mapped_edges) == 0:
-            raise PostconditionError(
-                f"Local graph somehow only contains cross chunk edges"
-            )
+            raise NoCut(f"Local graph somehow only contains cross chunk edges")
 
         if len(cross_chunk_edge_mapping) > 0:
             unique_src, counts = unique(
@@ -742,7 +740,7 @@ def run_multicut(
         return PreviewCut(supervoxel_ccs, illegal_split)
 
     if len(mincut_output) == 0:
-        raise PostconditionError(f"Mincut failed. Try with a different set of points.")
+        raise NoCut(f"Mincut failed. Try with a different set of points.")
     return Cut(mincut_output)
 
 
@@ -811,5 +809,5 @@ def run_split_preview(
 
     assert isinstance(result, PreviewCut), f"unexpected preview result type: {result!r}"
     if len(result.supervoxel_ccs) == 0:
-        raise PostconditionError("Mincut could not find any edges to remove.")
+        raise NoCut("Mincut could not find any edges to remove.")
     return result.supervoxel_ccs, result.illegal_split

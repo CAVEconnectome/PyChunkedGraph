@@ -17,6 +17,10 @@ class PostconditionError(ChunkedGraphError):
     pass
 
 
+class NoCut(PostconditionError):
+    """Raised where the points of a split give no cut: nothing failed, and others can."""
+
+
 class ListedTwice(ValueError):
     """
     Raised where a reader of level 2 nodes meets a supervoxel two of them list, with every

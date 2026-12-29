@@ -481,7 +481,7 @@ def handle_split(table_id):
                 sink_coords=sink_coords,
                 mincut=mincut,
             )
-        except cg_exceptions.LockingError as e:
+        except (cg_exceptions.LockingError, cg_exceptions.NoCut) as e:
             raise cg_exceptions.InternalServerError(e)
         except cg_exceptions.PreconditionError as e:
             raise cg_exceptions.BadRequest(str(e))
@@ -1116,6 +1116,8 @@ def handle_split_preview(table_id):
         )
     except cg_exceptions.PreconditionError as e:
         raise cg_exceptions.BadRequest(str(e))
+    except cg_exceptions.NoCut as e:
+        raise cg_exceptions.InternalServerError(e)
 
     resp = {
         "supervoxel_connected_components": supervoxel_ccs,

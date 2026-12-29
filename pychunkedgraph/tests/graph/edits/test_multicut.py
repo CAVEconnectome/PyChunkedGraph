@@ -11,6 +11,7 @@ from ....graph.edits import locks
 from ....graph.edits.cutting import Cut, SvSplitRequired, run_multicut
 from ....graph.edits.dry_run import dry_run_scope
 from ....graph.edits.sv_split import profile
+from ....graph.exceptions import NoCut
 from ..test_edges_utils import _chunk_files
 
 
@@ -149,6 +150,15 @@ class TestTheRegionReadAhead:
         assert self._parted(cg, a, b) == {frozenset((int(a), int(b)))}
         ahead = cg.client.takes_turns and not splittable
         assert done == (["region", "lock"] if ahead else ["lock", "region"])
+
+    @pytest.mark.timeout(60)
+    def test_a_cut_of_no_edge_is_none(self, graph, monkeypatch):
+        cg, a, b, _ = graph
+        nothing = Cut(np.zeros((0, 2), dtype=np.uint64))
+        monkeypatch.setattr(operation, "run_multicut", lambda *_, **__: nothing)
+        with pytest.raises(NoCut, match="could not find any edges"):
+            self._parted(cg, a, b)
+        assert cg.get_root(a) == cg.get_root(b)
 
     @pytest.mark.timeout(60)
     @pytest.mark.parametrize("asked", [False, True])
