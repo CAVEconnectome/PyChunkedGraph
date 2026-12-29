@@ -54,6 +54,7 @@
   - A pair both ends lost is not put back, as nothing says whether a fault lost it or a repair took it out.
   - When no record tells what an edit that changed a pair was asked, a cut and a loss look the same, and the edit fails with no repair.
 - So a cx edge a true pair stands behind puts its two ends under one parent, in one object or in two: an old merge or split took a part of one object into another, and no one asked for it.
+  - One that only a node above level 2 still names, to a node an edit replaced and with nothing in its place, is told so too: by the pairs between what is under the two, whichever object holds them.
 - Supervoxel edges are counted from the edge files, from earlier merges, and from the edit itself.
 - A proof reads the edge files only where the two parts touch: an edge in an edge file always joins neighbouring chunks. Edges that earlier merges added can join parts far apart, so those are read for the whole part.
 - A part of any size can be proved: nothing caps how much a proof reads, so a proof that meets a very large object can take long.
@@ -63,7 +64,7 @@
 | case | what the edit meets | what repair does |
 |---|---|---|
 | a false cx edge | a cx edge to a node in another tree, to one its tree keeps under another node, to one another parent keeps, or that no active supervoxel edge backs | replaces each node the finding names; their new cx edges stand on true pairs alone |
-| a stale partner nothing replaces | a cx edge to a node an edit replaced, with no successor, and no supervoxel edge joins the two | the same, once proved |
+| a stale partner nothing replaces | a cx edge to a node an edit replaced, and no child of its node leads to what took that one's place | where true pairs join the two sides, the level 2 nodes over their ends are found apart, and come under one parent; where none does, once proved, the same as a false one |
 | a false cx edge the far side does not hold | the edit makes the node at the edge's far end anew, and that node is given an edge none of its own children holds | replaces the lowest node the edge stands on: at level 2 once no supervoxel edge of its leads there, above once no true pair joins the two sides |
 | a false cx edge between two nodes the edit keeps | the two are children of one node the repair made, and nothing else joins them | the same: each comes out under a parent of its own |
 | a stale level 2 node | a tree still lists a level 2 node an edit replaced, beside those now over its supervoxels; a split between points works its cut out past it | drops it, with any node above it left with no child, when live trees hold all its supervoxels under other nodes; else replaces it over those no live tree holds |
@@ -88,7 +89,7 @@
 ### What is never repaired
 | case | why |
 |---|---|
-| a stale partner a supervoxel edge still joins, or one a read cannot settle | the edge may be real, and nothing stored says it is false |
+| a stale partner nothing replaces, where a read of the pairs behind it settles nothing, or an end of any of them lies in no live object | the edge may be real, and nothing stored says to what all of it leads |
 | a parent whose children's groups a supervoxel edge joins | the groups may belong together |
 | a child two live parents list while its own parent cell holds a node under no live root | nothing stored says which live tree holds it |
 | a repair that would leave a root with no child | nothing stored says the object ends |
@@ -140,7 +141,7 @@
 | the damaged nodes, `_damaged`; their corrections of storage, `_correct`; the retry's rebuild, `repair_edit` | `rebuild.py` |
 | where the trees' own rows say a parent is wrong, `rejoined`, and which replaced level 2 nodes to drop, `held_elsewhere` | `rejoin.py` |
 | the root flag, the log texts | `state.py` |
-| the proof `_unjoined` and `_apart`, and `backed`, whether a true pair stands behind a cx edge, the false-edge test `unbacked` and the supervoxel edges it counts, `Evidence`, the edit's `unresolved` for stale resolution, `unresolved_damage`, and `refuse_left_out` | `proof.py` |
+| the proof `_unjoined` and `_apart`, `joining`, every true pair behind a cx edge, and `backed`, whether one stands behind it, the false-edge test `unbacked` and the supervoxel edges it counts, `Evidence`, the edit's `unresolved` for stale resolution, `unresolved_damage`, and `refuse_left_out` | `proof.py` |
 | the resolution of stale cx edges | `../../edges/stale.py` |
 | the layer test `active_pairs` | `../../edges/utils.py` |
 | the rebuild's grouping, its layer 2 pass's `_refuse_unbacked`, `_checked`, `CreateParentNodes.facts`, and what a repair has of the rebuild: `held`, `dropped`, the kept children `_left_children` brings in, the roots each new one replaces, `_formers`, and `_repaired_lineage`; a split's check of the cx edges it would drop, `_refuse_dropped` | `../edits.py` |
@@ -191,6 +192,7 @@
   - `run`'s layer 2 pass tests a new level 2 ID's current cx edges itself, by `unbacked`, before any parent lifts them: `_refuse_unbacked` fails the run on a partner no active supervoxel edge leads to.
   - A split's new level 2 IDs hold only what its active pairs give them, so its level 2 step asks the same of the old ones, before it makes a node: `_refuse_dropped` fails the run on a cx edge the split would leave out with none of its pairs cut, a stale partner's read as one to each node now in its place.
     - Such a one is false, or a wrong parent over one of its ends makes its pairs read inactive; left out in silence, it would leave in two an object the split did not cut there.
+  - Each step of a stale resolution tells all it finds nothing to replace in one call, and `unresolved_damage` raises them as one failure: a repair that learned of one a round would run out of rounds where many nodes name one replaced node.
   - Stale resolution tells the nodes of its object a stale partner stood for whose supervoxel edge reads inactive, `Unresolved.APART`: `unresolved_damage` fails the run on them as `PARTNER_APART`, which else would go without a word.
     - `_left_apart` says which those are: the level 2 node over the far end at that partner's own time held the node back, and one of the two words was a level 2 node. One above level 2 also lies over nodes that only touch, and two such words can meet over a pair that never was an edge.
   - Where an edit made a level 2 node anew while a true pair read inactive, neither end holds the edge but the node across, by the node replaced. So a split's level 2 step, and a repair's, ask it of the nodes across each inactive pair of the nodes they make anew: `refuse_left_out` fails the run on what `left_out` finds.
@@ -279,6 +281,8 @@
 - The one proof: no supervoxel edge joins a supervoxel under one side to one under the other.
 - The proofs run in `sort_findings`, before any lock or build, on the findings whose kind needs one:
   - `NO_REPLACEMENT` and `NO_CHILD_EDGE` are sure once `_unjoined` proves false the edge to every partner the finding reports;
+    - before the sort `Asked.by_pairs` takes out of such a finding each partner some pair joins its node to, `joining` giving all of them: the level 2 nodes now over a pair's ends are found `PARTNER_APART` in its place, and are read as each other's cx partners from then on.
+    - it is asked of the runs' findings before the first judging, so the trees at both ends are read, and of each the judging meets.
   - `GROUP_APART` is sure once the parent's children make two groups at least by their cx edges, and `_apart` holds for each group against the rest.
     - `_but_parted` takes out, before the sort, a parent whose children `rejoined` puts in one group, a child left holding nothing, or nothing but what `held_elsewhere` drops, in none, and one `rejoined` empties, when the node that takes its children has them in one group: what parts them, a `PARTNER_APART`, a `LISTED_TWICE` or a `STALE_NODE`, is a finding of its own.
 - `lone_holders` finds the cause of a `CROSS_EDGES_NOT_LIFTED`, a cx edge a new node holds and no child of it does. An edit lifts a kept node's cx edges into its new parent and gives each edge back to the node across; where that one is new too, its own children say the edge is false.
@@ -392,9 +396,9 @@
 ### What does each finding kind mean
 | kind | raised by | repaired |
 |---|---|---|
-| `NO_REPLACEMENT` | the stale resolution above level 2, in the edit and in `judge_stored` | when sure: once `_unjoined` proves every partner it reports unjoined |
+| `NO_REPLACEMENT` | the stale resolution above level 2, in the edit and in `judge_stored` | when sure: once `_unjoined` proves every partner it reports unjoined; a partner some pair joins is told as `PARTNER_APART` |
 | `NO_SUPERVOXEL_EDGE` | the level 2 stale resolution, in the edit and in `judge_stored`; `_refuse_unbacked` on the new level 2 IDs; `_refuse_dropped` on a split's old ones; `no_supervoxel_edge` on the level 2 nodes with a cx edge cell in the write set; `lone_holders` | sure as read |
-| `NO_CHILD_EDGE` | the stale resolution from a node's children; `lone_holders` | when sure: once `_unjoined` proves every partner it reports unjoined |
+| `NO_CHILD_EDGE` | the stale resolution from a node's children; `lone_holders` | as `NO_REPLACEMENT` |
 | `KEPT_PARTNER`, `KEPT_SIBLING` | the grouping | sure as read |
 | `STALE_NODE` | `judge_stored`, on path and frontier nodes at level 2; a stale one above leads the path down to it | sure as read |
 | `FAILED_CHECK` | `_checked`, when `check_new_nodes` fails | never |

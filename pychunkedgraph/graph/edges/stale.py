@@ -39,11 +39,19 @@ class Unresolved(Enum):
     APART = "a supervoxel edge of one object that lay under it is not active"
 
 
-#: What a caller does with the stale cx partners `lost` of `node` at `layer` that nothing
-#: replaces, for `why`; at level 2, `unpaired` holds those no supervoxel pair lay under.
-#: For `APART`, `lost` holds the level 2 nodes, of `node`'s object, at the far ends of the
-#: edges not active.
-UnresolvedFn = Callable[[int, int, Unresolved, np.ndarray, np.ndarray], None]
+class Unreplaced(NamedTuple):
+    """The stale cx partners `lost` of `node` at `layer` that nothing replaces, for `why`.
+    For `APART`, `lost` holds the level 2 nodes, of `node`'s object, at the far ends of the
+    edges not active."""
+
+    node: int
+    layer: int
+    why: Unresolved
+    lost: np.ndarray
+
+
+#: What a caller does with all that one step of a resolution found nothing to replace.
+UnresolvedFn = Callable[[list[Unreplaced]], None]
 
 # Set by the upgrade alone, for one worker's task: each parent a node ever had, by time
 # stamp, and a node's children. Every reader below goes through them when they are set.
@@ -626,20 +634,18 @@ def _far_parents(
     pairs: np.ndarray,
     stale_partners: np.ndarray,
     parent_ts,
-) -> tuple[_Behind, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[_Behind, np.ndarray, np.ndarray]:
     """
     The supervoxel `pairs` that lay under one of `stale_partners` and whose edge is active,
     each with its far end's parent as of `parent_ts`: both ends shared a node one layer
     above the pair's cx edge layer in storage at `parent_ts`. With them, those of
-    `stale_partners` that no active edge lay under, among those the ones no pair lay under
-    at all, and the far ends' parents of the edges `_left_apart` finds.
+    `stale_partners` that no active edge lay under, and the far ends' parents of the edges
+    `_left_apart` finds.
     The cell form: `ChunkedGraph.get_cross_chunk_edges`.
     """
     # For each pair, every stale cx partner its far end lay under.
     under = on_chain(cg, pairs[:, 1], stale_partners, replaced=True)
     paired = under.any(axis=1)
-    # A cx partner no pair lay under stands for no edge of the node, active or not.
-    unpaired = stale_partners[~under.any(axis=0)]
     pairs, under = pairs[paired], under[paired]
     apart = types.empty_1d
     if len(pairs):
@@ -652,7 +658,7 @@ def _far_parents(
     lost = stale_partners[~under.any(axis=0)]
     ends, places = unique(pairs[:, 1], return_inverse=True)
     far = _parents(cg, ends, parent_ts)[places]
-    return _Behind(pairs[:, 0], far, under), lost, unpaired, apart
+    return _Behind(pairs[:, 0], far, under), lost, apart
 
 
 def _level2_replacements(
@@ -694,16 +700,16 @@ def _level2_replacements(
             ]
 
     pairs = _supervoxel_pairs(cg, unsettled, stored, parent_ts, old_ids)
-    behind = {}
+    behind, unreplaced = {}, []
     for (node, layer), stale_partners in unsettled.items():
         if stale_partners.size:
-            behind[(node, layer)], lost, unpaired, apart = _far_parents(
+            behind[(node, layer)], lost, apart = _far_parents(
                 cg, pairs[(node, layer)], stale_partners, parent_ts
             )
-            if lost.size:
-                unresolved(node, layer, Unresolved.NO_SUPERVOXEL_EDGE, lost, unpaired)
-            if apart.size:
-                unresolved(node, layer, Unresolved.APART, apart, types.empty_1d)
+            whys = (Unresolved.NO_SUPERVOXEL_EDGE, lost), (Unresolved.APART, apart)
+            unreplaced += [Unreplaced(node, layer, *one) for one in whys if one[1].size]
+    if unreplaced:
+        unresolved(unreplaced)
     # The pairs stored with a node are those it was joined by: each far node is one's.
     joined = {key for key in behind if stored.get(key[0], {}).get(key[1]) is not None}
     for key in joined:
@@ -873,7 +879,7 @@ def _upper_replacements(
             )
     # Every cell's replacements from below lifted to its node's layer in one climb.
     lifted = _each_lifted(cg, lowers, [key[1] for key in keys], parent_ts)
-    replaced, was_stale, names_now = {}, {}, {}
+    replaced, was_stale, names_now, unreplaced = {}, {}, {}, []
     for (node, node_layer, layer), lower in zip(keys, lifted):
         layer_partners = held[node][layer]
         stale_partners = layer_partners[isin(layer_partners, stale)]
@@ -883,7 +889,7 @@ def _upper_replacements(
             # Where no child records an edge at all, nothing replaces a cx partner.
             if stale_partners.size:
                 why = Unresolved.NO_CHILD_EDGE
-                unresolved(node, layer, why, stale_partners, types.empty_1d)
+                unreplaced.append(Unreplaced(node, layer, why, stale_partners))
         partners = np.concatenate([*found[(node, layer)], lower])
         replaced[(node, layer)] = _unheld(
             cg, unique(partners), current[(node, layer)], node_layer, parent_ts
@@ -896,7 +902,10 @@ def _upper_replacements(
     # One that has such a node is taken as replaced; the cx edges say which piece has it.
     for (node, layer), lost in _lost_names(cg, was_stale, names_now, parent_ts).items():
         if lost.size:
-            unresolved(node, layer, Unresolved.NO_REPLACEMENT, lost, types.empty_1d)
+            why = Unresolved.NO_REPLACEMENT
+            unreplaced.append(Unreplaced(node, layer, why, lost))
+    if unreplaced:
+        unresolved(unreplaced)
     return replaced
 
 

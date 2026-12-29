@@ -184,8 +184,9 @@ def judge_involved(cg, roots: np.ndarray, parent_ts, met: Met) -> Scope:
     needs only the path and its children is judged first, since each finding can lengthen
     the path, then the trees, and the stale cx partners last.
     """
-    first, asked = list(met.findings), met.asked
-    seeds = [met.seeds, nodes_of(first)]
+    asked = met.asked
+    first = asked.by_pairs(met.findings)
+    seeds = [met.seeds, nodes_of(met.findings), nodes_of(first)]
     if met.last is not None:
         seeds, roots = [*seeds, met.last.seeds], met.last.roots
     reach = _Reach(cg, roots, np.concatenate(seeds), parent_ts)

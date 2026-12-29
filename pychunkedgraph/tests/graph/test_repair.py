@@ -834,6 +834,21 @@ def test_the_far_ends_under_the_other_side_are_those_of_the_whole_side(
     assert under[0] == under[1] == {int(sv["c"])}
 
 
+@pytest.mark.timeout(60)
+def test_what_joins_two_nodes_is_not_told_where_a_read_cannot(gen_graph, monkeypatch):
+    """As where two level 2 nodes list one supervoxel: that is not the same as none."""
+    cg, sv = _two_objects(gen_graph)
+    (v,), (w,), (m,) = _level2(cg, sv["v"], sv["w"], sv["m"])
+    assert proof.joining(cg, v, w, None).tolist() == [[sv["v"], sv["w"]]]
+    assert proof.joining(cg, v, m, None).tolist() == []
+
+    def unread(*_):
+        raise ListedTwice(np.array([v, w], dtype=np.uint64))
+
+    monkeypatch.setattr(proof, "_edge_pairs", unread)
+    assert proof.joining(cg, v, w, None) is None
+
+
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("joined", [True, False])
 def test_a_proof_stops_at_its_first_batch_with_a_joining_edge(

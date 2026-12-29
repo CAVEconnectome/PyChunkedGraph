@@ -16,6 +16,7 @@ from .test_repair import _assert_one_parent_each, _runs
 from .test_repair import applied, dumps  # pylint: disable=unused-import
 from ...graph import attributes
 from ...graph.edges import Edges
+from ...graph.edits.repair import check
 
 _CX = attributes.Connectivity.CrossChunkEdge
 
@@ -107,6 +108,157 @@ def test_a_split_keeps_an_edge_only_the_node_across_holds(
     assert partners(cg, a, layer) == [b] and a in partners(cg, b, layer)
     assert _under_one(cg, sv["a"], sv["b"], layer)
     _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+def test_a_lost_edge_two_objects_share_makes_them_one_again(gen_graph, applied):
+    """
+    A fault parted one object at the pair `a`, `b`, which no edit was asked to cut: it cut
+    `a`'s level 2 node in two and left the pair out, and the nodes over `b` hold those
+    before. Nothing takes the place of the upper one, but the pair says that the two
+    belong together. An edit led there, as `a`'s root lists the node over `b`, joins them:
+
+        x=2       x=3                x=4     x=5
+        c1━c ──── a  ┄┄┄ left out ┄┄ b ───── d
+           └───── a1
+    """
+    supervoxels = {"c": SV(x=2), "c1": SV(x=2, seg=1), "b": SV(x=4), "d": SV(x=5)}
+    pairs = [("c", "c1"), ("c", "a"), ("c", "a1"), ("a", "a1"), ("a", "b"), ("b", "d")]
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=5,
+        supervoxels=supervoxels | {"a": SV(x=3), "a1": SV(x=3, seg=1)},
+        edges=[(*pair, 0.5) for pair in pairs],
+    )
+    before = [cg.get_parent(sv["a"]), above(cg, sv["a"])]
+    assert cg.get_chunk_layers(before).tolist() == [2, 3]
+    asked, unsaid = [sv["a"], sv["a1"]], [sv["a"], sv["b"]]
+    cut = cg.remove_edges("user", atomic_edges=[asked, unsaid], mincut=False)
+    write_cell(cg, cut.operation_id, attributes.OperationLogs.RemovedEdge, edges(asked))
+    over_b = above(cg, sv["b"])
+    for node, one in zip([cg.get_parent(sv["b"]), over_b], before):
+        write_cell(cg, node, _CX[4], edges([node, one]))
+    root = cg.get_root(sv["a"])
+    listed = np.append(cg.get_children(root), over_b).astype(np.uint64)
+    write_cell(cg, root, attributes.Hierarchy.Child, listed)
+    assert _objects(cg, sv) == [{"a", "a1", "c", "c1"}, {"b", "d"}]
+    del applied[:]
+    cg.remove_edges("user", atomic_edges=[(sv["c"], sv["c1"])], mincut=False)
+    assert _runs(applied)[0] == "strict" and set(_runs(applied)[1:]) == {"retry"}
+    assert _objects(cg, sv) == [{"a", "a1", "b", "c", "d"}, {"c1"}]
+    _assert_one_parent_each(cg, sv.values())
+
+
+def _told_above(gen_graph, held: str, beside: bool, two=False) -> SimpleNamespace:
+    """
+    A fault parted one object at the pair `a`, `b`, which no edit was asked to cut. The
+    layer 3 node over `b` still names the one that was over `a`, and none of its children
+    leads there; the level 2 nodes at the pair's ends in `held` hold the edge yet. With
+    `beside`, another child of that node has an edge at the pair's layer, to `a2`. With
+    `two`, the fault parted `b` from `a3` of the chunk of `a` too, an object of its own
+    since, and `a3`'s node holds that edge yet:
+
+        x=2     x=3            x=4     x=5     x=6
+        c ───── a ┄ left out ┄ b ───── d ───── e━e1
+        └────── a1             │
+                a2 ─────────── b2
+    """
+    supervoxels = {
+        "c": SV(x=2),
+        "a": SV(x=3),
+        "a1": SV(x=3, seg=1),
+        "b": SV(x=4),
+        "d": SV(x=5),
+        "e": SV(x=6),
+        "e1": SV(x=6, seg=1),
+    }
+    pairs = [("c", "a"), ("c", "a1"), ("a", "a1"), ("a", "b"), ("b", "d")]
+    pairs += [("d", "e"), ("e", "e1")]
+    if beside:
+        supervoxels |= {"a2": SV(x=3, y=1), "b2": SV(x=4, y=1)}
+        pairs += [("a2", "b2"), ("b2", "b")]
+    if two:
+        supervoxels["a3"] = SV(x=3, seg=2)
+        pairs += [("a", "a3"), ("a3", "b")]
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=5,
+        supervoxels=supervoxels,
+        edges=[(*pair, 0.5) for pair in pairs],
+    )
+    was_over_a = above(cg, sv["a"])
+    asked, unsaid = [[sv["a"], sv["a1"]]], [[sv["a"], sv["b"]]]
+    if two:
+        asked, unsaid = [*asked, [sv["a"], sv["a3"]]], [*unsaid, [sv["a3"], sv["b"]]]
+    cut = cg.remove_edges("user", atomic_edges=[*asked, *unsaid], mincut=False)
+    said = edges(*asked)
+    write_cell(cg, cut.operation_id, attributes.OperationLogs.RemovedEdge, said)
+    a, b, over_b = cg.get_parent(sv["a"]), cg.get_parent(sv["b"]), above(cg, sv["b"])
+    for name, node, other in (("a", a, b), ("b", b, a)):
+        if name in held:
+            write_cell(cg, node, _CX[4], edges([node, other]))
+    if two:
+        a3 = cg.get_parent(sv["a3"])
+        write_cell(cg, a3, _CX[4], edges([a3, b]))
+    names = [*partners(cg, over_b, 4), was_over_a]
+    write_cell(cg, over_b, _CX[4], edges(*[[over_b, one] for one in names]))
+    near, apart = {"a", "a1", "c"}, {frozenset({"a3"})} if two else set()
+    assert _sets(cg, sv) == {frozenset(near), frozenset(sv) - near - {"a3"}} | apart
+    return SimpleNamespace(cg=cg, sv=sv)
+
+
+def _sets(cg, sv: dict[str, np.uint64]) -> set[frozenset[str]]:
+    """The names of each object's supervoxels, in no order."""
+    return set(map(frozenset, _objects(cg, sv)))
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("beside", [False, True])
+@pytest.mark.parametrize("held", ["a", "b", "ab", ""])
+def test_a_name_no_child_leads_to_is_told_by_the_pairs(
+    gen_graph, applied, held, beside
+):
+    """
+    An edit across the object from the lost edge meets the name alone. Where a level 2
+    node at either end of the pair holds the edge, in the edit's own object or in the
+    other, the two are one again and both ends hold it; where none does, no pair stands
+    behind the name, and it is dropped.
+    """
+    graph = _told_above(gen_graph, held, beside)
+    cg, sv = graph.cg, graph.sv
+    del applied[:]
+    cg.remove_edges("user", atomic_edges=[(sv["e"], sv["e1"])], mincut=False)
+    assert _runs(applied)[0] == "strict" and set(_runs(applied)[1:]) == {"retry"}
+    near, rest = frozenset({"a", "a1", "c"}), frozenset(sv) - {"e1"}
+    left = {rest} if held else {near, rest - near}
+    assert _sets(cg, sv) == left | {frozenset({"e1"})}
+    if held:
+        a, b = cg.get_parent(sv["a"]), cg.get_parent(sv["b"])
+        assert partners(cg, a, 4) == [b] and a in partners(cg, b, 4)
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("why", ["unread", "in no live object", "one of two in none"])
+def test_a_name_nothing_can_settle_ends_the_edit(gen_graph, monkeypatch, why):
+    """
+    A pair stands behind the name, but a read of it fails, as on a supervoxel two nodes
+    list, or no live object holds its far end, whose root an edit replaced; or two pairs
+    do, and one of the far ends is in none. The edit is refused, and the objects stay as
+    they were.
+    """
+    two = why == "one of two in none"
+    graph = _told_above(gen_graph, "a", True, two)
+    cg, sv = graph.cg, graph.sv
+    if why == "unread":
+        monkeypatch.setattr(check, "joining", lambda *_: None)
+    else:
+        root, other = cg.get_root(sv["a3" if two else "a"]), cg.get_root(sv["b"])
+        write_cell(cg, root, attributes.Hierarchy.NewParent, np.array([other]))
+    before = _objects(cg, sv)
+    with pytest.raises(RuntimeError, match="could not prove sure"):
+        cg.remove_edges("user", atomic_edges=[(sv["e"], sv["e1"])], mincut=False)
+    assert _objects(cg, sv) == before
 
 
 @pytest.mark.timeout(180)
