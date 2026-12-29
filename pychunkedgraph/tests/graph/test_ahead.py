@@ -10,10 +10,12 @@ import numpy as np
 import pytest
 from kvdbclient import overlap
 
-from ..helpers import SV, above, build_graph, spy
+from ..helpers import SV, above, build_graph, partners, spy
 from ...graph import cache, types
+from ...graph.edges import Edges
 from ...graph.edits import edits
 from ...graph.edits.repair import check, gate, proof
+from ...graph.edits.repair.records import Damage, Finding
 from .test_check import _interior, _listed, _path, _skipping
 from .test_repair import _named, _split, _two_objects
 
@@ -32,9 +34,11 @@ def both(monkeypatch) -> list[bool]:
         took.append(takes(self, ahead))
         return took[-1]
 
-    def compared(cg, roots, path, time_stamp, writes, *, ahead=None):
-        alone = read_tree(cg, roots, path, time_stamp, writes)
-        tree = read_tree(cg, roots, path, time_stamp, writes, ahead=ahead)
+    def compared(cg, roots, path, time_stamp, writes, *, ahead=None, judged=None):
+        alone = read_tree(cg, roots, path, time_stamp, writes, judged=judged)
+        tree = read_tree(
+            cg, roots, path, time_stamp, writes, ahead=ahead, judged=judged
+        )
         for one in fields(check.Tree):
             left, right = getattr(tree, one.name), getattr(alone, one.name)
             assert left.dtype == right.dtype and np.array_equal(left, right), one.name
@@ -49,6 +53,40 @@ def _merge(cg, one: int, other: int):
     return cg.add_edges("user", [one, other], affinities=[0.3])
 
 
+def _far_named(gen_graph):
+    """
+    One object in a seven layer graph, and `w`, another. Double lines are faces of layer
+    6 chunks; each supervoxel along the top is joined to the next, `14` to `m` too:
+
+               x=14   x=15 ║ x=16   x=17  ...  x=24
+        y=15    14 ─── 15 ═╬═ 16 ─── 17 ─ ... ─ 24
+              ═════════════╬══════
+        y=16    m      w   ║
+
+    The layer 3 node over `14` and `15`, a child of the layer 6 one, holds that over `16`
+    and `17`, three levels below its own.
+    """
+    row = [str(x) for x in range(14, 25)]
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=7,
+        supervoxels={
+            **{name: SV(x=int(name), y=15) for name in row},
+            "m": SV(x=14, y=16),
+            "w": SV(x=15, y=16),
+        },
+        edges=[("14", "m", 0.5), *((*two, 0.5) for two in zip(row, row[1:]))],
+    )
+    holder, far, root = above(cg, sv["15"]), above(cg, sv["16"]), cg.get_root(sv["m"])
+    assert far in partners(cg, holder, 6)
+    for node, layers in ((holder, [3, 6]), (far, [3, 4, 5, 6])):
+        over = [node]
+        while cg.get_parent(over[-1]) != root:
+            over.append(cg.get_parent(over[-1]))
+        assert [cg.get_chunk_layer(one) for one in over] == layers
+    return cg, sv
+
+
 #: A graph, and the edit made on it: its two supervoxels, cut apart or joined.
 _EDITS = {
     "a split beside other branches": (_two_objects, _split, ("m", "m1")),
@@ -58,6 +96,7 @@ _EDITS = {
     "a split leaving a far part alone": (_interior, _split, ("a2", "a1")),
     "a split at the top": (_interior, _split, ("a", "b")),
     "a merge into a far part": (_interior, _merge, ("a", "w")),
+    "a merge beside a far name": (_far_named, _merge, ("m", "w")),
 }
 
 
@@ -84,7 +123,7 @@ def test_a_node_a_second_branch_lists_is_met_as_one_walk_meets_it(
         _listed(cg, above(cg, sv["r"]), cg.get_parent(sv["t"]))
     path = _path(cg, sv["r"])
     listed = cg.get_children(path[cg.get_chunk_layers(path) > 2], flatten=True)
-    walk = check.walk_ahead(cg, np.setdiff1d(listed, path), None)
+    walk = check.walk_ahead(cg, np.setdiff1d(listed, path), None, None)
     root = [cg.get_root(sv["r"])]
     gate.read_tree(cg, root, path, None, None, ahead=walk)
     assert both == [not twice]
@@ -119,6 +158,33 @@ def test_the_gate_works_out_no_evidence_of_its_own(gen_graph, monkeypatch, name)
     assert during and all(after == waited for waited, after in during)
     nodes = np.concatenate(asked)
     assert np.unique(nodes).size == nodes.size, "a node's evidence worked out twice"
+
+
+@pytest.mark.timeout(180)
+def test_a_merge_s_gate_climbs_to_what_storage_names_beside_the_build(
+    gen_graph, monkeypatch
+):
+    """However deep under a node the merge keeps: a climb after the build is a wait."""
+    cg, sv = _far_named(gen_graph)
+    far, climbed, during = int(above(cg, sv["16"])), [], []
+    spy(
+        monkeypatch,
+        check,
+        "get_ancestors",
+        lambda _, nodes, *__: climbed.append(nodes.tolist()),
+    )
+    real = gate.check_edit
+
+    def checked(*args):
+        for begun in list(overlap.begun()):
+            begun.result()
+        waited = len(climbed)
+        real(*args)
+        during.append((waited, len(climbed)))
+
+    monkeypatch.setattr(gate, "check_edit", checked)
+    _merge(cg, sv["m"], sv["w"])
+    assert climbed == [[far]] and during == [(1, 1)]
 
 
 class TestEvidence:
@@ -172,6 +238,54 @@ class TestEvidence:
             with pytest.raises(ValueError, match="conflicting parents"):
                 evidence.of(np.array([one, other], dtype=np.uint64))
 
+    @pytest.fixture
+    def facing(self, gen_graph, monkeypatch):
+        """
+        `a`'s level 2 node, at x 3 of a five layer graph, and the layer 3 node over `f`
+        and `g`, at x 4 and 5: `a`-`f` joins them at layer 4. Before it, `a`'s chunk holds
+        an edge to each of `b` to `e`, beside `f`, which joins nothing. With the graph,
+        the two nodes and how many pairs each climb was asked for.
+        """
+        names = "bcdefh"
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=5,
+            supervoxels={
+                "a": SV(x=3),
+                **{name: SV(x=4, seg=at) for at, name in enumerate(names)},
+                "g": SV(x=5),
+            },
+            edges=[("a", "f", 0.5), ("f", "g", 0.5), ("a", "h", 0.5), ("f", "h", 0.5)],
+        )
+        apart = [sv[name] for name in "bcde"]
+        cg.mock_edges = Edges([sv["a"]] * len(apart), apart) + cg.mock_edges
+        climbed = []
+        spy(
+            monkeypatch,
+            proof,
+            "active_pairs",
+            lambda _, pairs, *__, **___: climbed.append(len(pairs)),
+        )
+        return cg, int(cg.get_parent(sv["a"])), int(above(cg, sv["f"])), climbed
+
+    def test_one_edge_proves_a_cross_edge(self, facing):
+        """Two join `a`'s node and the one over `f` and `h`, which lists both far ends."""
+        cg, node, over, climbed = facing
+        (low,) = [one for one in cg.get_children(over) if cg.get_children(one).size > 1]
+        evidence = proof.Evidence(cg, None, types.empty_2d)
+        assert proof.unbacked(cg, [node], [4], [low], evidence) == []
+        assert climbed == [1]
+
+    def test_every_edge_is_asked_where_the_first_ones_prove_nothing(self, facing):
+        """The first `_FIRST_EDGES` with a far end in the partner's chunk join nothing."""
+        cg, node, over, climbed = facing
+        evidence = proof.Evidence(cg, None, types.empty_2d)
+        assert proof.unbacked(cg, [node], [4], [over], evidence) == []
+        assert climbed == [proof._FIRST_EDGES, 6]
+        apart = int(cg.get_parent(cg.mock_edges.node_ids2[0]))
+        found = proof.unbacked(cg, [node], [4], [apart], evidence)
+        assert found == [Finding(Damage.NO_SUPERVOXEL_EDGE, 4, [node, apart])]
+
 
 class _Broken(Exception):
     """A failure of the edit's own, not damage."""
@@ -215,9 +329,9 @@ def test_a_walk_ahead_that_fails_leaves_the_gate_its_own(gen_graph, monkeypatch,
     _named(cg, cg.get_parent(sv["r"]), 3, cg.get_parent(sv["w"]))
     read, trees = gate.read_tree, []
 
-    def noted(*args, ahead=None):
+    def noted(*args, ahead=None, judged=None):
         assert ahead is None
-        trees.append(read(*args))
+        trees.append(read(*args, judged=judged))
         return trees[-1]
 
     def broken(*_, **__):

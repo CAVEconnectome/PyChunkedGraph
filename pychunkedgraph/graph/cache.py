@@ -519,7 +519,7 @@ def swap_ids(
 
 
 def newest_cells(
-    cg, node_ids, columns, *, time_stamp=None, stored=False, keep=True, lowest=CROSS
+    cg, node_ids, columns, *, time_stamp=None, stored=False, lowest=CROSS
 ) -> NewestCells:
     """
     The newest cell at `time_stamp` of each of `columns`, of `Parent`, `Child` and the
@@ -530,8 +530,7 @@ def newest_cells(
     `time_stamp`: its last write, else storage's value it was told; else a node a repair
     corrected, with the correction, when it holds at `time_stamp`; a node it created and
     stated nothing of holds no cell; storage is asked once, for the others. With
-    `stored=True` the edit answers corrections alone. `keep` is the client's read
-    cache's. The arrays are read-only.
+    `stored=True` the edit answers corrections alone. The arrays are read-only.
     """
     node_ids = np.asarray(node_ids, dtype=basetypes.NODE_ID)
     numbered = {}
@@ -541,12 +540,14 @@ def newest_cells(
             numbered.update((_CROSS_EDGES[layer], layer) for layer in layers)
         else:
             numbered[column] = _NUMBERS[column]
-    edit, told = vars(cg).get(_ATTR), []
+    how = numbered, time_stamp, time_stamp is not None
+    edit, nodes, told = vars(cg).get(_ATTR), node_ids.tolist(), []
+    if nodes and numbered and (edit is None or not edit.knows_any(nodes, stored)):
+        return cg.client.read_newest(node_ids, *how)
     # Whether storage is asked of a node's place for a column, by its number.
     asked = np.zeros((node_ids.size, len(_NUMBERS)), dtype=bool)
     asked[:, [_NUMBERS[column] for column in columns]] = True
     if edit is not None:
-        nodes = node_ids.tolist()
         every = set(nodes)
         for column in columns:
             cells, places = edit.cells(column, nodes, every, stored, time_stamp)
@@ -554,8 +555,7 @@ def newest_cells(
             asked[places, _NUMBERS[column]] = False
     parts, places = [NewestCells.laid(told)], np.flatnonzero(asked.any(axis=1))
     if places.size and numbered:
-        ask = (node_ids[places], numbered, time_stamp, time_stamp is not None, keep)
-        found = cg.client.read_newest(*ask).placed(places)
+        found = cg.client.read_newest(node_ids[places], *how).placed(places)
         wanted = asked[found.row, np.minimum(found.column, CROSS)]
         parts.append(found if wanted.all() else found.picked(wanted))
     return NewestCells.joined(parts)

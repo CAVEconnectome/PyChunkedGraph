@@ -219,6 +219,20 @@ class TestRead:
             assert cg.parents(ids(5, 6)) == {5: 50}
         assert cg.asked == [[5, 6]]
 
+    @pytest.mark.parametrize("stated", [False, True])
+    def test_what_the_edit_states_is_told_though_storage_is_asked_nothing(self, stated):
+        """No layer at or above the lowest asked: storage has none, the edit may."""
+        cg = _Graph(cross_edges={8: {2: edges((8, 9))}})
+        with edit_scope(cg):
+            if stated:
+                set_cross_edges(cg, 8, {2: edges((8, 60))}, time_stamp=T1)
+            found = cg.cross_edges(ids(8), lowest=6)
+        told = {8: {2: [[8, 60]]}} if stated else {}
+        assert {
+            n: {k: v.tolist() for k, v in d.items()} for n, d in found.items()
+        } == told
+        assert cg.asked == []
+
     def test_several_columns_are_laid_by_node_each_from_its_own_source(self):
         """A node's column answered by the edit and by storage, or by neither; a cell out
         of its node's place; a node asked twice answered once; a layer below the lowest
