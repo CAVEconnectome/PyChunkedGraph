@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from collections import defaultdict
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from pychunkedgraph.graph import (
     attributes,
@@ -35,7 +36,7 @@ def get_latest_root_id(cg, root_id: basetypes.NODE_ID.type) -> np.ndarray:
             id_working_set.extend(node[0].value)
         else:
             latest_root_ids.append(next_id)
-    return np.unique(latest_root_ids)
+    return unique(latest_root_ids)
 
 
 def get_future_root_ids(
@@ -71,7 +72,7 @@ def get_future_root_ids(
                 if next_id != root_id:
                     id_history.append(next_id)
         next_ids = temp_next_ids
-    return np.unique(np.array(id_history, dtype=basetypes.NODE_ID))
+    return unique(np.array(id_history, dtype=basetypes.NODE_ID))
 
 
 def get_past_root_ids(
@@ -110,7 +111,7 @@ def get_past_root_ids(
                 if next_id != root_id:
                     id_history.append(next_id)
         next_ids = temp_next_ids
-    return np.unique(np.array(id_history, dtype=basetypes.NODE_ID))
+    return unique(np.array(id_history, dtype=basetypes.NODE_ID))
 
 
 def get_previous_root_ids(
@@ -193,7 +194,7 @@ def lineage_graph(
 
     while past_ids.size or future_ids.size:
         nodes_raw = cg.client.read_nodes(
-            node_ids=np.unique(np.concatenate([past_ids, future_ids]))
+            node_ids=unique(np.concatenate([past_ids, future_ids]))
         )
         next_past_ids = []
         for k in past_ids:
@@ -237,6 +238,6 @@ def lineage_graph(
             for new_id in new_ids:
                 for k in future_operation_id_dict[operation_id]:
                     graph.add_edge(k, new_id)
-        past_ids = np.array(np.unique(next_past_ids), dtype=basetypes.NODE_ID)
-        future_ids = np.array(np.unique(next_future_ids), dtype=basetypes.NODE_ID)
+        past_ids = np.array(unique(next_past_ids), dtype=basetypes.NODE_ID)
+        future_ids = np.array(unique(next_future_ids), dtype=basetypes.NODE_ID)
     return graph

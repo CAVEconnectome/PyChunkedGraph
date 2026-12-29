@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 import numpy as np
+from kvdbclient.id_arrays import isin, unique
 
 from .. import attributes, exceptions, serializers
 from ..types import empty_1d
@@ -32,7 +33,7 @@ def _read(cg, nodes: np.ndarray, properties) -> dict:
 
 def _together(cells) -> np.ndarray:
     """The IDs that `cells` hold, each once."""
-    return np.unique(np.concatenate([empty_1d, *(cell.value for cell in cells)]))
+    return unique(np.concatenate([empty_1d, *(cell.value for cell in cells)]))
 
 
 def just_before(times: Sequence) -> datetime:
@@ -44,7 +45,7 @@ def just_before(times: Sequence) -> datetime:
 
 def have_rows(cg, roots: np.ndarray) -> np.ndarray:
     """Whether each of `roots` has its row."""
-    return np.isin(roots, list(_read(cg, roots, _CHILD)))
+    return isin(roots, list(_read(cg, roots, _CHILD)))
 
 
 def has_ended(cg, operation_id: np.uint64) -> bool:
@@ -79,7 +80,7 @@ def are_whole(cg, roots: np.ndarray) -> np.ndarray:
         return None in makers or all(ended[maker] for maker in makers)
 
     whole = [root for root, row in rows.items() if _CHILD in row and is_whole(root)]
-    return np.isin(roots, whole)
+    return isin(roots, whole)
 
 
 def held_by(cg, roots: np.ndarray, operation_id: np.uint64) -> np.ndarray:
@@ -151,7 +152,7 @@ def hold_for(cg, operation_id: np.uint64, roots: np.ndarray) -> None:
     locked = [r for r in roots if cg.client.lock_root_indefinitely(r, operation_id)]
     rows = _read(cg, roots, [_NEW, _LOGS.OperationID])
     held = held_by(cg, roots, operation_id)
-    held &= ~np.isin(roots, _replaced_by_others(rows, operation_id))
+    held &= ~isin(roots, _replaced_by_others(rows, operation_id))
     if not held.all():
         for root in locked:
             cg.client.unlock_indefinitely_locked_root(root, operation_id)

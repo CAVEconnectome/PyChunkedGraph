@@ -19,8 +19,8 @@ from typing import Tuple
 from collections import defaultdict
 from itertools import islice
 
-import fastremap
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from ..chunks import utils as chunk_utils
 from ..exceptions import PreconditionError
@@ -41,7 +41,6 @@ __all__ = [
     "compute_bitmasks",
     "compute_indices_pandas",
     "filter_failed_node_ids",
-    "find_sorted",
     "get_bounding_box",
     "get_local_segmentation",
     "segmentation_blocks",
@@ -51,11 +50,7 @@ __all__ = [
     "mask_nodes_by_bounding_box",
     "newest",
     "parents_by_time",
-    "unique",
 ]
-
-#: The size from which `unique` hands its ids to fastremap: below it numpy's is faster.
-UNIQUE_FASTREMAP_FROM = 512
 
 
 def assert_same_root(
@@ -67,7 +62,7 @@ def assert_same_root(
     whose root differs from it. `source` tags the call site so the same
     error wording fired from different places is greppable.
     """
-    root_ids, root_counts = np.unique(roots, return_counts=True)
+    root_ids, root_counts = unique(roots, return_counts=True)
     if len(root_ids) > 1:
         required_root = int(root_ids[np.argmax(root_counts)])
         offenders_by_root: dict = {}
@@ -195,41 +190,6 @@ def mask_nodes_by_bounding_box(
         return np.all(bound_check, axis=1)
 
 
-def find_sorted(sorted_ids: np.ndarray, ids: np.ndarray) -> np.ndarray:
-    """The index of each of `ids` in `sorted_ids`, sorted with no id twice; -1 for none."""
-    if sorted_ids.size == 0:
-        return np.full(len(ids), -1, dtype=np.int64)
-    at = np.searchsorted(sorted_ids, ids)
-    at[at == sorted_ids.size] = 0
-    return np.where(sorted_ids[at] == ids, at, -1)
-
-
-def unique(
-    ids,
-    return_index: bool = False,
-    return_inverse: bool = False,
-    return_counts: bool = False,
-):
-    """
-    `numpy.unique` of `ids` over the flattened array, its answers and their dtypes: by
-    fastremap's from `UNIQUE_FASTREMAP_FROM` integer ids up, where it is the faster, by
-    numpy's below. A call with `axis` keeps `numpy.unique`.
-    """
-    ids = np.asarray(ids)
-    flags = {
-        "return_index": return_index,
-        "return_inverse": return_inverse,
-        "return_counts": return_counts,
-    }
-    if ids.size < UNIQUE_FASTREMAP_FROM or ids.dtype.kind not in "iu":
-        return np.unique(ids, **flags)
-    answer = fastremap.unique(ids, **flags)
-    if not isinstance(answer, tuple):
-        return answer
-    # fastremap gives its indices and counts unsigned; numpy gives them as `intp`.
-    return (answer[0], *(part.astype(np.intp, copy=False) for part in answer[1:]))
-
-
 def newest(cells: list[object] | None, default):
     """The value of the first of `cells`, the newest; `default` for no cell."""
     return cells[0].value if cells else default
@@ -346,7 +306,7 @@ def _touching(first: np.ndarray, last: np.ndarray) -> list[np.ndarray]:
             if np.all(first[i] <= last[j]) and np.all(first[j] <= last[i]):
                 group[top(i)] = top(j)
     tops = np.array([top(i) for i in range(len(first))], dtype=np.int64)
-    return [np.flatnonzero(tops == each) for each in np.unique(tops)]
+    return [np.flatnonzero(tops == each) for each in unique(tops)]
 
 
 def chunked(l: Sequence, n: int):

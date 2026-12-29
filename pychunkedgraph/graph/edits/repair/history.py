@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import product
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, unique
 
 from ... import attributes
 from ... import basetypes
@@ -43,7 +44,7 @@ def still_edges(cg, pairs: np.ndarray, parent_ts) -> np.ndarray:
     asked = list(map(tuple, pairs.tolist()))
     new = np.array([one not in told for one in asked], dtype=bool)
     if new.any():
-        fresh = np.unique(pairs[new], axis=0)
+        fresh = unique(pairs[new], axis=0)
         edges = _work_out(cg, fresh, parent_ts)
         told.update(zip(map(tuple, fresh.tolist()), edges.tolist()))
     return np.array([told[one] for one in asked], dtype=bool)
@@ -51,7 +52,7 @@ def still_edges(cg, pairs: np.ndarray, parent_ts) -> np.ndarray:
 
 def _work_out(cg, pairs: np.ndarray, parent_ts) -> np.ndarray:
     """`still_edges` of `pairs`, one at least."""
-    svs, at = np.unique(pairs, return_inverse=True)
+    svs, at = unique(pairs, return_inverse=True)
     lives = cg.get_parents(svs, current=False, fail_to_zero=True, time_stamp=parent_ts)
     layers = np.asarray(cg.get_cross_chunk_edges_layer(pairs))
     kinds, kind = _kinds(lives, at.reshape(-1, 2), layers)
@@ -73,7 +74,7 @@ def _kinds(
     apart: dict[tuple, int] = {}
     life = np.array([apart.setdefault(tuple(one), len(apart)) for one in lives])
     rows = np.column_stack([life[ends], layers])
-    rows, kind = np.unique(rows, axis=0, return_inverse=True)
+    rows, kind = unique(rows, axis=0, return_inverse=True)
     lives = list(apart)
     kinds = [(layer, (lives[one], lives[other])) for one, other, layer in rows.tolist()]
     return kinds, kind.reshape(-1)
@@ -86,7 +87,7 @@ def _held(cg, pairs, kinds, kind, parent_ts) -> np.ndarray:
     makes the nodes over both its ends anew without it, and a fault can lose it at one.
     """
     now = [life[0][0] for _, both in kinds for life in both]
-    now = np.setdiff1d(np.array(now, dtype=NODE_ID), [NODE_ID.type(0)])
+    now = setdiff1d(np.array(now, dtype=NODE_ID), [NODE_ID.type(0)])
     cells = cg.get_cross_chunk_edges(now, time_stamp=parent_ts, stored=True)
     partners: dict[tuple[int, int], set[int]] = {}
     held, above = np.zeros(len(kinds), dtype=bool), {}
@@ -103,7 +104,7 @@ def _held(cg, pairs, kinds, kind, parent_ts) -> np.ndarray:
             above[at] = layer, nodes
     upper = {key for key, held_ in partners.items() if _any_above(cg, held_)}
     held, asked = held[kind], []
-    for at in np.flatnonzero(np.isin(kind, list(above))).tolist():
+    for at in np.flatnonzero(isin(kind, list(above))).tolist():
         layer, nodes = above[kind[at]]
         asked += [
             (at, (NODE_ID.type(node), layer, pairs[at, [far]]))
@@ -132,10 +133,10 @@ def _joined(cg, pairs, kinds, kind, parent_ts) -> np.ndarray:
     joined = np.zeros(len(pairs), dtype=bool)
     if not len(pairs):
         return joined
-    lives = {life for at in np.unique(kind) for life in kinds[at][1]}
+    lives = {life for at in unique(kind) for life in kinds[at][1]}
     # The first node over a supervoxel is the ingest's.
     cuts = _cuts(cg, dict(one for life in lives for one in life[:-1]))
-    line = _split_from(cg, np.unique(pairs))
+    line = _split_from(cg, unique(pairs))
     cells = _level2_cells(cg, [node for life in lives for node, _ in life], parent_ts)
     begun = _begun(cg, lives, cuts, cells)
     # Of each kind, the edits that made a node at an end, newest first, with what each was
@@ -210,7 +211,7 @@ def _level2_cells(cg, nodes, parent_ts) -> Cells:
     `parent_ts`: its time and the partners it held."""
     columns = dict(zip(cg.meta.cross_edge_columns, cg.meta.cross_edge_layers))
     rows = cg.client.read_nodes(
-        node_ids=np.unique(np.asarray(nodes, dtype=NODE_ID)),
+        node_ids=unique(np.asarray(nodes, dtype=NODE_ID)),
         properties=list(columns),
         end_time=get_valid_timestamp(parent_ts),
         end_time_inclusive=True,
@@ -269,7 +270,7 @@ def untouched_joins(cg, nodes, layers, partners, parent_ts) -> np.ndarray:
     def leave(asked: slice) -> None:
         """Take out the edges of a node one of whose supervoxels `asked` for was ever
         under another."""
-        every = np.unique(edges[joined][:, [0, 2]])
+        every = unique(edges[joined][:, [0, 2]])
         lists = cg.get_children(every)
         svs, holders = flat([lists[node][asked] for node in every], every)
         lives = cg.get_parents(
@@ -278,13 +279,13 @@ def untouched_joins(cg, nodes, layers, partners, parent_ts) -> np.ndarray:
         touched = [
             life[0][0] != node or len(life) > 1 for node, life in zip(holders, lives)
         ]
-        own = np.setdiff1d(holders, holders[np.array(touched, dtype=bool)])
-        joined[joined] = np.isin(edges[joined][:, [0, 2]], own).all(axis=1)
+        own = setdiff1d(holders, holders[np.array(touched, dtype=bool)])
+        joined[joined] = isin(edges[joined][:, [0, 2]], own).all(axis=1)
 
     # An edited node can list thousands of supervoxels, each with a parent of every edit:
     # its first tells it, and only a node that one leaves is asked for all of its own.
     leave(slice(1))
-    left = np.unique(edges[joined, 0])
+    left = unique(edges[joined, 0])
     cells, begun = _level2_cells(cg, left, parent_ts), _first_parents(cg, left)
     joined[joined] = [
         any(
@@ -377,7 +378,7 @@ def _split_from(cg, svs: np.ndarray) -> dict[int, list[int]]:
     left = list(line) if cg.meta.ocdbt_seg else []
     while left:
         former = cg.client.read_nodes(
-            node_ids=np.unique(np.array([line[sv][-1] for sv in left], dtype=NODE_ID)),
+            node_ids=unique(np.array([line[sv][-1] for sv in left], dtype=NODE_ID)),
             properties=attributes.Hierarchy.FormerIdentity,
         )
         left = [sv for sv in left if former.get(NODE_ID.type(line[sv][-1]))]
@@ -396,10 +397,10 @@ def _cuts(cg, made: dict[int, datetime]) -> dict[int, set | None]:
     nodes = np.array(list(made), dtype=NODE_ID)
     at, top = nodes.copy(), cg.meta.layer_count
     while (low := (at != 0) & (cg.get_chunk_layers(at) < top)).any():
-        under, place = np.unique(at[low], return_inverse=True)
+        under, place = unique(at[low], return_inverse=True)
         lives = cg.get_parents(under, current=False, fail_to_zero=True)
         at[low] = np.array([life[-1][0] for life in lives], dtype=NODE_ID)[place]
-    logs, roots, named = attributes.OperationLogs, np.unique(at[at != 0]), {}
+    logs, roots, named = attributes.OperationLogs, unique(at[at != 0]), {}
     if roots.size:
         named = cg.client.read_nodes(node_ids=roots, properties=logs.OperationID)
     edits = {

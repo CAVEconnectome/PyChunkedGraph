@@ -13,13 +13,14 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
+from kvdbclient.id_arrays import setdiff1d, union1d
 
 from .. import attributes, basetypes, serializers, types
 from ..edits import locks, unfinished
 from ..exceptions import LockingError
 
 if TYPE_CHECKING:
-    from kvdbclient.base import Cell
+    from kvdbclient.rows import Cell
 
     from ..chunkedgraph import ChunkedGraph
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, List, Tuple
 
 import fastremap
 import numpy as np
+from kvdbclient.id_arrays import isin, unique
 from pykdtree.kdtree import KDTree as cKDTree
 
 from .... import get_logger
@@ -135,8 +136,8 @@ def _overlapping_reps(
     sinks_remapped = fastremap.remap(
         sink_ids, sv_remapping, preserve_missing_labels=True, in_place=False
     )
-    overlap_mask = np.isin(sources_remapped, sinks_remapped)
-    for rep in np.unique(sources_remapped[overlap_mask]):
+    overlap_mask = isin(sources_remapped, sinks_remapped)
+    for rep in unique(sources_remapped[overlap_mask]):
         src_mask = sources_remapped == rep
         sink_mask = sinks_remapped == rep
         yield (
@@ -369,9 +370,7 @@ def _parse_results(results, seg, bbs, bbe):
             # old/new are per-voxel parallel arrays with only a handful
             # of unique pairs per chunk; dedupe so the Python loop is
             # over labels, not voxels.
-            unique_pairs = fastremap.unique(
-                np.column_stack([old_values, new_values]), axis=0
-            )
+            unique_pairs = unique(np.column_stack([old_values, new_values]), axis=0)
             for old_sv, new_sv in unique_pairs:
                 old_new_map[old_sv].add(new_sv)
             for label, new_id in label_id_map.items():
@@ -698,7 +697,7 @@ def _fetch_subgraph_for_edges(cg, root, bbox, parent_ts, _prof):
     areas = edges_.areas
 
     edges = np.sort(edges, axis=1)
-    _, edges_idx = np.unique(edges, axis=0, return_index=True)
+    _, edges_idx = unique(edges, axis=0, return_index=True)
     edges_idx = edges_idx[edges[edges_idx, 0] != edges[edges_idx, 1]]
     edges = edges[edges_idx]
     affinities = affinities[edges_idx]
@@ -1011,7 +1010,7 @@ def copy_parents_and_add_lineage(
             f"got {len(children_cells)}: {children_cells}"
         )
         for cell in children_cells:
-            mask = np.isin(cell.value, list(old_new_map.keys()))
+            mask = isin(cell.value, list(old_new_map.keys()))
             replace = np.concatenate([old_new_map[x] for x in cell.value[mask]])
             children = np.concatenate([cell.value[~mask], replace])
             if parent in read_parents:

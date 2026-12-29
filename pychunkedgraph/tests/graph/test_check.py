@@ -16,7 +16,7 @@ from typing import Iterable
 
 import numpy as np
 import pytest
-from kvdbclient.base import NewestCells
+from kvdbclient.rows import NewestCells
 
 from ..helpers import SV, StorageReads, above, build_graph, edges, partners, spy
 from ..helpers import while_written, write_cell

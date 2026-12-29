@@ -9,6 +9,7 @@ from functools import partial
 from typing import NamedTuple
 
 import numpy as np
+from kvdbclient.id_arrays import find_sorted, isin, setdiff1d, union1d, unique
 from kvdbclient.overlap import Begun
 
 from .... import get_logger
@@ -20,7 +21,6 @@ from ...edges.stale import Unresolved, UnresolvedFn
 from ...edges.stale import _lines, get_new_nodes, lay_under
 from ...edges.utils import active_pairs, both_ways, cx_rows, edge_file_pairs, flat
 from ...edges.utils import in2d, in2d_either_way, sole_listers
-from ...utils import find_sorted
 
 from .exceptions import DamagedHierarchy
 from .history import still_edges, untouched_joins
@@ -49,7 +49,7 @@ def _level2_under(cg, nodes: np.ndarray) -> np.ndarray:
     Every level 2 node under `nodes`, and those of them at level 2, by the children each
     lists, a level a pass; each once, sorted.
     """
-    return np.unique(cg.get_l2children(nodes, include_level2=True))
+    return unique(cg.get_l2children(nodes, include_level2=True))
 
 
 def _near(cg, level2: np.ndarray, others: np.ndarray) -> np.ndarray:
@@ -67,10 +67,10 @@ def _near(cg, level2: np.ndarray, others: np.ndarray) -> np.ndarray:
     unit = np.array([span * span, span, 1])
     # Every offset of at most one on each axis, the chunk itself included.
     steps = (np.indices((3, 3, 3)).reshape(3, -1).T - 1) @ unit
-    mine, theirs = (mine + 1) @ unit, np.unique((theirs + 1) @ unit)
+    mine, theirs = (mine + 1) @ unit, unique((theirs + 1) @ unit)
     # A chunk's distance from `others`: 0 in one of their chunks, 1 beside one, 2 beyond.
-    beside = np.where(np.isin(mine, theirs[:, None] + steps), 1, 2)
-    distance = np.where(np.isin(mine, theirs), 0, beside)
+    beside = np.where(isin(mine, theirs[:, None] + steps), 1, 2)
+    distance = np.where(isin(mine, theirs), 0, beside)
     order = np.argsort(distance, kind="stable")
     return level2[order[distance[order] < 2]]
 
@@ -84,14 +84,14 @@ def _edited(cg, level2: np.ndarray, parent_ts) -> np.ndarray:
     if level2.size == 0:
         return types.empty_1d
     chunks = cg.get_chunk_ids_from_node_ids(level2)
-    rows = cg.get_edges_from_edits(np.unique(chunks), parent_ts)
+    rows = cg.get_edges_from_edits(unique(chunks), parent_ts)
     held = [chunk for chunk, edges in rows.items() if edges.get_pairs().size]
-    stored = np.isin(chunks, np.array(held, dtype=basetypes.NODE_ID))
+    stored = isin(chunks, np.array(held, dtype=basetypes.NODE_ID))
     mine = cg.get_chunk_coordinates_multiple(level2)
     ends = cg.get_chunk_coordinates_multiple(added_pairs(cg).ravel())
-    _, chunk = np.unique(np.concatenate([mine, ends]), axis=0, return_inverse=True)
+    _, chunk = unique(np.concatenate([mine, ends]), axis=0, return_inverse=True)
     chunk = chunk.reshape(-1)
-    added = np.isin(chunk[: len(mine)], chunk[len(mine) :])
+    added = isin(chunk[: len(mine)], chunk[len(mine) :])
     return level2[stored | added]
 
 
@@ -103,7 +103,7 @@ def _batches(cg, level2: np.ndarray, others: np.ndarray) -> list[np.ndarray]:
     """
     slab = _near(cg, level2, others)
     chunks = cg.get_chunk_ids_from_node_ids(slab)
-    _, first, inverse = np.unique(chunks, return_index=True, return_inverse=True)
+    _, first, inverse = unique(chunks, return_index=True, return_inverse=True)
     # Each slab node's chunk by its place in the slab's order, nearest first.
     rank = np.argsort(np.argsort(first))[inverse.reshape(-1)]
     batches, start, size = [], 0, _FIRST_BATCH
@@ -139,7 +139,7 @@ def _leading(cg, svs, at, asked: list[_Sides], parent_ts) -> np.ndarray:
     if not as_made.all():
         left = [one.onto if not one.as_made else types.empty_1d for one in asked]
         onto = np.column_stack(flat(left, np.arange(len(asked), dtype=NODE_ID)))
-        ends, place = np.unique(svs[~as_made], return_inverse=True)
+        ends, place = unique(svs[~as_made], return_inverse=True)
         lines = _lines(cg, ends, cg.get_chunk_layers(onto[:, 0]).max(), parent_ts)
         for line in lines:
             under[~as_made] |= in2d(np.column_stack([line[place], at[~as_made]]), onto)
@@ -155,7 +155,7 @@ def _joining(
     told, `_edge_pairs` raising `ValueError` on their nodes alone, as on a supervoxel two
     of them list.
     """
-    nodes = np.unique(np.concatenate([types.empty_1d, *batch.values()]))
+    nodes = unique(np.concatenate([types.empty_1d, *batch.values()]))
     if nodes.size == 0:
         return []
     try:
@@ -174,7 +174,7 @@ def _joining(
     pairs = np.concatenate([one for _, one in held]).astype(NODE_ID)
     leading = _leading(cg, pairs[:, 1], at, asked, parent_ts)
     pairs, at = pairs[leading], at[leading]
-    return np.unique(at[_counted(cg, pairs, parent_ts, removed)]).tolist()
+    return unique(at[_counted(cg, pairs, parent_ts, removed)]).tolist()
 
 
 def _none_joined(
@@ -194,9 +194,9 @@ def _none_joined(
         apart[_joining(cg, asked, batch, parent_ts, removed)] = False
     left = np.flatnonzero(apart).tolist()
     read = [np.concatenate([types.empty_1d, *batches[at]]) for at in left]
-    rest = [np.setdiff1d(asked[at].read, one) for at, one in zip(left, read)]
-    edited = _edited(cg, np.unique(np.concatenate([types.empty_1d, *rest])), parent_ts)
-    batch = {at: one[np.isin(one, edited)] for at, one in zip(left, rest)}
+    rest = [setdiff1d(asked[at].read, one) for at, one in zip(left, read)]
+    edited = _edited(cg, unique(np.concatenate([types.empty_1d, *rest])), parent_ts)
+    batch = {at: one[isin(one, edited)] for at, one in zip(left, rest)}
     batch = {at: one for at, one in batch.items() if one.size}
     apart[_joining(cg, asked, batch, parent_ts, removed)] = False
     return apart
@@ -233,9 +233,9 @@ def _unjoined(
     """
     edges = np.asarray(edges, dtype=NODE_ID).reshape(-1, 2)
     # One walk of all fills the request's cache for the walk of each.
-    _level2_under(cg, np.unique(edges))
-    under = {node: _level2_under(cg, node[None]) for node in np.unique(edges)}
-    as_made = ~np.isin(edges[:, 1], new_nodes(cg))
+    _level2_under(cg, unique(edges))
+    under = {node: _level2_under(cg, node[None]) for node in unique(edges)}
+    as_made = ~isin(edges[:, 1], new_nodes(cg))
     asked = []
     for (node, partner), stored in zip(edges, as_made.tolist()):
         mine, theirs = under[node], under[partner]
@@ -254,7 +254,7 @@ def _led_there(
     rows of a node, a layer and a cx partner, that lead to that partner: one that lies
     under it now, or whose first supervoxel does; and the place of each one's holder.
     """
-    cells = cg.get_cross_chunk_edges(np.unique(nodes), time_stamp=parent_ts)
+    cells = cg.get_cross_chunk_edges(unique(nodes), time_stamp=parent_ts)
     held = [
         cells[node].get(int(layer), types.empty_2d)[:, 1]
         for node, layer in zip(nodes, edges[:, 1])
@@ -274,10 +274,10 @@ def _led_there(
     leads = get_new_nodes(cg, partners, tops, parent_ts) == onto
     # A replaced partner's own parents lead away: its first supervoxel is where it went.
     left = np.flatnonzero(~leads)
-    lists = cg.get_children(np.unique(partners[left])) if left.size else {}
+    lists = cg.get_children(unique(partners[left])) if left.size else {}
     left = left[np.array([len(lists[one]) > 0 for one in partners[left]], dtype=bool)]
     if left.size:
-        stale, at = np.unique(partners[left], return_inverse=True)
+        stale, at = unique(partners[left], return_inverse=True)
         first = cg.get_single_leaf_multiple(stale)[at]
         leads[left] = get_new_nodes(cg, first, tops[left], parent_ts) == onto[left]
     return partners[leads], place[leads]
@@ -308,10 +308,10 @@ def _met_below(cg, edges: np.ndarray, parent_ts, removed: np.ndarray) -> np.ndar
     met = np.zeros(len(edges), dtype=bool)
     nodes, at = edges[:, 0], np.arange(len(edges))
     while (upper := cg.get_chunk_layers(nodes) > 2).any():
-        lists = cg.get_children(np.unique(nodes[upper]))
+        lists = cg.get_children(unique(nodes[upper]))
         listed, place = flat([lists[node] for node in nodes[upper]], at[upper])
-        leads = np.unique(_led_there(cg, listed, edges[place], parent_ts)[1])
-        place, first = np.unique(place[leads], return_index=True)
+        leads = unique(_led_there(cg, listed, edges[place], parent_ts)[1])
+        place, first = unique(place[leads], return_index=True)
         nodes = np.concatenate([nodes[~upper], listed[leads][first]])
         at = np.concatenate([at[~upper], place])
     partners, place = _led_there(cg, nodes, edges[at], parent_ts)
@@ -325,7 +325,7 @@ def _met_below(cg, edges: np.ndarray, parent_ts, removed: np.ndarray) -> np.ndar
     if nodes.size == 0:
         return met
     try:
-        of_node = _edge_pairs(cg, np.unique(nodes), parent_ts)
+        of_node = _edge_pairs(cg, unique(nodes), parent_ts)
     except ValueError:
         return met
     held = [of_node[node] for node in nodes]
@@ -338,7 +338,7 @@ def _met_below(cg, edges: np.ndarray, parent_ts, removed: np.ndarray) -> np.ndar
     pairs, at = pairs[under], at[under]
     # One pair tells an edge, and nearly any of a true one's does: the first of each is
     # asked before the rest.
-    _, first = np.unique(at, return_index=True)
+    _, first = unique(at, return_index=True)
     met[at[first[_counted(cg, pairs[first], parent_ts, removed)]]] = True
     left = ~met[at]
     met[at[left][_counted(cg, pairs[left], parent_ts, removed)]] = True
@@ -355,9 +355,7 @@ def _apart(cg, sides: list[tuple[np.ndarray, np.ndarray]], parent_ts) -> np.ndar
     if not sides:
         return np.zeros(0, dtype=bool)
     # One walk of all fills the request's cache for the walk of each.
-    _level2_under(
-        cg, np.unique(np.concatenate([one for both in sides for one in both]))
-    )
+    _level2_under(cg, unique(np.concatenate([one for both in sides for one in both])))
     asked = []
     for nodes, others in sides:
         one, other = _level2_under(cg, nodes), _level2_under(cg, others)
@@ -467,9 +465,9 @@ def unbacked(
     cx = (nodes, layers, partners)
     backed = _led_to(cg, holders, pairs, cx, evidence.time_stamp)
     found = []
-    for node in np.unique(nodes[~backed]):
+    for node in unique(nodes[~backed]):
         lost = ~backed & (nodes == node)
-        for layer in np.unique(layers[lost]):
+        for layer in unique(layers[lost]):
             there = partners[lost & (layers == layer)]
             found.append(Finding(Damage.NO_SUPERVOXEL_EDGE, layer, [node, *there]))
     return found
@@ -507,8 +505,8 @@ def _led_to(
     The cell form: `ChunkedGraph.get_cross_chunk_edges`.
     """
     nodes, layers, partners = cx
-    held, asked = np.unique(holders), np.unique(partners)
-    ends, at = np.unique(pairs[:, 1], return_inverse=True)
+    held, asked = unique(holders), unique(partners)
+    ends, at = unique(pairs[:, 1], return_inverse=True)
     lines = _lines(cg, ends, cg.get_chunk_layers(asked).max(), time_stamp)
     # The partners each pair's far end lies under, by place in `asked`, a row a step up.
     over = find_sorted(asked, lines.ravel()).reshape(lines.shape)[:, at]
@@ -523,7 +521,7 @@ def _led_to(
     )
     node_at = find_sorted(held, nodes)
     numbers = as_number(node_at, layers.astype(int), np.searchsorted(asked, partners))
-    return (node_at >= 0) & np.isin(numbers, led)
+    return (node_at >= 0) & isin(numbers, led)
 
 
 def unresolved_damage(cg, parent_ts, warn: bool = False) -> UnresolvedFn:

@@ -3,6 +3,7 @@ import typing
 import fastremap
 import graph_tool
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, unique
 
 from pychunkedgraph.graph.utils import flatgraph
 
@@ -119,7 +120,7 @@ def _get_edges_for_lvl2_ids(cg, lvl2_ids, induced=False):
     # protect in case there are no edges
     if len(edge_array) == 0:
         return np.empty((0, 2), dtype=np.uint64)
-    
+
     edge_array = np.concatenate(edge_array)
     known_supervoxels_list = []
     known_l2_list = []
@@ -133,14 +134,14 @@ def _get_edges_for_lvl2_ids(cg, lvl2_ids, induced=False):
             unknown_supervoxel_list.append(unknown_supervoxels_for_lv2_id)
 
     # Create two arrays to map supervoxels for which we know their parents
-    known_supervoxel_array, unique_indices = np.unique(
+    known_supervoxel_array, unique_indices = unique(
         np.concatenate(known_supervoxels_list), return_index=True
     )
     known_l2_array = (np.concatenate(known_l2_list))[unique_indices]
-    unknown_supervoxel_array = np.unique(np.concatenate(unknown_supervoxel_list))
+    unknown_supervoxel_array = unique(np.concatenate(unknown_supervoxel_list))
 
     # Call get_parents on any supervoxels for which we don't know their parents
-    supervoxels_to_query_parent = np.setdiff1d(
+    supervoxels_to_query_parent = setdiff1d(
         unknown_supervoxel_array, known_supervoxel_array
     )
     if len(supervoxels_to_query_parent) > 0:
@@ -155,13 +156,13 @@ def _get_edges_for_lvl2_ids(cg, lvl2_ids, induced=False):
     edge_view.shape = -1
     fastremap.remap_from_array_kv(edge_view, known_supervoxel_array, known_l2_array)
 
-    edge_array = np.unique(np.sort(edge_array, axis=1), axis=0)
+    edge_array = unique(np.sort(edge_array, axis=1), axis=0)
 
     if induced:
         # make this an induced subgraph
         # keep only the edges that are between the lvl2 ids asked for
         edge_array = edge_array[
-            np.isin(edge_array[:, 0], lvl2_ids) & np.isin(edge_array[:, 1], lvl2_ids)
+            isin(edge_array[:, 0], lvl2_ids) & isin(edge_array[:, 1], lvl2_ids)
         ]
 
     return edge_array

@@ -29,7 +29,15 @@ from ... import basetypes
 from ... import get_valid_timestamp
 from ... import types
 
-from kvdbclient.base import NewestCells
+from kvdbclient.id_arrays import (
+    find_sorted,
+    intersect1d,
+    isin,
+    setdiff1d,
+    union1d,
+    unique,
+)
+from kvdbclient.rows import NewestCells
 
 from ...cache import CHILD, CROSS, PARENT
 from ...cache import Rows, forget, new_nodes, newest_cells, stated_cx
@@ -40,7 +48,7 @@ from ...edges.stale import _holds_none, get_ancestors, get_new_nodes, get_stale_
 from ...edges.stale import resolve_names
 from ...edges.utils import both_ways, cx_columns, cx_rows, flat, in2d
 from ...exceptions import ListedTwice, LockingError
-from ...utils import find_sorted, flatgraph
+from ...utils import flatgraph
 
 from ..edits import EditFacts
 from ..utils import _reaching
@@ -289,11 +297,11 @@ class Tree:
 
     def children_of(self, at) -> np.ndarray:
         """The index of each child the parents at `at` list, repeats included."""
-        return self.lists[np.isin(self.lists[:, 0], at), 1]
+        return self.lists[isin(self.lists[:, 0], at), 1]
 
     def listing_parents_of(self, at) -> np.ndarray:
         """The index of each parent listing a child at `at`, repeats included."""
-        return self.lists[np.isin(self.lists[:, 1], at), 0]
+        return self.lists[isin(self.lists[:, 1], at), 0]
 
 
 def level_cx(
@@ -333,8 +341,8 @@ def _classes(
     deep node lists takes that node's `f` for both.
     """
     kind = np.full(level.size, DEEP, dtype=np.int8)
-    kind[np.isin(level, by_path)] = FRONTIER
-    on_path = np.ones(level.size, dtype=bool) if path is None else np.isin(level, path)
+    kind[isin(level, by_path)] = FRONTIER
+    on_path = np.ones(level.size, dtype=bool) if path is None else isin(level, path)
     kind[on_path] = PATH
     under_frontier = parent_kind == FRONTIER
     spread_from = np.where(under_frontier, parent_layer, parent_spread).astype(np.int64)
@@ -421,7 +429,7 @@ def read_tree(
     """
     end_time = get_valid_timestamp(time_stamp)
     if path is not None:
-        path = np.unique(np.asarray(list(path), dtype=NODE_ID))
+        path = unique(np.asarray(list(path), dtype=NODE_ID))
     cells = types.empty_2d if writes is None else writes.cx_cells
     written = frozenset((int(node), int(layer)) for node, layer in cells)
     walk = _Walk(cg, path, end_time, written, near=near, kept=kept, ahead=ahead)
@@ -462,7 +470,7 @@ def walk_ahead(cg, nodes: np.ndarray, time_stamp: datetime | None) -> "_Walk":
     The walk below `nodes`, stored nodes an edit's new nodes will list, by storage as of
     `time_stamp`: what `read_tree` reads below them, whatever the edit makes above.
     """
-    nodes = np.unique(np.asarray(nodes, dtype=NODE_ID))
+    nodes = unique(np.asarray(nodes, dtype=NODE_ID))
     end_time = get_valid_timestamp(time_stamp)
     walk = _Walk(cg, types.empty_1d, end_time, frozenset(), stored=True)
     # The floors of their own rows are the path's to give: every row is kept here.
@@ -579,7 +587,7 @@ class _Walk:
         self.near, self.kept, self.stored = near, kept, stored
         #: The nodes a walk made ahead began from, entered here and not read.
         self.begun = types.empty_1d if ahead is None else ahead.nodes[1]
-        self.writers = np.unique(np.array([node for node, _ in written], dtype=NODE_ID))
+        self.writers = unique(np.array([node for node, _ in written], dtype=NODE_ID))
         # Above every cx layer: a deep node under no frontier node keeps no cx edge.
         self.nowhere = cg.meta.layer_count + 1
         self.nodes, self.listing_parents = [types.empty_1d], [types.empty_1d]
@@ -607,7 +615,7 @@ class _Walk:
         self.kinds.append(level.kind)
         self.spreads.append(level.spread_from)
         self.neededs.append(level.needed)
-        self.seen = np.union1d(self.seen, level.nodes)
+        self.seen = union1d(self.seen, level.nodes)
         whole = level.kind != DEEP
         if not self.near:
             whole |= by_judged | (level.spread_from >= self.nowhere)
@@ -615,14 +623,14 @@ class _Walk:
             whole[deep] = _in_shell(self.cg, level.nodes[deep], level.spread_from[deep])
         shut = level[~whole]
         self.shut = self.shut.join(shut)
-        held = shut.nodes[np.isin(shut.nodes, self.writers)]
+        held = shut.nodes[isin(shut.nodes, self.writers)]
         if held.size:
             # No cx column is as high as `nowhere`, so what the edit states comes alone.
             cx = (_CROSS_EDGES,)
             cells = _read_level(self.cg, held, cx, self.end_time, self.nowhere)
             floors = np.full(held.size, self.nowhere)
             self.keep(held, self.cg.get_chunk_layers(held), floors, cells)
-        return level[whole & ~np.isin(level.nodes, self.begun)]
+        return level[whole & ~isin(level.nodes, self.begun)]
 
     def takes(self, ahead: "_Walk") -> bool:
         """
@@ -648,15 +656,15 @@ class _Walk:
         for name in ("nodes", "listing_parents", "kinds", "spreads", "neededs"):
             getattr(self, name).extend(getattr(ahead, name)[2:])
         self.lists += ahead.lists
-        self.seen = np.union1d(self.seen, ahead.seen)
+        self.seen = union1d(self.seen, ahead.seen)
         cells = _read_level(self.cg, self.begun, (_PARENT,), self.end_time)
         parents = np.zeros(self.begun.size, dtype=NODE_ID)
         parents[cells.row] = cells.values
         self.parents += [(self.begun, parents), *ahead.parents[2:]]
         nodes = np.concatenate(ahead.nodes)
-        stated = nodes[np.isin(nodes, stated_cx(self.cg))]
+        stated = nodes[isin(nodes, stated_cx(self.cg))]
         for rows in ahead.cx_rows:
-            left = ~np.isin(rows[0], stated)
+            left = ~isin(rows[0], stated)
             self.cx_rows.append(tuple(part[left] for part in rows))
         cells = _read_level(
             self.cg, stated, (_CROSS_EDGES,), self.end_time, self.nowhere
@@ -665,7 +673,7 @@ class _Walk:
         every = np.concatenate(self.nodes)
         order = np.argsort(every)
         floors = np.concatenate(self.neededs)[order][find_sorted(every[order], stated)]
-        floors[np.isin(stated, ahead.shut.nodes)] = self.nowhere
+        floors[isin(stated, ahead.shut.nodes)] = self.nowhere
         self.keep(stated, self.cg.get_chunk_layers(stated), floors, cells)
         self.shut = self.shut.join(ahead.shut)
 
@@ -677,7 +685,7 @@ class _Walk:
         """
         own = (cells.column >= CROSS) & (cells.column >= layers[cells.row])
         kept = own & (cells.column >= floors[cells.row])
-        for at in np.flatnonzero(own & ~kept & np.isin(nodes, self.writers)[cells.row]):
+        for at in np.flatnonzero(own & ~kept & isin(nodes, self.writers)[cells.row]):
             cell = (int(nodes[cells.row[at]]), int(cells.column[at]))
             kept[at] = cell in self.written
         self.cx_rows.append(level_cx(nodes, cells.picked(kept)))
@@ -725,10 +733,10 @@ class _Walk:
         parent_kind, parent_layer, parent_spread = (one[part] for one in by)
         self.lists.append(np.column_stack([listing_parent, level]))
         by_path = level[parent_kind == PATH]
-        by_judged = np.isin(level, level[parent_kind != DEEP])
+        by_judged = isin(level, level[parent_kind != DEEP])
         repeat = np.ones(level.size, dtype=bool)
-        repeat[np.unique(level, return_index=True)[1]] = False
-        repeat |= np.isin(level, self.seen)
+        repeat[unique(level, return_index=True)[1]] = False
+        repeat |= isin(level, self.seen)
         self.again.append(level[repeat])
         new = ~repeat
         kind, spread_from, needed = _classes(
@@ -774,7 +782,7 @@ class _Walk:
             np.concatenate(part) for part in zip(*self.cx_rows)
         )
         cx_written = np.zeros(holders.size, dtype=bool)
-        for at in np.flatnonzero(np.isin(holders, self.writers)):
+        for at in np.flatnonzero(isin(holders, self.writers)):
             cx_written[at] = (int(holders[at]), int(cx_layers[at])) in self.written
         lists = np.concatenate(self.lists).astype(NODE_ID)
         kind = np.concatenate(self.kinds)[order]
@@ -799,7 +807,7 @@ class _Walk:
             cx_partner=partners,
             partner_at=find_sorted(nodes, partners),
             cx_written=cx_written,
-            again=find_sorted(nodes, np.unique(np.concatenate(self.again))),
+            again=find_sorted(nodes, unique(np.concatenate(self.again))),
             lists=np.column_stack(
                 [find_sorted(nodes, lists[:, 0]), find_sorted(nodes, lists[:, 1])]
             ),
@@ -815,8 +823,8 @@ def findings_by_layer(
     """
     rows = np.column_stack(columns).astype(NODE_ID)
     return [
-        Finding(kind, layer, np.unique(rows[layers == layer], axis=0).ravel())
-        for layer in np.unique(layers)
+        Finding(kind, layer, unique(rows[layers == layer], axis=0).ravel())
+        for layer in unique(layers)
     ]
 
 
@@ -825,7 +833,7 @@ def findings_of(cg, kind: Damage, nodes: np.ndarray, layer=None) -> list[Finding
     One finding of `kind` for each layer among `nodes`, each node once: a node's chunk
     layer, or `layer` for every node when given; none when there are no nodes.
     """
-    nodes = np.unique(np.asarray(nodes, dtype=NODE_ID))
+    nodes = unique(np.asarray(nodes, dtype=NODE_ID))
     if nodes.size == 0:
         return []
     if layer is None:
@@ -852,7 +860,7 @@ def listed_twice(tree: Tree) -> list[Finding]:
     parent lists first and a path node lists again is found.
     """
     listed = tree.lists[tree.judged()[tree.lists[:, 0]], 1]
-    again = tree.again[np.isin(tree.again, listed)]
+    again = tree.again[isin(tree.again, listed)]
     return findings_by_layer(Damage.LISTED_TWICE, tree.layers[again], tree.nodes[again])
 
 
@@ -895,15 +903,13 @@ def groups_apart(tree: Tree) -> list[Finding]:
     groups = grouped(_sibling_joins(tree, tree.up, judged), children)
     # Only children of one parent are joined, so a group's first member tells its parent.
     owners = tree.up[[group[0] for group in groups]]
-    owners, counts = np.unique(owners, return_counts=True)
+    owners, counts = unique(owners, return_counts=True)
     split = owners[counts > 1]
     # A child two parents list is grouped above under the first alone: the other's own
     # list, with it, can be the one group it was made as.
     shared = tree.listing_parents_of(tree.again)
-    whole = [
-        at for at in np.intersect1d(split, shared) if len(own_groups(tree, at)) < 2
-    ]
-    split = np.setdiff1d(split, np.array(whole, dtype=np.int64))
+    whole = [at for at in intersect1d(split, shared) if len(own_groups(tree, at)) < 2]
+    split = setdiff1d(split, np.array(whole, dtype=np.int64))
     return findings_by_layer(Damage.GROUP_APART, tree.layers[split], tree.nodes[split])
 
 
@@ -938,12 +944,12 @@ def own_groups(
     """The groups `_sibling_joins` makes of the children `parent`, an index, lists, each
     listed counted, whoever else lists it; those of the mask `counted` alone, if given.
     """
-    kids = np.unique(tree.children_of(parent))
+    kids = unique(tree.children_of(parent))
     kids = kids if counted is None else kids[counted[kids]]
     up, only = tree.up.copy(), np.zeros(tree.nodes.size, dtype=bool)
     up[kids], only[parent] = parent, True
     joins = _sibling_joins(tree, up, only)
-    return grouped(joins[np.isin(joins, kids).all(axis=1)], kids)
+    return grouped(joins[isin(joins, kids).all(axis=1)], kids)
 
 
 def partners_elsewhere(cg, tree: Tree, judged: Staleness) -> list[Finding]:
@@ -954,7 +960,7 @@ def partners_elsewhere(cg, tree: Tree, judged: Staleness) -> list[Finding]:
     rows `Tree.spreading` keeps are judged.
     """
     outside = (tree.partner_at < 0) & tree.spreading()
-    partners = np.unique(tree.cx_partner[outside])
+    partners = unique(tree.cx_partner[outside])
     if partners.size == 0:
         return []
     children = cg.get_children(partners)
@@ -1020,7 +1026,7 @@ def lone_holders(
             holders, onto = tree.nodes[tree.cx_node[rows]], tree.nodes[node]
             try:
                 for holder in _lowest_leading(
-                    cg, np.unique(holders), one.layer, onto, judged, evidence.time_stamp
+                    cg, unique(holders), one.layer, onto, judged, evidence.time_stamp
                 ):
                     found += _false_edge(cg, holder, one.layer, onto, evidence)
             except ValueError:
@@ -1038,7 +1044,7 @@ def false_joins(
     `lone_holders` tells them, or the parent itself when none can be.
     """
     made = tree.marked(new) & (tree.layers > 2)
-    joins = np.unique(_sibling_joins(tree, tree.up, made), axis=0)
+    joins = unique(_sibling_joins(tree, tree.up, made), axis=0)
     joins = joins[joins[:, 0] != joins[:, 1]]
     if len(joins) == 0:
         return []
@@ -1051,10 +1057,8 @@ def false_joins(
         asked = edges[needed], evidence.time_stamp, evidence.removed
         proved.update(zip(needed.tolist(), backed(cg, *asked).tolist()))
     true = [at for at, held in proved.items() if held]
-    groups = grouped(joins[true], np.unique(joins))
-    held_by, count = np.unique(
-        tree.up[[group[0] for group in groups]], return_counts=True
-    )
+    groups = grouped(joins[true], unique(joins))
+    held_by, count = unique(tree.up[[group[0] for group in groups]], return_counts=True)
     found = []
     for parent in held_by[count > 1]:
         told = []
@@ -1109,17 +1113,17 @@ def _lowest_leading(
         owners = np.array([node for node, _ in held], dtype=NODE_ID)
         partners, holders = flat(list(held.values()), owners)
         lifted = get_new_nodes(cg, partners, cg.get_chunk_layer(onto), time_stamp)
-        return np.unique(holders[lifted == onto])
+        return unique(holders[lifted == onto])
 
     lowest, above = [types.empty_1d], leading(nodes)
     while above.size:
         upper = above[cg.get_chunk_layers(above) > 2]
         children = cg.get_children(upper)
         listed, listing = flat([children[node] for node in upper], upper)
-        below = leading(np.unique(listed))
-        lowest.append(np.setdiff1d(above, listing[np.isin(listed, below)]))
+        below = leading(unique(listed))
+        lowest.append(setdiff1d(above, listing[isin(listed, below)]))
         above = below
-    return np.unique(np.concatenate(lowest))
+    return unique(np.concatenate(lowest))
 
 
 def _false_edge(
@@ -1133,7 +1137,7 @@ def _false_edge(
     """
     time_stamp = evidence.time_stamp
     held = cg.get_cross_chunk_edges([holder], stored=True, time_stamp=time_stamp)
-    partners = np.unique(held[holder].get(layer, types.empty_2d)[:, 1])
+    partners = unique(held[holder].get(layer, types.empty_2d)[:, 1])
     led = [not _holds_none(cg, one, np.array([onto]), time_stamp) for one in partners]
     partners = partners[np.array(led, dtype=bool)]
     if cg.get_chunk_layer(holder) == 2:
@@ -1171,7 +1175,7 @@ def lineage(
     at = tree.find(starts)
     roots = np.flatnonzero(tree.up < 0)
     reached = tree.climb(at[at >= 0], cg.meta.layer_count)
-    bare = roots[~np.isin(roots, reached)]
+    bare = roots[~isin(roots, reached)]
     lost = starts[at < 0]
     layers = np.concatenate([cg.get_chunk_layers(lost), tree.layers[bare]])
     return findings_by_layer(
@@ -1189,15 +1193,15 @@ def detached(cg, tree: Tree, edit: EditFacts) -> list[Finding]:
         return []
     held = np.asarray(edit.held, dtype=NODE_ID).reshape(-1, 2)
     former = np.asarray(edit.former_roots, dtype=NODE_ID)
-    nodes = np.unique(held[np.isin(held[:, 1], former), 0])
-    gone = nodes[~np.isin(nodes, tree.nodes) & ~np.isin(nodes, edit.replaced)]
+    nodes = unique(held[isin(held[:, 1], former), 0])
+    gone = nodes[~isin(nodes, tree.nodes) & ~isin(nodes, edit.replaced)]
     if gone.size == 0:
         return []
     # One outside `tree.nodes` may sit in a live tree the edit leaves alone, or under a
     # node the walk skipped, whose listed root is then a new root.
     stored = listed_root(cg, gone, edit.parent_ts)
-    kept = live(cg, stored, edit.parent_ts) & ~np.isin(stored, former)
-    kept |= np.isin(stored, np.asarray(edit.new_roots, dtype=NODE_ID))
+    kept = live(cg, stored, edit.parent_ts) & ~isin(stored, former)
+    kept |= isin(stored, np.asarray(edit.new_roots, dtype=NODE_ID))
     lost = gone[~kept]
     return findings_of(cg, Damage.DETACHED, lost)
 
@@ -1225,7 +1229,7 @@ def live(cg, roots: np.ndarray, time_stamp) -> np.ndarray:
     mask = np.zeros(roots.size, dtype=bool)
     known = roots != 0
     if known.any():
-        asked, at = np.unique(roots[known], return_inverse=True)
+        asked, at = unique(roots[known], return_inverse=True)
         latest = cg.is_latest_roots(asked, time_stamp=time_stamp)
         mask[known] = np.asarray(latest, dtype=bool)[at.reshape(-1)]
     return mask
@@ -1246,7 +1250,7 @@ def settled(
     if lost.size == 0:
         return held
     top = cg.meta.layer_count
-    forget(cg, np.union1d(lost, get_ancestors(cg, lost, top, time_stamp)))
+    forget(cg, union1d(lost, get_ancestors(cg, lost, top, time_stamp)))
     read = partial(
         cg.client.read_nodes,
         properties=[_CHILD, _NEW_PARENT],
@@ -1255,9 +1259,9 @@ def settled(
     over = get_ancestors(cg, lost, top, time_stamp)
     rows = read(node_ids=over)
     newer = [row[_NEW_PARENT][0].value for row in rows.values() if _NEW_PARENT in row]
-    newer = np.unique(np.concatenate([types.empty_1d, *newer])).astype(NODE_ID)
+    newer = unique(np.concatenate([types.empty_1d, *newer])).astype(NODE_ID)
     rows = {**rows, **read(node_ids=newer)}
-    ids = np.union1d(over, newer).tolist()
+    ids = union1d(over, newer).tolist()
     missing = [node for node in ids if _CHILD not in rows.get(node, {})]
     if missing:
         raise LockingError(f"An edit has not finished writing {missing}.")
@@ -1297,14 +1301,14 @@ def listed_root(cg, nodes: np.ndarray, time_stamp: datetime | None) -> np.ndarra
         climbing = (at != 0) & (cg.get_chunk_layers(at) < top)
         if not climbing.any():
             break
-        below = np.unique(at[climbing])
+        below = unique(at[climbing])
         parents = cg.get_parents(below, fail_to_zero=True, time_stamp=time_stamp)
         parents = np.asarray(parents, dtype=NODE_ID)
-        held = np.unique(parents[parents != 0])
+        held = unique(parents[parents != 0])
         listing = cg.get_children(held) if held.size else {}
         # A parent not listing its child holds nothing, whatever the child points to.
         kept = [
-            parent != 0 and np.isin(node, listing[parent]).item()
+            parent != 0 and isin(node, listing[parent]).item()
             for node, parent in zip(below, parents)
         ]
         step = np.where(np.array(kept, dtype=bool), parents, 0).astype(NODE_ID)
@@ -1330,16 +1334,16 @@ def no_supervoxel_edge(
     parents call one is no finding, and its history is asked only where they do not. That
     such an edge holds no two parts of a new parent together is `false_joins`'.
     """
-    judged = np.unique(writes.cx_cells[:, 0]).astype(NODE_ID)
+    judged = unique(writes.cx_cells[:, 0]).astype(NODE_ID)
     if judged.size == 0:
         return []
-    held = np.isin(tree.nodes[tree.cx_node], judged[cg.get_chunk_layers(judged) == 2])
+    held = isin(tree.nodes[tree.cx_node], judged[cg.get_chunk_layers(judged) == 2])
     held &= tree.partner_at >= 0
     nodes = tree.nodes[tree.cx_node[held]]
     layers, partners = tree.cx_layer[held], tree.cx_partner[held]
     if not evidence.repaired:
         return unbacked(cg, nodes, layers, partners, evidence)
-    kept = ~np.isin(nodes, new_nodes(cg))
+    kept = ~isin(nodes, new_nodes(cg))
     by_parents = Evidence(cg, evidence.time_stamp, evidence.removed)
     left = unbacked(cg, nodes[kept], layers[kept], partners[kept], by_parents)
     left = [(one.nodes[0], one.layer, to) for one in left for to in one.nodes[1:]]
@@ -1414,7 +1418,7 @@ def judge_stored(
         found = [*parent_links(tree), *listed_twice(tree), *placements(cg, tree)]
     else:
         found = _stored_rules(cg, tree, judged)
-    stale = np.unique(judged.among(tree.nodes[tree.judged()]))
+    stale = unique(judged.among(tree.nodes[tree.judged()]))
     low = cg.get_chunk_layers(stale) == 2
     return (
         tree,
@@ -1463,7 +1467,7 @@ class Asked:
         says whether `unresolved` takes those nothing replaces, for which a row asked
         without it, as one a longer path has since brought in, is asked again."""
         asked = {}
-        for layer in np.unique(tree.cx_layer[stale]).tolist():
+        for layer in unique(tree.cx_layer[stale]).tolist():
             at = stale & (tree.cx_layer == layer)
             rows = np.column_stack([tree.nodes[tree.cx_node[at]], tree.cx_partner[at]])
             rows = rows.astype(NODE_ID)
@@ -1473,7 +1477,7 @@ class Asked:
             new = ~in2d(rows, np.concatenate(before))
             if new.any():
                 # A node's cx edges at a layer are resolved from one another.
-                asked[layer] = rows[np.isin(rows[:, 0], rows[new, 0])]
+                asked[layer] = rows[isin(rows[:, 0], rows[new, 0])]
                 self._cx[tell, layer] = np.concatenate([before[0], rows[new]])
         if not asked:
             return
@@ -1490,7 +1494,7 @@ class Asked:
     def _name(self, layer: int, rows: np.ndarray) -> None:
         """Take in `rows`, a node and one now in its stale partner's place, at `layer`."""
         rows = np.concatenate([self._now.get(layer, types.empty_2d), both_ways(rows)])
-        self._now[layer] = np.unique(rows.astype(NODE_ID), axis=0)
+        self._now[layer] = unique(rows.astype(NODE_ID), axis=0)
 
     def _lost(self, tell, node, layer, why, lost, unpaired) -> None:
         """What stale resolution tells of `node`: nodes that sit apart from it, though in

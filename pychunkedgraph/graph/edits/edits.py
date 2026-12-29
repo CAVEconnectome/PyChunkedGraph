@@ -15,6 +15,13 @@ from collections import defaultdict
 import fastremap
 import numpy as np
 from kvdbclient.base import SharedCell
+from kvdbclient.id_arrays import (
+    find_sorted,
+    isin,
+    setdiff1d,
+    union1d,
+    unique,
+)
 from kvdbclient.overlap import Begun
 
 from ... import get_logger
@@ -37,7 +44,6 @@ from ..edges.utils import active_pairs, concatenate_cross_edge_dicts
 from ..edges.utils import cx_cells, cx_columns, cx_rows, flat, in2d_either_way
 from ..edges.utils import listing_index, merge_cross_edge_dicts
 from .. import basetypes
-from ..utils import find_sorted, unique
 from ..utils.flatgraph import components
 from .. import serializers
 from .dry_run import is_dry_run
@@ -86,11 +92,11 @@ def inactive_between(
     active ones tell, and the pairs `joined` beside them.
     """
     sides = components(np.concatenate([edges[active], joined]), svs)
-    sides = [side for side in sides if np.isin(svs, side).any()]
+    sides = [side for side in sides if isin(svs, side).any()]
     assert len(sides) == 2, "must be 2 components"
-    one, other = (np.isin(edges, side) for side in sides)
+    one, other = (isin(edges, side) for side in sides)
     between = (one & other[:, ::-1]).any(axis=1)
-    return np.unique(edges[~active & between], axis=0)
+    return unique(edges[~active & between], axis=0)
 
 
 def merge_preprocess(
@@ -116,9 +122,9 @@ def check_fake_edges(
 ) -> Tuple[Iterable[np.ndarray], Iterable]:
     """if no inactive edges found, add user input as fake edge."""
     if inactive_edges.size:
-        roots = np.unique(
+        roots = unique(
             cg.get_roots(
-                np.unique(inactive_edges),
+                unique(inactive_edges),
                 assert_roots=True,
                 time_stamp=parent_ts,
             )
@@ -161,8 +167,8 @@ def new_ids_by_chunk(cg, chunks: Iterable[int]) -> dict[int, list]:
     asked in a random order.
     """
     chunks = np.asarray(chunks, dtype=basetypes.NODE_ID)
-    unique, counts = np.unique(chunks, return_counts=True)
-    asked = list(zip(unique.tolist(), counts.tolist()))
+    chunks, counts = unique(chunks, return_counts=True)
+    asked = list(zip(chunks.tolist(), counts.tolist()))
     random.shuffle(asked)
     return {chunk: list(take(cg, chunk, count)) for chunk, count in asked}
 
@@ -188,13 +194,13 @@ def add_edges(
     edges, l2_cross_edges_d = _analyze_affected_edges(
         cg, atomic_edges, parent_ts=parent_ts
     )
-    l2ids = np.unique(edges)
+    l2ids = unique(edges)
     state_level2(cg, l2ids)
     if not allow_same_segment_merge and not stitch_mode:
         roots = cg.get_roots(l2ids, assert_roots=True, time_stamp=parent_ts)
-        assert np.unique(roots).size >= 2, (
+        assert unique(roots).size >= 2, (
             f"L2 IDs must belong to different roots; "
-            f"l2ids={l2ids.tolist()} all share root={np.unique(roots).tolist()}; "
+            f"l2ids={l2ids.tolist()} all share root={unique(roots).tolist()}; "
             f"parent_ts={parent_ts} op={operation_id}"
         )
 
@@ -233,7 +239,7 @@ def add_edges(
             new_cx_edges_d[layer] = edges
             assert np.all(edges[:, 0] == new_id), (
                 f"layer {layer} cross-edges[:, 0] must equal new_id={new_id}; "
-                f"got unique values {np.unique(edges[:, 0]).tolist()}"
+                f"got unique values {unique(edges[:, 0]).tolist()}"
             )
         set_cross_edges(cg, new_id, new_cx_edges_d, time_stamp=time_stamp)
 
@@ -280,10 +286,10 @@ def _split_l2_agglomeration(
     # if there aren't any, there must be no parents. XOR these 2 conditions.
     err = (
         f"got cross edges from more than one l2 node; op {operation_id}; "
-        f"unique_parents={np.unique(parents).tolist()} "
+        f"unique_parents={unique(parents).tolist()} "
         f"cross_edges_count={cross_edges.shape[0]}"
     )
-    assert (np.unique(parents).size == 1) != (cross_edges.size == 0), err
+    assert (unique(parents).size == 1) != (cross_edges.size == 0), err
 
     if cross_edges.size:
         # inactive edges must be filtered out: the parent climbs with its partners,
@@ -319,12 +325,12 @@ def _refuse_dropped(
     found = unbacked(cg, nodes, layers, partners, evidence)
     if not found:
         return
-    unled = np.unique(np.concatenate([one.ids[1:] for one in found]))
+    unled = unique(np.concatenate([one.ids[1:] for one in found]))
     judged = Staleness(cg, parent_ts)
     # A pair's climb ended at each of the others, so none of them is stale.
-    judged.current(np.setdiff1d(partners, unled))
+    judged.current(setdiff1d(partners, unled))
     stale = judged.among(unled)
-    left = [(one, one.ids[1:][~np.isin(one.ids[1:], stale)]) for one in found]
+    left = [(one, one.ids[1:][~isin(one.ids[1:], stale)]) for one in found]
     left = [Finding(f.kind, f.layer, [f.nodes[0], *ids]) for f, ids in left if ids.size]
     if not left:
         now, _ = get_latest_edges_wrapper(
@@ -353,11 +359,11 @@ def _filter_component_cross_edges(
     Filters cross edges for a connected component `cc_ids`
     from `cross_edges` of the complete chunk.
     """
-    mask = np.isin(cross_edges[:, 0], component_ids)
+    mask = isin(cross_edges[:, 0], component_ids)
     cross_edges_ = cross_edges[mask]
     cross_edge_layers_ = cross_edge_layers[mask]
     edges_d = {}
-    for layer in np.unique(cross_edge_layers_):
+    for layer in unique(cross_edge_layers_):
         edge_m = cross_edge_layers_ == layer
         _cross_edges = cross_edges_[edge_m]
         if _cross_edges.size:
@@ -434,11 +440,11 @@ def remove_edges(
             temp_map = dict(zip(svs, parents))
 
             edges = fastremap.remap(edges, temp_map, preserve_missing_labels=True)
-            edges = np.unique(edges, axis=0)
+            edges = unique(edges, axis=0)
             new_cx_edges_d[layer] = edges
             assert np.all(edges[:, 0] == new_id), (
                 f"layer {layer} cross-edges[:, 0] must equal new_id={new_id}; "
-                f"got unique values {np.unique(edges[:, 0]).tolist()}"
+                f"got unique values {unique(edges[:, 0]).tolist()}"
             )
         set_cross_edges(cg, new_id, new_cx_edges_d, time_stamp=time_stamp)
 
@@ -508,7 +514,7 @@ def _update_neighbor_cx_edges_single(
                 continue
             assert np.all(edges[:, 0] == partner), (
                 f"layer {layer} cross-edges[:, 0] must equal partner={partner}; "
-                f"got unique values {np.unique(edges[:, 0]).tolist()}"
+                f"got unique values {unique(edges[:, 0]).tolist()}"
             )
             if held_back and descendants is None:
                 # Sorted once for every partner of this node: a membership test
@@ -542,7 +548,7 @@ def _renamed_names(
     if descendants is not None:
         replaced = np.array(replaced + [new_id], dtype=basetypes.NODE_ID)
         replaced[find_sorted(descendants, replaced) >= 0] = new_id
-    return np.unique(np.asarray(replaced, dtype=basetypes.NODE_ID))
+    return unique(np.asarray(replaced, dtype=basetypes.NODE_ID))
 
 
 def _replaced_rows(
@@ -562,7 +568,7 @@ def _replaced_rows(
         flip_edge = np.array([partner, new_id], dtype=basetypes.NODE_ID)
         edges = np.concatenate([edges, [flip_edge]]).astype(basetypes.NODE_ID)
         edges[find_sorted(descendants, edges[:, 1]) >= 0, 1] = new_id
-    return np.unique(edges, axis=0)
+    return unique(edges, axis=0)
 
 
 def _resolve_replaced_names(
@@ -581,14 +587,14 @@ def _resolve_replaced_names(
     cells, gone, changed = {}, [types.empty_1d], defaultdict(set)
     for partner, layers in changed_layers.items():
         for layer in layers:
-            partners = np.unique(cx_edges_d[partner][layer][:, 1])
+            partners = unique(cx_edges_d[partner][layer][:, 1])
             replaced = partners[
                 judged.replaces(partners) & judged.known_stale(partners, True)
             ]
             if replaced.size:
                 cells[(partner, layer)] = partners
                 gone.append(replaced)
-    gone = np.unique(np.concatenate(gone))
+    gone = unique(np.concatenate(gone))
     for (partner, layer), partners in resolve_names(
         cg,
         cells,
@@ -617,7 +623,7 @@ def _held_above(
     partners, layers, new_ids = zip(*gained)
     made = new_nodes(cg)
     for line in _lines(cg, partners, layers, parent_ts)[1:]:
-        kept = (line != 0) & ~judged.replaces(line) & ~np.isin(line, made)
+        kept = (line != 0) & ~judged.replaces(line) & ~isin(line, made)
         for place in np.flatnonzero(kept):
             held[(line[place], layers[place])].append(new_ids[place])
     return held
@@ -643,7 +649,7 @@ def _keep_passed_over(
             left = [old for old in held if passed_over.get(old, layer + 1) <= layer]
             if left:
                 now = [*cx_edges_d[partner][layer][:, 1].tolist(), *left]
-                now = np.unique(np.array(now, dtype=basetypes.NODE_ID))
+                now = unique(np.array(now, dtype=basetypes.NODE_ID))
                 cx_edges_d[partner][layer] = cx_rows(partner, now)
 
 
@@ -693,7 +699,7 @@ def _update_neighbor_cx_edges(
         for partner_layers in newid_partner_info.values()
         for partner, layer in partner_layers.items()
     ]
-    sought = np.unique(np.concatenate([types.empty_1d, *sought]))
+    sought = unique(np.concatenate([types.empty_1d, *sought]))
     descendants_d = _get_descendants_batch(cg, new_ids, sought)
     changed_layers, gained, before = defaultdict(set), [], dict(cx_edges_d)
     for new_id in new_ids:
@@ -717,7 +723,7 @@ def _update_neighbor_cx_edges(
         cx_edges_d.update(unread)
     for (node, layer), names in above.items():
         edges = cx_edges_d[node].get(layer, types.empty_2d)
-        partners = np.union1d(edges[:, 1], names).astype(basetypes.NODE_ID)
+        partners = union1d(edges[:, 1], names).astype(basetypes.NODE_ID)
         cx_edges_d[node] = {**cx_edges_d[node], layer: cx_rows(node, partners)}
         changed_layers[node].add(layer)
     if passed_over:
@@ -851,7 +857,7 @@ class CreateParentNodes:
         siblings, over = flat([listed[parent] for parent in parents], over)
         kept = ~self._stale_partners.replaces(siblings)
         siblings, over = siblings[kept], over[kept]
-        nodes = np.unique(np.concatenate([siblings, self._new_l2_ids]))
+        nodes = unique(np.concatenate([siblings, self._new_l2_ids]))
         stored = self.cg.get_cross_chunk_edges(nodes, time_stamp=self._last_ts)
         holders, layers, partners = cx_columns(cx_cells(stored))
         if self._ahead is not None:
@@ -888,7 +894,7 @@ class CreateParentNodes:
         at = find_sorted(siblings[order], holders)
         floors = np.full(holders.size, 2)
         floors[at >= 0] = over[order][at[at >= 0]]
-        nodes = np.unique(partners[layers >= floors])
+        nodes = unique(partners[layers >= floors])
         nodes = nodes[self.cg.get_chunk_layers(nodes) == 2]
         return nodes[~self._stale_partners.replaces(nodes)]
 
@@ -901,10 +907,10 @@ class CreateParentNodes:
     ):
         # A new child carries old identities up, and in a repair a kept one that of the
         # node it was under, which may have no new child.
-        mask = np.isin(children, self._new_ids_d[layer])
+        mask = isin(children, self._new_ids_d[layer])
         carried = [self._new_old_id_d[child_id] for child_id in children[mask]]
         if self._repaired:
-            kept = children[~np.isin(children, new_nodes(self.cg))]
+            kept = children[~isin(children, new_nodes(self.cg))]
             carried.append(self._stored_parents(kept).tolist())
         for child_old_ids in carried:
             for id_ in child_old_ids:
@@ -932,7 +938,7 @@ class CreateParentNodes:
         if nodes.size == 0:
             return nodes
         parents = self.cg.get_parents(nodes, time_stamp=self._last_ts, stored=True)
-        return np.unique(np.asarray(parents, dtype=basetypes.NODE_ID))
+        return unique(np.asarray(parents, dtype=basetypes.NODE_ID))
 
     def _left_children(self, layer: int) -> np.ndarray:
         """
@@ -948,7 +954,7 @@ class CreateParentNodes:
         children = self.cg.get_children(over, flatten=True) if over.size else over
         children = np.asarray(children, dtype=basetypes.NODE_ID)
         children = children[~self._stale_partners.replaces(children)]
-        return np.setdiff1d(children, np.array(list(self._homed), basetypes.NODE_ID))
+        return setdiff1d(children, np.array(list(self._homed), basetypes.NODE_ID))
 
     def _get_connected_components(
         self, node_ids: np.ndarray, layer: int, cx_edges: np.ndarray
@@ -970,9 +976,9 @@ class CreateParentNodes:
         grouped = [types.empty_2d]
         while cx_edges.size:
             replaced = self._replaced_partners(cx_edges[:, 1], members, layer)
-            cx_edges = cx_edges[~np.isin(cx_edges[:, 1], replaced)]
+            cx_edges = cx_edges[~isin(cx_edges[:, 1], replaced)]
             grouped.append(cx_edges)
-            joining = np.setdiff1d(cx_edges[:, 1], members)
+            joining = setdiff1d(cx_edges[:, 1], members)
             if joining.size == 0:
                 break
             members = np.concatenate([members, joining])
@@ -1012,7 +1018,7 @@ class CreateParentNodes:
         Those of `partners` outside `node_ids`, the nodes being grouped, sorted into those
         this edit replaces and, of the rest, those a parent outside this edit keeps.
         """
-        outside = np.unique(partners[~np.isin(partners, node_ids)])
+        outside = unique(partners[~isin(partners, node_ids)])
         replaced = self._stale_partners.replaces(outside)
         return outside[replaced], self._kept_by_another_parent(outside[~replaced])
 
@@ -1058,7 +1064,7 @@ class CreateParentNodes:
             return
         current = ~self._stale_partners.replaces(partners)
         stale = self._stale_partners.among(partners[current])
-        current[current] = ~np.isin(partners[current], stale)
+        current[current] = ~isin(partners[current], stale)
         found = unbacked(
             self.cg,
             nodes[current],
@@ -1080,18 +1086,18 @@ class CreateParentNodes:
         old_ids = flip_ids(self._new_old_id_d, new_ids)
         # get their parents, then children of those parents
         old_parents = self.cg.get_parents(old_ids, time_stamp=self._last_ts)
-        siblings = self.cg.get_children(np.unique(old_parents), flatten=True)
+        siblings = self.cg.get_children(unique(old_parents), flatten=True)
         # An old node the edit replaces is no sibling: new IDs stand for it here, or none
         # does, when the new parents of all its children are above this layer.
         siblings = siblings[~self._stale_partners.replaces(siblings)]
         siblings = siblings[self.cg.get_chunk_layers(siblings) == layer]
         kept = self._kept_by_another_parent(siblings)
-        self._claimed(np.unique(kept), layer, Damage.KEPT_SIBLING)
+        self._claimed(unique(kept), layer, Damage.KEPT_SIBLING)
         node_ids = [flip_ids(self._old_new_id_d, old_ids), siblings, new_ids]
         node_ids = np.concatenate(node_ids).astype(basetypes.NODE_ID)
-        node_ids = np.unique(node_ids)
+        node_ids = unique(node_ids)
         layer_mask = self.cg.get_chunk_layers(node_ids) == layer
-        return np.union1d(node_ids[layer_mask], self._left_children(layer))
+        return union1d(node_ids[layer_mask], self._left_children(layer))
 
     def _latest_cross_edges(self, node_ids: np.ndarray) -> tuple[dict, np.ndarray]:
         """
@@ -1122,7 +1128,7 @@ class CreateParentNodes:
                 # A replaced partner can be one the cell kept: each row once, as every
                 # other cx writer writes it.
                 own = layer_edges[layer_edges[:, 0] == node].reshape(-1, 2)
-                latest[lyr] = np.unique(own, axis=0)
+                latest[lyr] = unique(own, axis=0)
             set_cross_edges(self.cg, node, latest, time_stamp=self._time_stamp)
         return updated_cx_edges, edge_nodes
 
@@ -1152,7 +1158,7 @@ class CreateParentNodes:
                 if len(edges) == 0:
                     continue
                 # Filter to edges whose source is one of this parent's children
-                mask = np.isin(edges[:, 0], list(children_set))
+                mask = isin(edges[:, 0], list(children_set))
                 if not np.any(mask):
                     continue
 
@@ -1160,10 +1166,10 @@ class CreateParentNodes:
                 pedges = fastremap.remap(
                     pedges, edge_parents_d, preserve_missing_labels=True
                 )
-                parent_cx_edges_d[layer] = np.unique(pedges, axis=0)
+                parent_cx_edges_d[layer] = unique(pedges, axis=0)
                 assert np.all(
                     pedges[:, 0] == new_id
-                ), f"OP {self._opid}: mismatch {new_id} != {np.unique(pedges[:, 0])}"
+                ), f"OP {self._opid}: mismatch {new_id} != {unique(pedges[:, 0])}"
             set_cross_edges(
                 self.cg, new_id, parent_cx_edges_d, time_stamp=self._time_stamp
             )
@@ -1355,7 +1361,7 @@ class CreateParentNodes:
             return self._new_l2_ids
         listed, holders = listing_index(self.cg.get_children(upper))
         new = np.concatenate([self._new_l2_ids, upper])
-        nodes, found = np.setdiff1d(upper, holders[np.isin(listed, new)]), []
+        nodes, found = setdiff1d(upper, holders[isin(listed, new)]), []
         while nodes.size:
             children = self.cg.get_children(nodes)
             nodes = np.array([children[n][0] for n in nodes], dtype=basetypes.NODE_ID)
@@ -1418,9 +1424,9 @@ class CreateParentNodes:
         """The roots the new roots replace, each once."""
         new_roots = self._new_ids_d[self.cg.meta.layer_count]
         if self._held is None:
-            return np.unique(flip_ids(self._new_old_id_d, new_roots))
+            return unique(flip_ids(self._new_old_id_d, new_roots))
         formers = self._formers(new_roots).values()
-        return np.unique(np.concatenate([types.empty_1d, *formers]))
+        return unique(np.concatenate([types.empty_1d, *formers]))
 
     def _formers(self, new_roots: Iterable[int]) -> dict[int, np.ndarray]:
         """
@@ -1432,12 +1438,12 @@ class CreateParentNodes:
         ended = self._stale_partners.replaces(were)
         nodes, were = nodes[ended], were[ended]
         gone = self._stale_partners.replaces(nodes)
-        lists = self.cg.get_children(np.unique(nodes[gone]))
+        lists = self.cg.get_children(unique(nodes[gone]))
         svs, over = flat([lists[node] for node in nodes[gone]], were[gone])
         now = np.concatenate([nodes[~gone], svs]).astype(basetypes.NODE_ID)
         tops = self.cg.get_roots(now, time_stamp=self._last_ts)
         rows = np.column_stack([tops, np.concatenate([were[~gone], over])])
-        rows = np.unique(rows, axis=0).astype(basetypes.NODE_ID)
+        rows = unique(rows, axis=0).astype(basetypes.NODE_ID)
         return {int(root): rows[rows[:, 0] == root, 1] for root in new_roots}
 
     def facts(self, new_roots: Iterable[int]) -> EditFacts:
@@ -1504,7 +1510,7 @@ class CreateParentNodes:
                 attributes.Hierarchy.FormerParent: former,
                 attributes.OperationLogs.OperationID: self._opid,
             }
-        for old in np.unique(np.concatenate([types.empty_1d, *formers.values()])):
+        for old in unique(np.concatenate([types.empty_1d, *formers.values()])):
             made = [root for root, former in formers.items() if old in former]
             rows[old, self._time_stamp] = {
                 attributes.Hierarchy.NewParent: np.array(made, dtype=basetypes.NODE_ID),

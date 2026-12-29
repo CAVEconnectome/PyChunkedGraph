@@ -4,8 +4,7 @@ from itertools import combinations, chain
 
 import fastremap
 import numpy as np
-
-from . import unique
+from kvdbclient.id_arrays import intersect1d, isin, unique
 
 
 def build_gt_graph(
@@ -122,9 +121,9 @@ def neighboring_edges(graph, vertex_id):
 
 
 def intersect_nodes(paths_v_s, paths_v_y):
-    inds_s = np.unique([int(v) for v in chain.from_iterable(paths_v_s)])
-    inds_y = np.unique([int(v) for v in chain.from_iterable(paths_v_y)])
-    return np.intersect1d(inds_s, inds_y)
+    inds_s = unique([int(v) for v in chain.from_iterable(paths_v_s)])
+    inds_y = unique([int(v) for v in chain.from_iterable(paths_v_y)])
+    return intersect1d(inds_s, inds_y)
 
 
 def harmonic_mean_paths(x):
@@ -179,14 +178,14 @@ def remove_overlapping_edges(paths_v_s, paths_e_s, paths_v_y, paths_e_y):
             [
                 e
                 for e in chain.from_iterable(paths_e_s)
-                if not np.any(np.isin([int(e.source()), int(e.target())], iverts))
+                if not np.any(isin([int(e.source()), int(e.target())], iverts))
             ]
         ]
         path_e_y_out = [
             [
                 e
                 for e in chain.from_iterable(paths_e_y)
-                if not np.any(np.isin([int(e.source()), int(e.target())], iverts))
+                if not np.any(isin([int(e.source()), int(e.target())], iverts))
             ]
         ]
         return path_e_s_out, path_e_y_out, True
@@ -196,7 +195,7 @@ def check_connectedness(vertices, edges, expected_number=1):
     """Returns True if the augmenting edges still form a single connected component"""
     from ._graph_tool import Graph, topology
 
-    paths_inds = np.unique([int(v) for v in chain.from_iterable(vertices)])
+    paths_inds = unique([int(v) for v in chain.from_iterable(vertices)])
     edge_list_inds = np.array(
         [[int(e.source()), int(e.target())] for e in chain.from_iterable(edges)]
     )
@@ -227,7 +226,7 @@ def adjust_affinities(graph, capacity, paths_e, value=np.finfo(np.float32).max):
     )
     if len(e_array) > 0:
         e_array = np.sort(e_array, axis=1)
-        e_array = np.unique(e_array, axis=0)
+        e_array = unique(e_array, axis=0)
         e_list = [graph.edge(e[0], e[1]) for e in e_array]
     else:
         e_list = []
@@ -240,7 +239,7 @@ def adjust_affinities(graph, capacity, paths_e, value=np.finfo(np.float32).max):
 
 
 def flatten_edge_list(paths_e):
-    return np.unique(
+    return unique(
         [
             (int(e.source()), int(e.target()))
             for e in chain.from_iterable(x for x in paths_e)

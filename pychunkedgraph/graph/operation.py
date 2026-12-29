@@ -20,6 +20,7 @@ from typing import Optional
 from typing import Sequence
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, unique
 from pychunkedgraph import get_logger
 
 from .edits import err_dump
@@ -697,7 +698,7 @@ class GraphEditOperation(ABC):
                     unsure or scope.findings,
                 )
                 raise RuntimeError(unproved) from unproved
-            left = np.setdiff1d(scope.roots, lock.locked_root_ids)
+            left = setdiff1d(scope.roots, lock.locked_root_ids)
             if left.size == 0:
                 break
             lock.hold(left)
@@ -826,7 +827,7 @@ class GraphEditOperation(ABC):
         # What this edit kept can be from before the one that holds its objects.
         forget(self.cg)
         roots = self.cg.get_whole_roots(np.concatenate(self._sides()))
-        roots, finished = np.unique(roots[roots != 0]), None
+        roots, finished = unique(roots[roots != 0]), None
         for dead in unfinished.dead_holders(self.cg, roots):
             try:
                 finished = self.finish(self.cg, dead, publish)
@@ -887,7 +888,7 @@ class GraphEditOperation(ABC):
         )
         operation.privileged_mode = True
         before = unfinished.just_before(row[logs.OperationTimeStamp])
-        old_roots = np.unique(
+        old_roots = unique(
             cg.get_roots(
                 np.concatenate(operation._sides()), assert_roots=True, time_stamp=before
             )
@@ -899,7 +900,7 @@ class GraphEditOperation(ABC):
             landed = unfinished.landed_roots(cg, operation_id, old_roots)
             operation._finishing = _Finishing(publish, landed)
             result = operation.execute(operation_id=operation_id, parent_ts=before)
-        for root in np.unique([*old_roots, *landed, *operation._replay_held]):
+        for root in unique([*old_roots, *landed, *operation._replay_held]):
             cg.client.unlock_root(root, operation_id)
             cg.client.unlock_indefinitely_locked_root(root, operation_id)
         return result
@@ -1178,7 +1179,7 @@ class MergeOperation(GraphEditOperation):
         return not self.allow_same_segment_merge and bool(np.all(one == other))
 
     def _update_root_ids(self) -> np.ndarray:
-        root_ids = np.unique(
+        root_ids = unique(
             self.cg.get_roots(
                 self.added_edges.ravel(), assert_roots=True, time_stamp=self.parent_ts
             )
@@ -1392,7 +1393,7 @@ class MulticutOperation(GraphEditOperation):
 
     def _is_made(self) -> bool:
         one, other = (self.cg.get_roots(side) for side in self._sides())
-        return not np.isin(one, other).any()
+        return not isin(one, other).any()
 
     def _update_root_ids(self) -> np.ndarray:
         sink_and_source_ids = np.concatenate((self.source_ids, self.sink_ids)).astype(
@@ -1476,9 +1477,9 @@ class MulticutOperation(GraphEditOperation):
         if twice.size and not (repair is not None and repair.retry):
             # The repair judges the object along the cut too.
             ends = self.cg.get_parents(
-                np.unique(self.removed_edges), time_stamp=self.parent_ts
+                unique(self.removed_edges), time_stamp=self.parent_ts
             )
-            state_level2(self.cg, np.unique(ends))
+            state_level2(self.cg, unique(ends))
             raise ListedTwice(twice)
         return self._build(operation_id, timestamp, repair, removed=self.removed_edges)
 
@@ -1739,7 +1740,7 @@ class UndoOperation(_Superseding):
             raise PreconditionError("All edges must exist.")
         if not np.all(active == merges):
             return False
-        roots = np.unique(self.cg.get_roots(edges.ravel(), time_stamp=parent_ts))
+        roots = unique(self.cg.get_roots(edges.ravel(), time_stamp=parent_ts))
         if not unfinished.are_whole(self.cg, roots).all():
             raise LockingError("An edit has not finished writing these objects.")
         return True

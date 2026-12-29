@@ -14,6 +14,8 @@ from collections import defaultdict
 
 import fastremap
 import numpy as np
+from kvdbclient import id_arrays
+from kvdbclient.id_arrays import find_sorted, isin, union1d, unique
 
 from . import Edges
 from . import EDGE_TYPES
@@ -22,7 +24,6 @@ from pychunkedgraph.graph import types
 from ..chunks import utils as chunk_utils
 from ..exceptions import ListedTwice
 from ..meta import ChunkedGraphMeta
-from ..utils import find_sorted
 
 #: The types of an edge file whose edges join supervoxels of two chunks.
 _CROSSING = (EDGE_TYPES.between_chunk, EDGE_TYPES.cross_chunk)
@@ -38,10 +39,11 @@ def starting_in(edges: Edges, of: np.ndarray) -> Edges:
     firsts = edges.node_ids1
     if firsts.size == 0 or of.size == 0:
         return edges[np.zeros(firsts.size, dtype=bool)]
-    # One file's first ends lie close: numpy looks those of `of` near them up in a table.
+    # One file's first ends lie close, so few of `of`, which can be a large object's every
+    # supervoxel, are looked among.
     low = np.searchsorted(of, firsts.min())
     high = np.searchsorted(of, firsts.max(), side="right")
-    return edges[np.isin(firsts, of[low:high])]
+    return edges[isin(firsts, of[low:high])]
 
 
 def concatenate_chunk_edges(
@@ -73,7 +75,7 @@ def concatenate_cross_edge_dicts(
         edge_lists = [np.asarray(e, dtype=basetypes.NODE_ID) for e in edge_lists]
         edges = np.concatenate(edge_lists)
         if unique:
-            edges = np.unique(edges, axis=0)
+            edges = id_arrays.unique(edges, axis=0)
         result_d[layer] = edges
     return result_d
 
@@ -83,7 +85,7 @@ def merge_cross_edge_dicts(x_edges_d1: Dict, x_edges_d2: Dict) -> Dict:
     Combines two cross chunk dictionaries of form
     {node_id: {layer id : edge list}}.
     """
-    node_ids = np.unique(
+    node_ids = unique(
         np.array(
             list(x_edges_d1.keys()) + list(x_edges_d2.keys()), dtype=basetypes.NODE_ID
         )
@@ -212,7 +214,7 @@ def sharing(index: Tuple[np.ndarray, np.ndarray]) -> np.ndarray:
     """The nodes of `index`, a `listing_index`, whose arrays hold an id another's does."""
     ids, holders = index
     again = (ids[1:] == ids[:-1]) & (holders[1:] != holders[:-1])
-    return np.union1d(holders[1:][again], holders[:-1][again])
+    return union1d(holders[1:][again], holders[:-1][again])
 
 
 def sole_listers(lists: dict[int, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
@@ -241,7 +243,7 @@ def edge_file_pairs(
     one supervoxel. Slow, since it reads the bucket: a caller passes every node it needs
     in one call.
     """
-    chunks = np.unique(cg.get_chunk_ids_from_node_ids(nodes))
+    chunks = unique(cg.get_chunk_ids_from_node_ids(nodes))
     cg.read_chunk_edges_ahead(chunks)
     lists = cg.get_children(nodes)
     index = sole_listers(lists)
@@ -319,7 +321,7 @@ def _pairs_as_numbers(
     `one` and `other`, N x 2 NODE_ID arrays, as one number a row each, in order, equal
     exactly where their rows are equal: from the ranks of a row's two ids among all ids.
     """
-    ids, ranks = np.unique(np.concatenate([one, other]).ravel(), return_inverse=True)
+    ids, ranks = unique(np.concatenate([one, other]).ravel(), return_inverse=True)
     # Numbers compare far faster than pairs, which numpy compares field by field.
     numbers = ranks[0::2] * len(ids) + ranks[1::2]
     return numbers[: len(one)], numbers[len(one) :]
@@ -328,7 +330,7 @@ def _pairs_as_numbers(
 def in2d(arr1: np.ndarray, arr2: np.ndarray) -> np.ndarray:
     """Whether each row of `arr1`, an N x 2 NODE_ID array, is a row of `arr2`."""
     one, other = _pairs_as_numbers(_node_pairs(arr1), _node_pairs(arr2))
-    return np.isin(one, other)
+    return isin(one, other)
 
 
 def unmatched_sources(one: np.ndarray, other: np.ndarray) -> np.ndarray:
@@ -339,7 +341,7 @@ def unmatched_sources(one: np.ndarray, other: np.ndarray) -> np.ndarray:
     one, other = _node_pairs(one), _node_pairs(other)
     of_one, of_other = _pairs_as_numbers(one, other)
     return np.concatenate(
-        [one[~np.isin(of_one, of_other), 0], other[~np.isin(of_other, of_one), 0]]
+        [one[~isin(of_one, of_other), 0], other[~isin(of_other, of_one), 0]]
     )
 
 

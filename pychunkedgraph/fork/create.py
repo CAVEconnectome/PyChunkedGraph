@@ -7,7 +7,7 @@ from datetime import datetime
 from cloudfiles import CloudFiles
 from kvdbclient.exceptions import PreconditionError
 from kvdbclient.fork.marker import ForkMarker, Hop, MarkerState
-from kvdbclient.safe_time import safe_time
+from kvdbclient.fork.safe_time import safe_time
 
 from pychunkedgraph.graph import BackendClientInfo, ChunkedGraph
 from pychunkedgraph.graph import get_client_class, get_default_client_info

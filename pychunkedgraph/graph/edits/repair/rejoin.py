@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import NamedTuple
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, unique
 
 from ... import basetypes
 from ... import types
@@ -33,13 +34,13 @@ def held_elsewhere(cg, stale: np.ndarray, parent_ts) -> tuple[np.ndarray, np.nda
     def taken_now() -> np.ndarray:
         parents = cg.get_parents(svs, time_stamp=parent_ts, fail_to_zero=True)
         parents = np.asarray(parents, dtype=NODE_ID)
-        now = np.unique(parents[parents != 0])
+        now = unique(parents[parents != 0])
         held = now[live(cg, listed_root(cg, now, parent_ts), parent_ts)]
-        return np.isin(parents, held) & (parents != holders)
+        return isin(parents, held) & (parents != holders)
 
     taken = settled(cg, svs, taken_now, parent_ts)
-    gone = np.setdiff1d(stale, holders[~taken])
-    rows = np.column_stack([holders, svs])[taken & ~np.isin(holders, gone)]
+    gone = setdiff1d(stale, holders[~taken])
+    rows = np.column_stack([holders, svs])[taken & ~isin(holders, gone)]
     return gone, rows
 
 
@@ -53,7 +54,7 @@ class _Parents:
     def __init__(self, tree: Tree, up: np.ndarray) -> None:
         self._layers, self._up = tree.layers, up
         # A parent's children are those of its list whose own cells say so.
-        rows = np.unique(tree.lists, axis=0)
+        rows = unique(tree.lists, axis=0)
         self._rows = rows[up[rows[:, 1]] == rows[:, 0]]
         self._size = np.bincount(self._rows[:, 0], minlength=tree.nodes.size)
         self._given: dict[int, int] = {}
@@ -121,7 +122,7 @@ class _Parents:
 
     def taken(self) -> dict[int, int]:
         """Each node whose parent is another than its own cell says, with that one."""
-        left = self._rows[np.isin(self._rows[:, 0], list(self.into)), 1]
+        left = self._rows[isin(self._rows[:, 0], list(self.into)), 1]
         children = {*left.tolist(), *self._given} - self.into.keys()
         over = {child: self.over(child) for child in sorted(children)}
         return {child: at for child, at in over.items() if at != self._up[child]}
@@ -157,18 +158,18 @@ def _parted(cg, tree: Tree, by_own: Tree, parents: _Parents, parent_ts) -> np.nd
     rows = (over[:, 0] != over[:, 1]) & (tops >= 0).all(axis=1)
     # Only below a path node was each child's parent cell read.
     rows &= (tree.kind[over] == PATH).all(axis=1)
-    edges = np.unique(np.column_stack([layer, *ends, *stored])[rows], axis=0)
+    edges = unique(np.column_stack([layer, *ends, *stored])[rows], axis=0)
     # Each edge once, its lower end first.
     back = edges[:, 1] > edges[:, 2]
     edges[back] = edges[back][:, [0, 2, 1, 4, 3]]
-    edges = np.unique(edges, axis=0)
+    edges = unique(edges, axis=0)
     # A supervoxel edge joins its ends' nodes at the one layer their chunks part at.
     edges = edges[_part_at(cg, tree.nodes[edges[:, 3:]], edges[:, 0])]
-    asked, at = np.unique(edges[:, [0, 3, 4]], axis=0, return_inverse=True)
+    asked, at = unique(edges[:, [0, 3, 4]], axis=0, return_inverse=True)
     layer, node, partner = asked.T
     asked = [tree.nodes[node], layer.astype(NODE_ID), tree.nodes[partner]]
     joined = backed(cg, np.column_stack(asked), parent_ts)
-    return np.unique(edges[joined[at.reshape(-1)], :3], axis=0)
+    return unique(edges[joined[at.reshape(-1)], :3], axis=0)
 
 
 class Rejoined(NamedTuple):
@@ -188,7 +189,7 @@ class Rejoined(NamedTuple):
         rows = tree.lists[named]
         # Only below a path node was each child's parent cell read.
         holding = ((tree.layers == 2) | (tree.kind != PATH)) & ~tree.marked(gone)
-        for layer in np.unique(tree.layers[tree.layers > 2]):
+        for layer in unique(tree.layers[tree.layers > 2]):
             up = rows[tree.layers[rows[:, 0]] == layer]
             holding[up[holding[up[:, 1]], 0]] = True
         return holding
@@ -230,10 +231,10 @@ def rejoined(cg, tree: Tree, parent_ts) -> Rejoined:
     own = tree.own.copy()
     own[child] = tree.nodes[parent]
     # A child leaves the list its own cell named, and stays wrong in any other.
-    left = np.isin(tree.lists[:, 1], child)
+    left = isin(tree.lists[:, 1], child)
     left &= by_own.up[tree.lists[:, 1]] == tree.lists[:, 0]
     lists = np.concatenate([tree.lists[~left], np.column_stack([parent, child])])
-    lists = np.unique(lists, axis=0)
+    lists = unique(lists, axis=0)
     moved = dict(zip(tree.nodes[child].tolist(), tree.nodes[parent].tolist()))
     into, _ = parents.arrays()
     emptied = {at: int(into[at]) for at in parents.into}

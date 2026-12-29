@@ -3,6 +3,7 @@ from typing import Sequence
 from typing import Iterable
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from . import utils
 from ..meta import ChunkedGraphMeta
@@ -68,7 +69,7 @@ def get_parent_chunk_id_multiple(
     """Parent chunk IDs for multiple nodes. Assumes nodes at same layer."""
 
     node_layers = utils.get_chunk_layers(meta, node_or_chunk_ids)
-    assert np.unique(node_layers).size == 1, np.unique(node_layers)
+    assert unique(node_layers).size == 1, unique(node_layers)
     parent_layer = node_layers[0] + 1
     coords = utils.get_chunk_coordinates_multiple(meta, node_or_chunk_ids)
     coords = coords // meta.graph_config.FANOUT

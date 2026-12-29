@@ -5,6 +5,7 @@ from collections import defaultdict
 
 import numpy as np
 from kvdbclient.base import LOCK_WORKERS, fan_out
+from kvdbclient.id_arrays import union1d, unique
 
 from pychunkedgraph import get_logger
 
@@ -46,7 +47,7 @@ def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
     found = defaultdict(lambda: empty_1d)
     for root in root_ids:
         later = np.array(list(nx.descendants(graph, root)), dtype=np.uint64)
-        found[root] = np.unique(later)
+        found[root] = unique(later)
     return found
 
 
@@ -145,7 +146,7 @@ class RootLock:
         try:
             self.future_root_ids_d = _replaced_by(self.cg, self.root_ids)
             later = np.concatenate([empty_1d, *self.future_root_ids_d.values()])
-            whole = are_whole(self.cg, np.unique(later)).all()
+            whole = are_whole(self.cg, unique(later)).all()
         except KeyError:
             # The walk reads the children cell of each root that replaced one of these.
             whole = False
@@ -176,7 +177,7 @@ class RootLock:
                 f"Could not lock the trees to repair, {np.asarray(root_ids).tolist()}."
             )
         held = np.asarray(self.locked_root_ids, dtype=np.uint64)
-        self.locked_root_ids = np.union1d(held, root_ids)
+        self.locked_root_ids = union1d(held, root_ids)
 
     def __exit__(self, exception_type, exception_value, traceback):
         if is_dry_run():

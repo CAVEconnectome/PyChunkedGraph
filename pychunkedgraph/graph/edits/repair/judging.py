@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, union1d, unique
 
 from ... import basetypes
 from ... import types
@@ -68,7 +69,7 @@ class Met:
         self.findings = tuple(found for found in stored if found.kind in PROVABLE)
         led = nodes_of(found for found in stored if found.kind not in PROVABLE)
         made = np.array(list(first.made | first.created), dtype=NODE_ID)
-        self.seeds = np.union1d(first.level2, np.setdiff1d(led, made)).astype(NODE_ID)
+        self.seeds = union1d(first.level2, setdiff1d(led, made)).astype(NODE_ID)
         self.last: Scope | None = None
         self._judged: set[Finding] = set()
 
@@ -107,13 +108,13 @@ def _listing_chains(cg, roots: np.ndarray, sought: np.ndarray) -> np.ndarray:
         listed, listing = flat([children[node] for node in nodes], nodes)
         links.append(np.column_stack([listing, listed]))
         upper = listed[cg.get_chunk_layers(listed) > 2]
-        nodes = np.setdiff1d(upper, seen)
-        seen = np.union1d(seen, nodes)
+        nodes = setdiff1d(upper, seen)
+        seen = union1d(seen, nodes)
     links = np.concatenate(links).astype(NODE_ID)
     chain, under = types.empty_1d, sought
     while under.size:
-        under = np.setdiff1d(links[np.isin(links[:, 1], under), 0], chain)
-        chain = np.union1d(chain, under)
+        under = setdiff1d(links[isin(links[:, 1], under), 0], chain)
+        chain = union1d(chain, under)
     return chain
 
 
@@ -126,12 +127,12 @@ def _decided(tree: Tree, findings: list[Finding]) -> np.ndarray:
     apart = [found.ids for found in findings if found.kind is Damage.GROUP_APART]
     at = tree.find(nodes_of(findings))
     parents = tree.find(np.concatenate([types.empty_1d, *apart]))
-    at = np.union1d(at[at >= 0], tree.children_of(parents[parents >= 0]))
+    at = union1d(at[at >= 0], tree.children_of(parents[parents >= 0]))
     while True:
-        listing = np.setdiff1d(tree.listing_parents_of(at), at)
+        listing = setdiff1d(tree.listing_parents_of(at), at)
         if listing.size == 0:
             return tree.nodes[at.astype(np.int64)]
-        at = np.union1d(at, listing)
+        at = union1d(at, listing)
 
 
 class _Reach:
@@ -145,20 +146,20 @@ class _Reach:
 
     def __init__(self, cg, roots: np.ndarray, seeds: np.ndarray, parent_ts) -> None:
         self._cg, self._parent_ts = cg, parent_ts
-        self.roots = np.unique(np.asarray(roots, dtype=NODE_ID))
+        self.roots = unique(np.asarray(roots, dtype=NODE_ID))
         self.seeds = self.path = types.empty_1d
         self._lengthen(types.empty_1d, seeds)
 
     def _lengthen(self, roots: np.ndarray, seeds: np.ndarray) -> bool:
         """Judge `roots` too, and along `seeds`; whether a root or the path is new."""
         cg, before = self._cg, self.path
-        self.roots = np.union1d(self.roots, roots).astype(NODE_ID)
-        self.seeds = np.union1d(self.seeds, seeds).astype(NODE_ID)
+        self.roots = union1d(self.roots, roots).astype(NODE_ID)
+        self.seeds = union1d(self.seeds, seeds).astype(NODE_ID)
         # A climb ends at a node with no stored parent, as one of a dead tree can be.
         lines = get_ancestors(cg, self.seeds, cg.meta.layer_count, self._parent_ts)
-        lines = np.union1d(self.seeds, lines)
+        lines = union1d(self.seeds, lines)
         chains = _listing_chains(cg, self.roots, lines)
-        self.path = np.unique(np.concatenate([self.roots, lines, chains]))
+        self.path = unique(np.concatenate([self.roots, lines, chains]))
         return roots.size > 0 or not np.array_equal(before, self.path)
 
     def grow(
@@ -170,9 +171,9 @@ class _Reach:
         """
         cg, nodes = self._cg, nodes_of(findings)
         tops = roots_of(cg, nodes, self._parent_ts)
-        held = np.unique(tops[live(cg, tops, self._parent_ts)])
+        held = unique(tops[live(cg, tops, self._parent_ts)])
         seeds = np.concatenate([nodes, _decided(tree, findings), stale])
-        return self._lengthen(np.setdiff1d(held, self.roots), seeds)
+        return self._lengthen(setdiff1d(held, self.roots), seeds)
 
 
 def judge_involved(cg, roots: np.ndarray, parent_ts, met: Met) -> Scope:
@@ -283,7 +284,7 @@ def _proved_apart(
             continue
         first = len(sides)
         for at, held in zip(parents, groups):
-            rest = [np.setdiff1d(tree.children_of(at), group) for group in held]
+            rest = [setdiff1d(tree.children_of(at), group) for group in held]
             sides += [
                 (tree.nodes[one], tree.nodes[two]) for one, two in zip(held, rest)
             ]

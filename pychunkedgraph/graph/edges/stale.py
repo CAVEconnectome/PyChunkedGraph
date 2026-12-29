@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Callable, Iterable, NamedTuple
 
 import numpy as np
+from kvdbclient.id_arrays import find_sorted, isin, union1d, unique
 from cachetools import LRUCache
 
 from pychunkedgraph import get_logger
@@ -23,7 +24,7 @@ from pychunkedgraph.graph import types
 
 from ..cache import new_nodes
 from ..chunks.hierarchy import get_chunk_coords_over
-from ..utils import find_sorted, get_parents_at_timestamp, parents_by_time
+from ..utils import get_parents_at_timestamp, parents_by_time
 from .utils import active_pairs, cx_rows, edge_file_pairs, flat, in2d
 
 logger = get_logger(__name__)
@@ -79,7 +80,7 @@ def get_ancestors(
     passed = [types.empty_1d]
     for _, parents in _climb(cg, nodes, layer, parent_ts, False):
         passed.append(parents)
-    return np.unique(np.concatenate(passed))
+    return unique(np.concatenate(passed))
 
 
 def _climb(cg, nodes: np.ndarray, layer, parent_ts, stored: bool):
@@ -92,7 +93,7 @@ def _climb(cg, nodes: np.ndarray, layer, parent_ts, stored: bool):
     layers = np.broadcast_to(np.asarray(layer), at.shape)
     climbing = np.flatnonzero(at)
     while climbing.size:
-        asked, inverse = np.unique(at[climbing], return_inverse=True)
+        asked, inverse = unique(at[climbing], return_inverse=True)
         parents = cg.get_parents(
             asked, time_stamp=parent_ts, fail_to_zero=True, stored=stored
         )[inverse]
@@ -110,9 +111,9 @@ def get_stale_nodes(
     This is done by getting a supervoxel of a node and checking
     if it has a new parent at the same layer as the node.
     """
-    nodes = np.unique(np.array(nodes, dtype=basetypes.NODE_ID))
+    nodes = unique(np.array(nodes, dtype=basetypes.NODE_ID))
     if nodes.size:
-        nodes = nodes[~np.isin(nodes, new_nodes(cg))]
+        nodes = nodes[~isin(nodes, new_nodes(cg))]
     if nodes.size == 0:
         return types.empty_1d.copy()
     supervoxels = cg.get_single_leaf_multiple(nodes)
@@ -145,7 +146,7 @@ class Staleness:
         self._cg = cg
         self._parent_ts = parent_ts
         self.fresh = np.array(list(fresh), dtype=basetypes.NODE_ID)
-        self.replaced = np.unique(np.array(list(replaced), dtype=basetypes.NODE_ID))
+        self.replaced = unique(np.array(list(replaced), dtype=basetypes.NODE_ID))
         self._replaced_layers = cg.get_chunk_layers(self.replaced)
         self.met = False
         # Each sorted, no node twice: a judged node is looked up, never scanned for.
@@ -154,21 +155,21 @@ class Staleness:
 
     def built(self, layer: int) -> None:
         """Tell that the edit's new nodes exist up to `layer`: what it replaced there is stale."""
-        self._stale = np.union1d(
+        self._stale = union1d(
             self._stale, self.replaced[self._replaced_layers <= layer]
         )
 
     def among(self, nodes: Iterable[basetypes.NODE_ID]) -> np.ndarray:
         """The stale ones of `nodes`."""
-        nodes = np.unique(np.array(nodes, dtype=basetypes.NODE_ID))
+        nodes = unique(np.array(nodes, dtype=basetypes.NODE_ID))
         known = find_sorted(self._stale, nodes) >= 0
         asked = ~known & (find_sorted(self._current, nodes) < 0)
         found = get_stale_nodes(self._cg, nodes[asked], parent_ts=self._parent_ts)
         settled = nodes[asked & ~self.replaces(nodes)]
         if settled.size:
-            is_stale = np.isin(settled, found)
-            self._stale = np.union1d(self._stale, settled[is_stale])
-            self._current = np.union1d(self._current, settled[~is_stale])
+            is_stale = isin(settled, found)
+            self._stale = union1d(self._stale, settled[is_stale])
+            self._current = union1d(self._current, settled[~is_stale])
         return np.concatenate([nodes[known], found])
 
     def known_stale(self, nodes: np.ndarray, mask: bool = False) -> np.ndarray:
@@ -180,7 +181,7 @@ class Staleness:
         """Take `nodes` as current: each is where a climb of today's rows ended."""
         nodes = nodes[~self.replaces(nodes)]
         if nodes.size:
-            self._current = np.union1d(self._current, nodes)
+            self._current = union1d(self._current, nodes)
 
     def replaces(self, nodes: np.ndarray) -> np.ndarray:
         """A mask over `nodes`: those the edit replaces."""
@@ -238,7 +239,7 @@ def _parents(cg, nodes: np.ndarray, parent_ts) -> np.ndarray:
     _populate_parents_cache(cg, nodes)
     found, missed = get_parents_at_timestamp(nodes, PARENTS_CACHE, parent_ts)
     parents = np.zeros(len(nodes), dtype=basetypes.NODE_ID)
-    held = ~np.isin(nodes, missed)
+    held = ~isin(nodes, missed)
     parents[held] = found
     if missed:
         # the cache let go of these while it filled: one read for all of them
@@ -254,7 +255,7 @@ def _unheld(
     them, nor under one of them that sits above the holding node's layer, where a lift
     cannot reach.
     """
-    partners = partners[~np.isin(partners, current)]
+    partners = partners[~isin(partners, current)]
     above = current[cg.get_chunk_layers(current) > holder_layer]
     if partners.size == 0 or above.size == 0:
         return partners
@@ -282,18 +283,18 @@ def _settled_successors(
     bounds = np.cumsum([len(of_partner) for of_partner in supervoxels])[:-1]
     split = {}
     for name, of_partner in zip(partners, np.split(parents, bounds)):
-        pieces = np.unique(of_partner)
+        pieces = unique(of_partner)
         if pieces.size == 1:
             settled[name] = pieces
-        elif np.isin(pieces, fresh).all():
+        elif isin(pieces, fresh).all():
             split[name] = pieces
     if split:
-        pieces = np.unique(np.concatenate(list(split.values())))
+        pieces = unique(np.concatenate(list(split.values())))
         mine = np.array([node], dtype=basetypes.NODE_ID)
         asked = [(piece, layer, mine) for piece in pieces]
         holding = pieces[_holding(cg, asked, parent_ts)]
         for name, of_name in split.items():
-            settled[name] = of_name[np.isin(of_name, holding)]
+            settled[name] = of_name[isin(of_name, holding)]
     return settled
 
 
@@ -320,7 +321,7 @@ def _lie_over(
         over = get_chunk_coords_over(cg.meta, corners[places], low[places], above)
         down = (above > low[places]) & (coords == over).all(axis=1) & ~found[places]
         places, nodes = places[down], nodes[down]
-        lists = _children(cg, np.unique(nodes), stored=stored) if nodes.size else {}
+        lists = _children(cg, unique(nodes), stored=stored) if nodes.size else {}
         nodes, places = flat([lists[node] for node in nodes], places)
     return found
 
@@ -344,9 +345,7 @@ def _holding(
     if not asked:
         return np.zeros(0, dtype=bool)
     nodes, layers, sought = zip(*asked)
-    cells = cg.get_cross_chunk_edges(
-        np.unique(nodes), time_stamp=parent_ts, stored=stored
-    )
+    cells = cg.get_cross_chunk_edges(unique(nodes), time_stamp=parent_ts, stored=stored)
     held = [cells[n].get(at, types.empty_2d)[:, 1] for n, at in zip(nodes, layers)]
     if level2:
         held = [one[cg.get_chunk_layers(one) == 2] for one in held]
@@ -385,7 +384,7 @@ def _lost_names(
     A stale cx partner's first supervoxel settles most, in one climb for all of them; only
     one it does not settle has its subtree read, by `_holds_none`.
     """
-    stale = np.unique(np.concatenate([types.empty_1d, *was_stale.values()]))
+    stale = unique(np.concatenate([types.empty_1d, *was_stale.values()]))
     every = np.concatenate([types.empty_1d, *names_now.values()])
     if stale.size == 0:
         return {}
@@ -394,7 +393,7 @@ def _lost_names(
     lost = {}
     for key, partners in was_stale.items():
         of_names = lines[:, np.searchsorted(stale, partners)]
-        unsettled = partners[~np.isin(of_names, names_now[key]).any(axis=0)]
+        unsettled = partners[~isin(of_names, names_now[key]).any(axis=0)]
         gone = [n for n in unsettled if _holds_none(cg, n, names_now[key], parent_ts)]
         if gone:
             lost[key] = np.array(gone, dtype=basetypes.NODE_ID)
@@ -423,7 +422,7 @@ def _holds_none(cg, name: int, partners: np.ndarray, parent_ts) -> bool:
         top = max(name_layers.max(), layers.max())
         lines = _lines(cg, firsts, top, parent_ts)
         stored = _lines(cg, firsts, top, parent_ts, stored=True)
-        if np.isin(lines, partners).any() or np.isin(stored, partners).any():
+        if isin(lines, partners).any() or isin(stored, partners).any():
             return False
         current = (lines == children).any(axis=0)
         frontier = children[~(current & (layers <= name_layers.min()))]
@@ -440,11 +439,11 @@ def _joined(cg, far: np.ndarray, nodes: np.ndarray, parent_ts=None) -> np.ndarra
     under = np.zeros(len(far), dtype=basetypes.NODE_ID)
     if len(far) == 0 or len(nodes) == 0:
         return under
-    start = np.isin(far, nodes)
+    start = isin(far, nodes)
     under[start] = far[start]
     top = cg.get_chunk_layers(nodes).max()
     for places, parents in _climb(cg, far, top, parent_ts, False):
-        held = (under[places] == 0) & np.isin(parents, nodes)
+        held = (under[places] == 0) & isin(parents, nodes)
         under[places[held]] = parents[held]
     return under
 
@@ -462,14 +461,14 @@ def lay_under(cg, svs: np.ndarray, nodes: np.ndarray) -> np.ndarray:
     under = (get_chunk_coords_over(cg.meta, coords, own, layers) == corners).all(axis=1)
     low = np.flatnonzero(under & (layers == 2))
     if low.size:
-        lists = _children(cg, np.unique(nodes[low]))
+        lists = _children(cg, unique(nodes[low]))
         owners = np.array(list(lists), dtype=basetypes.NODE_ID)
         listed = np.column_stack(flat(lists.values(), owners))
         under[low] = in2d(np.column_stack([svs[low], nodes[low]]), listed)
     upper = np.flatnonzero(under & (layers > 2))
     if upper.size == 0:
         return under
-    tops, top = np.unique(nodes[upper], return_inverse=True)
+    tops, top = unique(nodes[upper], return_inverse=True)
     made = cg.get_node_timestamps(tops, return_numpy=False)
     made = np.array([when.timestamp() for when in made])[top]
     at, climbing = svs[upper], np.arange(upper.size)
@@ -485,14 +484,14 @@ def lay_under(cg, svs: np.ndarray, nodes: np.ndarray) -> np.ndarray:
 def _parents_at(cg, nodes: np.ndarray, times: np.ndarray) -> np.ndarray:
     """The parent storage held for each of `nodes` at the time in step in `times`, seconds
     since the epoch; 0 for none. One read for all."""
-    asked, at = np.unique(nodes, return_inverse=True)
+    asked, at = unique(nodes, return_inverse=True)
     lives = cg.get_parents(asked, current=False, fail_to_zero=True)
     owners = np.repeat(np.arange(len(lives)), [len(life) for life in lives])
     held = [one for life in lives for one in reversed(life)]
     parents = np.array([parent for parent, _ in held], dtype=basetypes.NODE_ID)
     since = np.array([when.timestamp() for _, when in held])
     # The parents of all in one order: by node, then by the time each began.
-    stamps, rank = np.unique(np.concatenate([since, times]), return_inverse=True)
+    stamps, rank = unique(np.concatenate([since, times]), return_inverse=True)
     began, asked_at = np.split(rank, [since.size])
     place = np.searchsorted(
         owners * stamps.size + began, at * stamps.size + asked_at, side="right"
@@ -562,10 +561,10 @@ def _held_back(
     """
     asked = []
     for (node, layer), one in behind.items():
-        parted = [np.unique(one.far[lay]) for lay in one.under.T]
+        parted = [unique(one.far[lay]) for lay in one.under.T]
         parted = [types.empty_1d, *(far for far in parted if far.size > 1)]
-        for far in np.unique(np.concatenate(parted)):
-            near = np.unique(one.near[one.far == far])
+        for far in unique(np.concatenate(parted)):
+            near = unique(one.near[one.far == far])
             asked.append(((node, layer), (far, layer, near)))
     holding = _holding(cg, [one for _, one in asked], parent_ts)
     back = defaultdict(list)
@@ -574,9 +573,9 @@ def _held_back(
             back[key].append(far)
     given = {}
     for key, one in behind.items():
-        held = np.isin(one.far, np.array(back[key], dtype=basetypes.NODE_ID))
+        held = isin(one.far, np.array(back[key], dtype=basetypes.NODE_ID))
         unknown = ~one.under[held].any(axis=0)
-        given[key] = np.unique(one.far[held | one.under[:, unknown].any(axis=1)])
+        given[key] = unique(one.far[held | one.under[:, unknown].any(axis=1)])
     return given
 
 
@@ -617,13 +616,13 @@ def _left_apart(
             partner = stale_partners[[column]]
             created = cg.get_node_timestamps(partner, return_numpy=False)[0]
             was = get_new_nodes(cg, pairs[at, 1], 2, created, stored=True)
-            for node in np.unique(was):
+            for node in unique(was):
                 here = at[was == node]
-                asked.append((node, layer, np.unique(pairs[here, 0])))
+                asked.append((node, layer, unique(pairs[here, 0])))
                 places.append(here)
         held = _holding(cg, asked, parent_ts, stored=True, level2=level2)
         ends += [pairs[here, 1] for here, holds in zip(places, held) if holds]
-    return np.unique(np.concatenate(ends))
+    return unique(np.concatenate(ends))
 
 
 def _far_parents(
@@ -652,10 +651,10 @@ def _far_parents(
         if not active.all():
             off, lay = pairs[~active], under[~active]
             ends = _left_apart(cg, off, lay, stale_partners, parent_ts)
-            apart = np.unique(_parents(cg, ends, parent_ts))
+            apart = unique(_parents(cg, ends, parent_ts))
         pairs, under = pairs[active], under[active]
     lost = stale_partners[~under.any(axis=0)]
-    ends, places = np.unique(pairs[:, 1], return_inverse=True)
+    ends, places = unique(pairs[:, 1], return_inverse=True)
     far = _parents(cg, ends, parent_ts)[places]
     return _Behind(pairs[:, 0], far, under), lost, unpaired, apart
 
@@ -687,7 +686,7 @@ def _level2_replacements(
     for node in nodes:
         for layer in wanted[node]:
             layer_partners = held[node][layer]
-            stale_partners = layer_partners[np.isin(layer_partners, stale)]
+            stale_partners = layer_partners[isin(layer_partners, stale)]
             settled = {}
             if stored.get(node, {}).get(layer) is None:
                 settled = _settled_successors(
@@ -695,7 +694,7 @@ def _level2_replacements(
                 )
             found[(node, layer)] = [types.empty_1d, *settled.values()]
             unsettled[(node, layer)] = stale_partners[
-                ~np.isin(stale_partners, list(settled))
+                ~isin(stale_partners, list(settled))
             ]
 
     pairs = _supervoxel_pairs(cg, unsettled, stored, parent_ts, old_ids)
@@ -712,7 +711,7 @@ def _level2_replacements(
     # The pairs stored with a node are those it was joined by: each far node is one's.
     joined = {key for key in behind if stored.get(key[0], {}).get(key[1]) is not None}
     for key in joined:
-        found[key].append(np.unique(behind.pop(key).far))
+        found[key].append(unique(behind.pop(key).far))
     for key, far in _held_back(cg, behind, parent_ts).items():
         found[key].append(far)
     replaced = {}
@@ -720,8 +719,8 @@ def _level2_replacements(
         layer_partners = held[node][layer]
         replaced[(node, layer)] = _unheld(
             cg,
-            np.unique(np.concatenate(found[(node, layer)])),
-            layer_partners[~np.isin(layer_partners, stale)],
+            unique(np.concatenate(found[(node, layer)])),
+            layer_partners[~isin(layer_partners, stale)],
             2,
             parent_ts,
         )
@@ -747,8 +746,8 @@ def _supervoxel_pairs(
         if partners.size
     }
     unread = [node for (node, _), held in pairs.items() if held is None]
-    unread = np.unique(np.array(unread, dtype=basetypes.NODE_ID))
-    old, from_file = np.isin(unread, old_ids), {}
+    unread = unique(np.array(unread, dtype=basetypes.NODE_ID))
+    old, from_file = isin(unread, old_ids), {}
     for nodes in (unread[~old], unread[old]):
         if nodes.size:
             from_file.update(edge_file_pairs(cg, nodes, parent_ts))
@@ -843,13 +842,13 @@ def _upper_replacements(
     nodes = np.array(list(wanted), dtype=basetypes.NODE_ID)
     node_layers = cg.get_chunk_layers(nodes)
     children_d = _children(cg, nodes)
-    children = np.unique(np.concatenate([children_d[node] for node in nodes]))
+    children = unique(np.concatenate([children_d[node] for node in nodes]))
     child_named = _child_names(cg, children, set().union(*wanted.values()), parent_ts)
     told = _lifted(
         cg, wanted, nodes, node_layers, children_d, child_named, judged, parent_ts
     )
     current = {
-        (node, layer): held[node][layer][~np.isin(held[node][layer], stale)]
+        (node, layer): held[node][layer][~isin(held[node][layer], stale)]
         for node in nodes
         for layer in wanted[node]
     }
@@ -881,7 +880,7 @@ def _upper_replacements(
     replaced, was_stale, names_now = {}, {}, {}
     for (node, node_layer, layer), lower in zip(keys, lifted):
         layer_partners = held[node][layer]
-        stale_partners = layer_partners[np.isin(layer_partners, stale)]
+        stale_partners = layer_partners[isin(layer_partners, stale)]
         if (node, layer) in recorded:
             was_stale[(node, layer)] = stale_partners
         else:
@@ -891,7 +890,7 @@ def _upper_replacements(
                 unresolved(node, layer, why, stale_partners, types.empty_1d)
         partners = np.concatenate([*found[(node, layer)], lower])
         replaced[(node, layer)] = _unheld(
-            cg, np.unique(partners), current[(node, layer)], node_layer, parent_ts
+            cg, unique(partners), current[(node, layer)], node_layer, parent_ts
         )
         names_now[(node, layer)] = np.concatenate(
             [current[(node, layer)], replaced[(node, layer)]]
@@ -932,7 +931,7 @@ def _lifted(
     already judged stale is not climbed and lifts to 0.
     """
     keys, given, lift_to = [], [], []
-    for node_layer in np.unique(node_layers):
+    for node_layer in unique(node_layers):
         for node in nodes[node_layers == node_layer]:
             for layer in wanted[node]:
                 for child in children_d[node]:
@@ -970,7 +969,7 @@ def _stale_lifts(
     is not judged: it stands for an edge the node has.
     """
     unheld = [
-        one.lifted[~np.isin(one.lifted, current[(one.node, one.layer)])] for one in told
+        one.lifted[~isin(one.lifted, current[(one.node, one.layer)])] for one in told
     ]
     unheld = np.concatenate([types.empty_1d, *unheld])
     return judged.among(unheld[unheld != 0])
@@ -995,7 +994,7 @@ def _from_below(
     stale_below, deeper = [types.empty_1d], defaultdict(set)
     found = defaultdict(lambda: [types.empty_1d])
     for one in told:
-        is_stale = (one.lifted == 0) | np.isin(one.lifted, stale_lifts)
+        is_stale = (one.lifted == 0) | isin(one.lifted, stale_lifts)
         found[(one.node, one.layer)].append(one.lifted[~is_stale])
         if is_stale.any():
             stale_below.append(one.partners[is_stale])
@@ -1004,7 +1003,7 @@ def _from_below(
         cg,
         child_named,
         deeper,
-        np.unique(np.concatenate(stale_below)),
+        unique(np.concatenate(stale_below)),
         parent_ts,
         judged,
         atomic_cross_edges_stored,
@@ -1038,7 +1037,7 @@ def resolve_names(
     """
     held, wanted = defaultdict(dict), defaultdict(set)
     for (node, layer), partners in cells.items():
-        if np.isin(partners, stale).any():
+        if isin(partners, stale).any():
             held[node][layer] = partners
             wanted[node].add(layer)
     if not wanted:
@@ -1050,8 +1049,8 @@ def resolve_names(
     for (node, layer), partners in replaced.items():
         judged.current(partners)
         layer_partners = held[node][layer]
-        resolved[(node, layer)] = np.union1d(
-            layer_partners[~np.isin(layer_partners, stale)], partners
+        resolved[(node, layer)] = union1d(
+            layer_partners[~isin(layer_partners, stale)], partners
         )
     return resolved
 
@@ -1074,7 +1073,7 @@ def get_latest_edges_wrapper(
     nothing takes the place of: the caller decides what that means.
     """
     all_edges = np.concatenate(list(cx_edges_d.values()))
-    all_edge_nodes = np.unique(all_edges)
+    all_edge_nodes = unique(all_edges)
     if judged is None:
         judged = Staleness(cg, parent_ts)
     all_stale_nodes = judged.among(all_edge_nodes)
@@ -1104,7 +1103,7 @@ def get_latest_edges_wrapper(
     for layer, parts in kept.items():
         parts.append(_as_edges(replaced, layer))
         new_cx_edges_d[layer] = np.concatenate(parts).astype(basetypes.NODE_ID)
-        nodes.append(np.unique(new_cx_edges_d[layer]))
+        nodes.append(unique(new_cx_edges_d[layer]))
     return new_cx_edges_d, np.concatenate(nodes)
 
 
@@ -1123,11 +1122,11 @@ def _naming_stale(
     for layer, _cx_edges in cx_edges_d.items():
         if _cx_edges.size == 0:
             continue
-        stale_source_mask = np.isin(_cx_edges[:, 0], stale)
+        stale_source_mask = isin(_cx_edges[:, 0], stale)
         current = _cx_edges[~stale_source_mask]
-        stale_destination_mask = np.isin(current[:, 1], stale)
+        stale_destination_mask = isin(current[:, 1], stale)
         kept[layer] = [_cx_edges[stale_source_mask], current[~stale_destination_mask]]
-        for node in np.unique(current[stale_destination_mask][:, 0]):
+        for node in unique(current[stale_destination_mask][:, 0]):
             held[node][layer] = current[current[:, 0] == node][:, 1]
             wanted[node].add(layer)
     return kept, held, wanted
@@ -1154,15 +1153,15 @@ def left_out(cg, pairs: np.ndarray, parent_ts) -> dict[int, np.ndarray]:
     over = _lie_over(cg, held, every, near, np.column_stack([every, near]))
     at, held = at[over], held[over]
     rows = np.column_stack([nodes[at, 1], layers[at].astype(basetypes.NODE_ID)])
-    for far, layer in np.unique(rows, axis=0):
+    for far, layer in unique(rows, axis=0):
         mine = (nodes[at, 1] == far) & (layers[at] == layer)
-        ends, place = np.unique(at[mine], return_inverse=True)
-        partners, column = np.unique(held[mine], return_inverse=True)
+        ends, place = unique(at[mine], return_inverse=True)
+        partners, column = unique(held[mine], return_inverse=True)
         under = np.zeros((len(ends), len(partners)), dtype=bool)
         under[place, column] = True
         near = _left_apart(cg, pairs[ends][:, ::-1], under, partners, parent_ts)
         if near.size:
-            near = np.unique(nodes[ends[np.isin(pairs[ends, 0], near)], 0])
+            near = unique(nodes[ends[isin(pairs[ends, 0], near)], 0])
             found.setdefault(int(layer), []).append(cx_rows(far, near))
     return {layer: np.concatenate(rows) for layer, rows in found.items()}
 
@@ -1176,13 +1175,12 @@ def _held_over(
     chunk lies over the near end and which is not a node over it now.
     """
     cells = cg.get_cross_chunk_edges(
-        np.unique(nodes[:, 1]), time_stamp=parent_ts, stored=True
+        unique(nodes[:, 1]), time_stamp=parent_ts, stored=True
     )
     keys = np.column_stack([nodes[:, 1], layers.astype(basetypes.NODE_ID)])
-    keys, key_of = np.unique(keys, axis=0, return_inverse=True)
+    keys, key_of = unique(keys, axis=0, return_inverse=True)
     held = [
-        np.unique(cells[far].get(int(layer), types.empty_2d)[:, 1])
-        for far, layer in keys
+        unique(cells[far].get(int(layer), types.empty_2d)[:, 1]) for far, layer in keys
     ]
     key_of = key_of.ravel()
     at = np.repeat(np.arange(len(near)), np.array([len(one) for one in held])[key_of])
@@ -1194,7 +1192,7 @@ def _held_over(
     here = (coords == over).all(axis=1)
     at, partners = at[here], partners[here]
     if at.size:
-        starts, place = np.unique(nodes[at, 0], return_inverse=True)
+        starts, place = unique(nodes[at, 0], return_inverse=True)
         top = cg.meta.layer_count - 1
         lines = _lines(cg, starts, top, parent_ts, stored=True)
         old = ~(lines[:, place] == partners).any(axis=0)

@@ -35,6 +35,7 @@ from datetime import timedelta
 from functools import partial
 
 import numpy as np
+from kvdbclient.id_arrays import setdiff1d, unique
 
 from ... import switches
 from .. import attributes, basetypes, types
@@ -222,7 +223,7 @@ class _Waiting:
         sides = np.concatenate(self.edit._sides())
         if not np.all(self.cg.get_parents(sides, fail_to_zero=True)):
             raise self.refused
-        roots = np.unique(self.cg.get_roots(sides, fail_to_zero=True))
+        roots = unique(self.cg.get_roots(sides, fail_to_zero=True))
         self.roots = roots if roots.all() else types.empty_1d
 
     def _made_with_others(
@@ -322,7 +323,7 @@ class _Waiting:
         self.waiters.release(set(got).difference(taken), lock.operation_id)
         kept = [*own, *(root for pair in pairs.values() for root in pair)]
         kept = np.array(kept, dtype=basetypes.NODE_ID)
-        lock.let_go(np.setdiff1d(lock.locked_root_ids, kept))
+        lock.let_go(setdiff1d(lock.locked_root_ids, kept))
         return {one: merges[one] for one in pairs}
 
     def _made_together(
@@ -382,7 +383,7 @@ class _Waiting:
         it no more: it locks for good only what it was the last to lock."""
         forget(self.cg)
         roots = self.cg.get_whole_roots(np.concatenate(self.edit._sides()))
-        rows = rows_of(self.cg.client, np.unique(roots[roots != 0]))
+        rows = rows_of(self.cg.client, unique(roots[roots != 0]))
         if any(row.leased_to(self.expiry) == combined for row in rows):
             return False
         if any(row.claimed_by == combined for row in rows):

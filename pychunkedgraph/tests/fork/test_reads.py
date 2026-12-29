@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 import numpy as np
-from kvdbclient.safe_time import SETTLE
+from kvdbclient.fork.safe_time import SETTLE
 
 from ...graph.operation import MAX_EDIT_AGE
 

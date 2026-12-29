@@ -5,6 +5,7 @@ from typing import Sequence
 from itertools import product
 
 import numpy as np
+from kvdbclient.id_arrays import unique
 
 from .utils import get_bounding_children_chunks
 from ..meta import ChunkedGraphMeta
@@ -54,7 +55,7 @@ def get_touching_atomic_chunks(
     mask = np.all(chunks < layer2_chunk_bounds, axis=1)
     result = chunks[mask]
     if result.size:
-        return np.unique(result, axis=0)
+        return unique(result, axis=0)
     return []
 
 

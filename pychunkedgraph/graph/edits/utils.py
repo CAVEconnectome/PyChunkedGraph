@@ -8,13 +8,13 @@ from collections import defaultdict
 from typing import Dict, Iterable, Tuple
 
 import numpy as np
+from kvdbclient.id_arrays import isin, unique
 
 from .. import basetypes
 from .. import types
 from ..chunks.hierarchy import get_chunk_coords_over
 from ..chunks.utils import get_chunk_ids_from_coords
 from ..edges.utils import flat, unmatched_sources
-from ..utils import unique
 
 
 def flip_ids(id_map, node_ids):
@@ -54,7 +54,7 @@ def _analyze_affected_edges(
     """
     supervoxels = unique(atomic_edges)
     # The edge files of the pairs' own chunks: the level 2 step or its proof reads each.
-    cg.read_chunk_edges_ahead(np.unique(cg.get_chunk_ids_from_node_ids(supervoxels)))
+    cg.read_chunk_edges_ahead(unique(cg.get_chunk_ids_from_node_ids(supervoxels)))
     parents = cg.get_parents(supervoxels, time_stamp=parent_ts)
     sv_parent_d = dict(zip(supervoxels.tolist(), parents))
     edge_layers = cg.get_cross_chunk_edges_layer(atomic_edges)
@@ -91,11 +91,11 @@ def _reaching(cg, nodes: np.ndarray, sought: np.ndarray) -> np.ndarray:
     """
     layers, coords = cg.get_chunk_layers_and_coordinates(sought)
     over = [types.empty_1d]
-    for layer in np.unique(cg.get_chunk_layers(nodes)):
+    for layer in unique(cg.get_chunk_layers(nodes)):
         low = layers < layer
         held = get_chunk_coords_over(cg.meta, coords[low], layers[low], layer)
         over.append(get_chunk_ids_from_coords(cg.meta, layer, held))
-    return np.isin(cg.get_chunk_ids_from_node_ids(nodes), np.concatenate(over))
+    return isin(cg.get_chunk_ids_from_node_ids(nodes), np.concatenate(over))
 
 
 def _get_descendants_batch(
@@ -114,8 +114,8 @@ def _get_descendants_batch(
         nodes, under = nodes[reaching], under[reaching]
         children_d = cg.get_children(nodes) if nodes.size else {}
         children, under = flat([children_d[node] for node in nodes], under)
-        held = np.isin(children, sought)
-        for place in np.unique(under[held]):
+        held = isin(children, sought)
+        for place in unique(under[held]):
             found[node_ids[place]].append(children[held & (under == place)])
         upper = cg.get_chunk_layers(children) > 2
         # Each node once, where it is listed first, under the last asked node over it.
@@ -137,4 +137,4 @@ def _changed_sources(
         one = before.get(layer, types.empty_2d)
         other = after.get(layer, types.empty_2d)
         changed.append(unmatched_sources(one, other))
-    return np.unique(np.concatenate(changed))
+    return unique(np.concatenate(changed))

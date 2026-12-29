@@ -10,6 +10,7 @@ them; `check_writes` raises every finding at once, and no repair mends one.
 from dataclasses import dataclass
 
 import numpy as np
+from kvdbclient.id_arrays import isin, setdiff1d, union1d, unique
 
 from ... import basetypes
 from ... import types
@@ -48,7 +49,7 @@ def stored_before(cg, edit: EditFacts) -> Before:
     children = cg.get_children(upper, stored=True)
     lists = [children.get(node, types.empty_1d) for node in upper]
     held, holders = flat(lists, upper)
-    not_old = ~np.isin(held, old_ids)
+    not_old = ~isin(held, old_ids)
     held, holders = held[not_old], holders[not_old]
     asked = np.concatenate([held, old_ids])
     parents = cg.get_parents(
@@ -69,18 +70,18 @@ def replacement(cg, edit: EditFacts, before: Before, writes: Writes) -> list[Fin
     """
     parents, listed = writes.listing_parents, writes.listed
     sizes = np.array([len(one) for one in writes.lists], dtype=int)
-    listed_ids, counts = np.unique(listed, return_counts=True)
+    listed_ids, counts = unique(listed, return_counts=True)
     roots = np.asarray(edit.new_roots, dtype=NODE_ID)
     new_ids = new_nodes(cg)
-    below = new_ids[~np.isin(new_ids, roots)]
-    expected = np.union1d(before.children, below)
+    below = new_ids[~isin(new_ids, roots)]
+    expected = union1d(before.children, below)
     root_layers = cg.get_chunk_layers(roots)
     top = root_layers == cg.meta.layer_count
     # A root at level 2 lists its children in the level 2 rebuild's cell, never `run`'s.
-    lists_own = np.isin(roots, parents) | (root_layers == 2)
+    lists_own = isin(roots, parents) | (root_layers == 2)
     faults = [
-        np.setdiff1d(listed_ids, expected),
-        np.setdiff1d(expected, listed_ids),
+        setdiff1d(listed_ids, expected),
+        setdiff1d(expected, listed_ids),
         listed_ids[counts > 1],
         parents[sizes == 0],
         roots[~(top & lists_own)],
@@ -115,12 +116,12 @@ def cx_edges_written(cg, edit: EditFacts, writes: Writes) -> list[Finding]:
     held = writes.cx_named
     if held.size == 0:
         return []
-    _, cell = np.unique(held[:, :2], axis=0, return_inverse=True)
+    _, cell = unique(held[:, :2], axis=0, return_inverse=True)
     cell = cell.reshape(-1)
     names_new = np.zeros(cell.max() + 1, dtype=bool)
-    np.logical_or.at(names_new, cell, np.isin(held[:, 2], new_ids))
-    old = np.isin(held[:, 2], np.asarray(edit.replaced, dtype=NODE_ID))
-    stale = held[old & (np.isin(held[:, 0], new_ids) | ~names_new[cell])]
+    np.logical_or.at(names_new, cell, isin(held[:, 2], new_ids))
+    old = isin(held[:, 2], np.asarray(edit.replaced, dtype=NODE_ID))
+    stale = held[old & (isin(held[:, 0], new_ids) | ~names_new[cell])]
     return findings_by_layer(
         Damage.CROSS_EDGE_WRITE, stale[:, 1], stale[:, 0], stale[:, 2]
     )
