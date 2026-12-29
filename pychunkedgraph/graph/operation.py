@@ -454,6 +454,10 @@ class GraphEditOperation(ABC):
         :rtype: np.ndarray
         """
 
+    def _refuse_ahead(self, root_ids: np.ndarray) -> None:
+        """Raise where `root_ids`, those of its supervoxels, tell alone that it cannot be
+        made: it then asks for no lock, and waits for none."""
+
     @abstractmethod
     def _sides(self) -> Tuple[np.ndarray, np.ndarray]:
         """The supervoxels this edit joins to, or parts from, each other."""
@@ -951,6 +955,8 @@ class GraphEditOperation(ABC):
         t_edit_start = time.time()
         with request_scope(self.cg):
             root_ids = self._update_root_ids()
+            if operation_id is None:
+                self._refuse_ahead(root_ids)
             splits, ahead = self.cg.meta.ocdbt_seg, None
             if not splits:
                 ahead = partial(self._read_ahead, root_ids, self._climbed(root_ids))
@@ -1193,6 +1199,34 @@ class MergeOperation(GraphEditOperation):
         )
         return root_ids
 
+    def _of_one_object(self, root: np.uint64) -> PreconditionError:
+        """What it is refused with where all its supervoxels lie under `root`."""
+        roots = dict.fromkeys(self.added_edges.ravel().tolist(), int(root))
+        return PreconditionError(
+            f"[MergeOperation._apply] Supervoxels must belong to different "
+            f"objects. sv_id->root: {roots}"
+        )
+
+    def _refuse_ahead(self, root_ids: np.ndarray) -> None:
+        """One object that an edit is still writing is looked at under its lock: that edit
+        may never end. The log row is that of a merge refused there."""
+        if root_ids.size > 1 or self.allow_same_segment_merge:
+            return
+        if not unfinished.are_whole(self.cg, root_ids).all():
+            return
+        refused, now = self._of_one_object(root_ids[0]), get_valid_timestamp(None)
+        refused.operation_id = self.cg.id_client.create_operation_id()
+        asked = self._create_log_record(
+            operation_id=refused.operation_id,
+            new_root_ids=types.empty_1d,
+            timestamp=now,
+            operation_ts=now,
+            status=attributes.OperationLogs.StatusCodes.CREATED.value,
+        )
+        self._persist_rows([asked])
+        self._log_created = time.monotonic()
+        raise refused
+
     @property
     def box(self) -> Optional[Sequence[np.ndarray]]:
         """The box near its points; None, everywhere, for a merge with no points."""
@@ -1216,10 +1250,7 @@ class MergeOperation(GraphEditOperation):
         sv_ids = self.added_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
         if len(set(roots)) < 2 and not self.allow_same_segment_merge:
-            raise PreconditionError(
-                f"[MergeOperation._apply] Supervoxels must belong to different "
-                f"objects. sv_id->root: {dict(zip(sv_ids.tolist(), roots.tolist()))}"
-            )
+            raise self._of_one_object(roots[0])
 
         if self.stitch_mode:
             return self.added_edges, []

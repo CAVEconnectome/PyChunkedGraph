@@ -192,6 +192,33 @@ def test_an_edit_that_gets_no_turn_gives_up(row, monkeypatch, kind):
     row.assert_sound()
 
 
+@pytest.mark.timeout(60)
+def test_a_merge_of_one_object_is_refused_while_another_edits_it(row):
+    """At once and with its row in the log, as where nobody does; one that adds an edge
+    within an object waits for its turn."""
+    root = row.cg.add_edges("user", row.ends("ab")).new_root_ids[0]
+    cg, before = row.server(), set(row.cg.client.read_log_entries())
+    words, began = "must belong to different objects", time.monotonic()
+    with held(row, "a"):
+        for asked in (cg, copy.copy(row.cg)):
+            with pytest.raises(PreconditionError, match=words) as refused:
+                asked.add_edges("late", row.ends("ba"), source_coords=[[1, 2, 3]])
+            log = row.log(refused.value.operation_id)
+            assert log[_LOGS.UserID] == "late"
+            assert log[_LOGS.Status] == _CODES.CREATED.value
+            assert log[_LOGS.AddedEdge].tolist() == [row.ends("ba")]
+            assert log[_LOGS.SourceCoordinate].tolist() == [[1, 2, 3]]
+            assert f"{row.sv['a']}: {root}" in str(refused.value)
+        assert time.monotonic() - began < waiting_edits.waiting.WAIT_S / 2
+        inside = dict(allow_same_segment_merge=True)
+        request = _Request(lambda: cg.add_edges("late", row.ends("ab"), **inside))
+        time.sleep(1)
+        assert request.is_alive()
+    assert request.answer().new_root_ids.size == 1
+    assert len(set(row.cg.client.read_log_entries()) - before) == 3
+    row.assert_sound()
+
+
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("told", ["made", "refused"])
 def test_the_history_is_whole_when_the_first_to_ask_is_the_last_to_be_told(row, told):

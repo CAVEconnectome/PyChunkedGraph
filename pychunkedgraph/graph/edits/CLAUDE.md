@@ -44,7 +44,8 @@
 
 ### How does an edit run
 1. `../operation.py` takes the request, a merge, a split, an undo or a redo, each through `GraphEditOperation.execute`.
-2. It locks the roots, then runs the edit once, strict: damage that run meets fails it.
+2. It looks up the roots of its supervoxels, locks them, then runs the edit once, strict: damage that run meets fails it.
+   - A merge whose supervoxels lie under one root, whole, is refused before the lock, `MergeOperation._refuse_ahead`; one that waited, or whose object is being written, under it.
    - What the request read before is dropped once the lock finds the trees whole, `RootLock._await_whole`: the edit before could have had half its rows in then.
    - The nodes over the edit's supervoxels, which its run climbs first, are read again by one read beside the lock, `GraphEditOperation._read_ahead`; where supervoxels can be split all is dropped again after the lock, and nothing is begun.
 3. A split between points reads its box, `cutting.local_graph`, begun while the lock is taken, `MulticutOperation._read_ahead`, and asks `cutting.run_multicut` for the edges to remove, and `sv_split` first when a supervoxel must be split.

@@ -75,7 +75,7 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 | what | then |
 |---|---|
 | somebody else is editing one of the objects | the edit waits, for 10 seconds at most |
-| both points of a merge lie in one object | it is refused: there is nothing to join |
+| both points of a merge lie in one object | it is refused at once, whoever else edits that object: there is nothing to join |
 | the two colours of a split cannot be parted, or are not connected near the points | it is refused, and the message says why |
 | the edit meets damage that cannot be mended for sure | it fails, and nothing of it is written |
 | the server stops before it writes | nothing was changed, and the objects are free again after 3 minutes |
