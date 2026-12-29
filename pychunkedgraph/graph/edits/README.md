@@ -80,6 +80,7 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 | the edit meets damage that cannot be mended for sure | it fails, and nothing of it is written |
 | the server stops before it writes | nothing was changed, and the objects are free again after 3 minutes |
 | the server stops while it writes | the objects stay locked, and everyone sees them as they were before; the next edit on one of them finishes the first, then goes on |
+| an object that touches yours is being written by another edit, or its server stopped doing so | the edit goes on: it reads that object as it was before |
 
 - Some edits are not finished so, and their objects stay locked until somebody looks into it: a split that had begun to cut supervoxels, any edit while the gate is off, and one that only scripts come across.
 
@@ -87,6 +88,7 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 | what always holds | why |
 |---|---|
 | an edit parts nothing it was not asked to cut, and joins nothing it was not asked to join | people say what belongs together, and the tree only follows |
+| an edit goes by its objects as they are once nobody else writes them, never by what it saw before | what is seen while another edit is still writing can be half of that edit, and to build on it would take back what somebody just did |
 | an edit writes what it changes and nothing else of its objects | it costs what it changes, not what its objects hold, and the old tree stays to be read |
 | an edit is checked before any of it is written | what is written cannot be taken back |
 | an edit that meets a contradiction mends it or fails, and never goes on with a warning | nobody reads a warning, and a wrong tree spreads with every edit built on it |

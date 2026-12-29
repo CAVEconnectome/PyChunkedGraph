@@ -1,11 +1,13 @@
+import copy
 from datetime import timedelta
 
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph
+from ...helpers import SV, build_graph, spy
 from ....graph import operation
 from ....graph.edges import EDGE_TYPES, Edges
+from ....graph.edits import locks
 from ....graph.edits.cutting import Cut, SvSplitRequired, run_multicut
 from ....graph.edits.dry_run import dry_run_scope
 from ....graph.edits.sv_split import profile
@@ -88,6 +90,87 @@ class TestGraphMultiCut:
         )
         assert isinstance(sv_result, SvSplitRequired)
         assert sv_result.sv_remapping  # non-empty mapping
+
+
+class TestTheRegionReadAhead:
+    """
+    The region of a multicut is read while the lock on its object is taken, and serves
+    the cut only as what a read under the lock would give.
+    """
+
+    @pytest.fixture
+    def graph(self, gen_graph):
+        """`a` ━ `b`, and `c`, which touches both, in an object of its own."""
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=3,
+            supervoxels={"a": SV(), "b": SV(x=1), "c": SV(x=1, seg=1)},
+            edges=[("a", "b", 0.5), ("a", "c", 0.5), ("b", "c", 0.5)],
+        )
+        cg.meta.custom_data["split_bounding_offset"] = (10**6, 10**6, 10**6)
+        apart = {"source_ids": [sv["c"]] * 2, "sink_ids": [sv["a"], sv["b"]]}
+        cg.remove_edges("user", mincut=False, **apart)
+        return cg, sv["a"], sv["b"], sv["c"]
+
+    @staticmethod
+    def _parted(cg, a, b) -> set[frozenset]:
+        """The edges a cut of `a` from `b` removes, which parts them."""
+        size, cuts = np.array(cg.meta.graph_config.CHUNK_SIZE), []
+        run, points = operation.run_multicut, [size // 2, size // 2 + size * [1, 0, 0]]
+
+        def noted(*asked, **how):
+            cuts.append(run(*asked, **how))
+            return cuts[-1]
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(operation, "run_multicut", noted)
+            cg.remove_edges(
+                "user",
+                source_ids=[a],
+                sink_ids=[b],
+                source_coords=[points[0].tolist()],
+                sink_coords=[points[1].tolist()],
+                disallow_isolating_cut=False,
+            )
+        assert cg.get_root(a) != cg.get_root(b)
+        return {frozenset(pair) for pair in cuts[0].atomic_edges.tolist()}
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("splittable", [False, True])
+    def test_it_is_read_once_and_before_the_lock_is_asked_for(
+        self, graph, monkeypatch, splittable
+    ):
+        """But where supervoxels can be split, which writes over what is read."""
+        cg, a, b, _ = graph
+        done, client = [], type(cg.client)
+        spy(monkeypatch, operation, "local_graph", lambda *_: done.append("region"))
+        spy(monkeypatch, client, "lock_roots", lambda *_, **__: done.append("lock"))
+        monkeypatch.setattr(type(cg.meta), "ocdbt_seg", splittable)
+        assert self._parted(cg, a, b) == {frozenset((int(a), int(b)))}
+        ahead = cg.client.takes_turns and not splittable
+        assert done == (["region", "lock"] if ahead else ["lock", "region"])
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("asked", [False, True])
+    def test_an_object_joined_to_another_meanwhile_is_read_as_it_is_then(
+        self, graph, monkeypatch, asked
+    ):
+        """`c` is joined to them before the lock looks at their root, or as it is `asked`
+        for, the region begun: a way round from `a` to `b` that this one lacks."""
+        cg, a, b, c = graph
+        if asked and cg.client.backend_name == "hbase":
+            pytest.skip("HBase grants the lock on a root that was replaced")
+        other, left = copy.copy(cg), [("other", [a, c])]
+
+        def join(*_, **__):
+            while left:
+                other.add_edges(*left.pop(), affinities=[0.5])
+
+        owner = type(cg.client) if asked else locks.RootLock
+        spy(monkeypatch, owner, "lock_roots" if asked else "__enter__", join)
+        removed = self._parted(cg, a, b)
+        assert len(removed) == 2
+        assert frozenset((int(a), int(b))) in removed
 
 
 @pytest.mark.timeout(60)

@@ -6,6 +6,7 @@ Tests lock acquisition, release, and behavior on operation failure.
 import copy
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import networkx as nx
@@ -261,6 +262,27 @@ class TestATreeHalfWritten:
         root = cg.get_root(sv["b"])
         assert root == cg.get_root(sv["c"]) != cg.get_root(sv["a"])
         assert root not in made.new_root_ids
+
+    @pytest.mark.timeout(60)
+    def test_an_edit_goes_by_no_row_read_before_its_object_was_whole(
+        self, graph, monkeypatch
+    ):
+        """A person's look-up reads the object while the merge before it lands, all its
+        rows but that of `c`. The merge ends, and the split leaves what it joined."""
+        cg, reader, sv = graph
+        named = np.array(list(sv.values()), dtype=np.uint64)
+        late = serializers.serialize_uint64(sv["c"])
+
+        def but_c(rows):
+            last = [row for row in rows if row.row_key == late]
+            return [row for row in rows if row.row_key != late], last
+
+        with request_scope(reader):
+            look = partial(reader.get_whole_roots, named)
+            while_written(monkeypatch, cg.client, look, some=but_c)
+            cg.add_edges("other", [sv["b"], sv["c"]], affinities=[0.3])
+            _split(reader, sv["a"], sv["b"])
+        assert cg.get_root(sv["b"]) == cg.get_root(sv["c"]) != cg.get_root(sv["a"])
 
     @pytest.mark.timeout(60)
     def test_no_edit_locks_a_root_whose_write_died(self, graph, monkeypatch):

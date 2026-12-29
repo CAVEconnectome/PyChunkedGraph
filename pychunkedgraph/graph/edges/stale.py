@@ -597,12 +597,8 @@ def _left_apart(
     can meet over nodes that only touch. None has been cut since: an edit makes the node
     at each end of a pair it cuts anew, from the active pairs alone.
     """
-    roots = cg.get_roots(
-        pairs.ravel(), time_stamp=parent_ts, stored=True, fail_to_zero=True
-    ).reshape(-1, 2)
-    asked = np.unique(roots[roots != 0])
-    live = asked[cg.is_latest_roots(asked, time_stamp=parent_ts)]
-    held = np.isin(roots, live).all(axis=1)
+    roots = cg.get_live_roots(pairs.ravel(), parent_ts, stored=True)
+    held = roots.reshape(-1, 2).all(axis=1)
     pairs, under = pairs[held], under[held]
     if len(pairs) == 0:
         return types.empty_1d

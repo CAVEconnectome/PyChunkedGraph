@@ -6,9 +6,11 @@ next edit, which finishes it.
 import copy
 import re
 import sys
+import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import count
 
@@ -17,12 +19,19 @@ import pytest
 
 from ...helpers import SV, build_graph, last_operation, spy, tree_shapes
 from ...helpers import while_written, write_cell
-from ....graph import attributes, basetypes, operation, serializers, waiting_edits
+from ....graph import attributes, basetypes, chunkedgraph, operation, serializers
+from ....graph import waiting_edits
+from ....graph.cache import request_scope
+from ....graph.chunkedgraph import ChunkedGraph
+from ....graph.edges import Edges
 from ....graph.edits import locks, unfinished
-from ....graph.edits.repair import gate
+from ....graph.edits.repair import gate, proof
+from ....graph.edits.sv_split.edits import _fetch_subgraph_for_edges
 from ....graph.exceptions import LockingError
 from ....graph.operation import GraphEditOperation
 from ....graph.segmenthistory import SegmentHistory
+from ....profiler import get_profiler
+from ..waiting_edits.helpers import Objects
 from . import test_random_edits, test_random_repairs
 from .test_random_edits import _breaches, _show_stored
 
@@ -344,6 +353,47 @@ def test_the_next_edit_finishes_one_whose_try_died_after_any_number_of_rows(
     assert finished > 2
 
 
+def _of_layers(*layers: int):
+    """The landing of a write's rows of these layers alone, a supervoxel's 1, a log's 0."""
+
+    def layer(row) -> int:
+        key = row.row_key
+        return int(serializers.deserialize_uint64(key)) >> 56 if len(key) == 20 else 0
+
+    return lambda rows, last: [row for row in rows if layer(row) in layers]
+
+
+@pytest.mark.timeout(180)
+def test_two_edits_that_died_side_by_side_are_each_finished(gen_graph, monkeypatch):
+    """
+    `a1` and `b1` touch. A merge of the object of `b1` dies with its new parents half in,
+    then a split of `a1` from `a2`. The next edit of the one finishes the first; the next
+    of the other finishes the second as of just before it, when `b1` still climbed to no
+    root, though it does now:
+
+        x=0     x=1     x=2     x=3     x=4
+        a2 ──── a1 ┈┈┈┈ b1 ──── b2 ┈┈┈┈ c
+    """
+    places = {"a2": SV(), "a1": SV(x=1), "b1": SV(x=2), "b2": SV(x=3), "c": SV(x=4)}
+    joined = [("a1", "a2", 0.5), ("b1", "b2", 0.5)]
+    cg, sv = build_graph(gen_graph, n_layers=5, supervoxels=places, edges=joined)
+    touching = [[sv["a1"], sv["b1"]], [sv["b2"], sv["c"]]]
+    touching = np.array(touching, dtype=basetypes.NODE_ID)
+    cg.mock_edges += Edges(*np.concatenate([touching, touching[:, ::-1]]).T)
+    cg.publish_finished = lambda *_: None
+    merge = partial(cg.add_edges, "merger", affinities=[0.3])
+    split = partial(cg.remove_edges, "splitter", mincut=False)
+    dying = partial(merge, [sv["b2"], sv["c"]])
+    assert _run(monkeypatch, cg.client, _of_layers(1, 2), dying) is None
+    dying = partial(split, source_ids=sv["a1"], sink_ids=sv["a2"])
+    assert _run(monkeypatch, cg.client, _of_layers(0, 1), dying) is None
+    split(source_ids=sv["b1"], sink_ids=sv["b2"])
+    merge([sv["a1"], sv["b1"]])
+    roots = {name: cg.get_root(one) for name, one in sv.items()}
+    assert roots["a1"] == roots["b1"] and roots["b2"] == roots["c"]
+    assert len({roots["a2"], roots["a1"], roots["b2"]}) == 3
+
+
 @pytest.mark.timeout(180)
 def test_a_finished_merge_is_undone_as_any(graph, monkeypatch):
     """By the edges it made active, found as of before it began."""
@@ -602,3 +652,268 @@ def test_random_repairs_that_each_die_once_do_what_was_asked(
         gen_graph, no_dumps, monkeypatch, seed
     )
     assert died
+
+
+#: What the edits beside `c`-`d` do, one after another, to objects that touch `c`.
+_BESIDE = ("merge", "undo", "merge", "split")
+
+
+def _beside(row, first=lambda ask: ask()) -> list[dict]:
+    """The trees over `a` and `b` after each of `_BESIDE`, the first made by `first`."""
+    cg, seen, ids = row.server(), [], np.array(row.ends("ab"), dtype=np.uint64)
+    one, other = row.ends("ab")
+    for kind in _BESIDE:
+        ask = {
+            "merge": lambda: cg.add_edges("beside", [one, other], affinities=[0.3]),
+            "undo": lambda: cg.undo_operation("beside", last_operation(cg)),
+            "split": lambda: cg.remove_edges(
+                "beside", source_ids=one, sink_ids=other, mincut=False
+            ),
+        }[kind]
+        made = ask() if seen else first(ask)
+        assert _breaches(cg, np.unique(made.new_root_ids)) == []
+        seen.append(tree_shapes(cg, ids))
+    return seen
+
+
+@pytest.fixture
+def every_edge_asked(monkeypatch) -> None:
+    """The gate asks after every supervoxel edge of a node, as where the first ones it
+    asks prove nothing: so an edit climbs into each object its own touches."""
+    none = lambda self, nodes, *_: np.zeros(len(nodes), dtype=bool)
+    monkeypatch.setattr(proof.Evidence, "met", none)
+
+
+@pytest.fixture
+def rows_of(gen_graph):
+    """Eight objects in a row, each touching the next, in a graph of the name given; with
+    `whole`, `c` and `d` are one."""
+
+    def made(name: str, whole: bool = False) -> Objects:
+        row = Objects(partial(gen_graph, graph_id=name), "abcdefgh")
+        if whole:
+            row.server().add_edges("user", row.ends("cd"), affinities=[0.3])
+        return row
+
+    return made
+
+
+def _other_edit(row, whole: bool):
+    """The edit of `c` and `d`: a split where they are `whole`, else a merge."""
+    cg, (one, other) = row.server(), row.ends("cd")
+    if whole:
+        ends = dict(source_ids=one, sink_ids=other, mincut=False)
+        return lambda: cg.remove_edges("other", **ends)
+    return lambda: cg.add_edges("other", [one, other], affinities=[0.3])
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("whole", [False, True])
+def test_edits_beside_a_dead_one_make_what_they_make_beside_a_whole_object(
+    rows_of, monkeypatch, every_edge_asked, whole
+):
+    """However many rows of its write the dead one landed, and with nobody to finish it.
+    The edge files join `b` to `c`, and no edit did."""
+    expected = _beside(rows_of("whole", whole))
+    for rows in count():
+        row = rows_of(f"cut-{rows}", whole)
+        landing = _after(rows, np.random.default_rng(rows))
+        if _run(monkeypatch, row.cg.client, landing, _other_edit(row, whole)):
+            break
+        assert _beside(row) == expected and not row.sent, rows
+    assert rows > 8
+
+
+@pytest.mark.timeout(180)
+def test_a_supervoxel_split_beside_a_dead_edit_tells_its_own_object_s_partners(
+    rows_of, monkeypatch
+):
+    """However many rows the dead edit landed: `b`'s partners are `a`, of its object, and
+    `c`, of the one that edit was writing."""
+    for rows in count():
+        row = rows_of(f"cut-{rows}")
+        row.cg.add_edges("user", row.ends("ab"), affinities=[0.3])
+        landing = _after(rows, np.random.default_rng(rows))
+        made = _run(monkeypatch, row.cg.client, landing, _other_edit(row, False))
+        cg, own, box = row.server(), row.root("b"), np.array([[0] * 3, [4096] * 3])
+        found = _fetch_subgraph_for_edges(cg, own, box, None, get_profiler())
+        roots = found[4]
+        assert row.sv["c"] in roots, rows
+        assert {one for one in roots if roots[one] == own} == set(row.ends("ab")), rows
+        if made:
+            break
+    assert rows > 8
+
+
+def _standing_still(monkeypatch, client, ask, some) -> Callable[[], None]:
+    """Begin the edit `ask` makes, which stands still in its first write, once the rows
+    that `some` parts from the others have landed; returns what lets it go on, and is back
+    once it is made."""
+    landed, go_on, made = threading.Event(), threading.Event(), []
+
+    def paused():
+        landed.set()
+        assert go_on.wait(60)
+
+    with monkeypatch.context() as patch:
+        while_written(patch, client, paused, some=some)
+        writer = threading.Thread(target=lambda: made.append(ask()))
+        writer.start()
+        assert landed.wait(60)
+
+    def end():
+        go_on.set()
+        writer.join(60)
+        assert len(made) == 1
+
+    return end
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("ends", [False, True])
+def test_edits_beside_one_that_writes_make_what_they_make_beside_a_whole_object(
+    rows_of, monkeypatch, every_edge_asked, ends
+):
+    """
+    With any part of its rows landed; and where it `ends` once the edit beside it met what
+    it had yet to write, before that one asks who writes there. Both are made.
+    """
+    expected, met = _beside(rows_of("whole")), []
+    for rows in range(1, 9):
+        row, rng = rows_of(f"part-{rows}"), np.random.default_rng(rows)
+
+        def some(its):
+            order = rng.permutation(len(its))
+            return [its[at] for at in order[:rows]], [its[at] for at in order[rows:]]
+
+        other = _other_edit(row, False)
+        end = _standing_still(monkeypatch, row.cg.client, other, some)
+
+        def first(ask):
+            with monkeypatch.context() as patch:
+                if ends:
+                    asked = lambda *_: (met.append(rows), end())
+                    spy(patch, ChunkedGraph, "_last_whole", asked)
+                return ask()
+
+        try:
+            assert _beside(row, first) == expected, rows
+        finally:
+            end()
+        assert row.parts() == ["a", "b", "cd", *"efgh"]
+        assert _breaches(row.cg, np.unique(row.cg.get_roots(row.ids))) == []
+    assert bool(met) is ends
+
+
+@pytest.mark.timeout(120)
+def test_a_climb_that_breaks_at_one_write_after_another_ends_in_the_last_whole_tree(
+    rows_of, monkeypatch
+):
+    """The first ends before the climb asks who writes there, and the next begins: by a
+    clock ahead of storage's, as the reader's here, its rows are met too."""
+    row = rows_of("two writes")
+    cg, client = row.server(), row.cg.client
+    own = serializers.serialize_uint64(row.sv["c"])
+    halves = (True, False)
+    some = lambda rows: [[r for r in rows if (r.row_key == own) is c] for c in halves]
+    begun = [_standing_still(monkeypatch, client, _other_edit(row, False), some)]
+    between = []
+
+    def the_next_begins(*_):
+        if len(begun) == 1:
+            begun[0]()
+            between.extend(row.cg.get_roots(row.ends("bc")).tolist())
+            ask = lambda: row.server().add_edges("next", row.ends("ch"))
+            begun.append(_standing_still(monkeypatch, client, ask, some))
+
+    spy(monkeypatch, ChunkedGraph, "_last_whole", the_next_begins)
+    ahead = datetime.now(timezone.utc) + timedelta(minutes=1)
+    with request_scope(cg):
+        roots = cg.get_roots_beside_writes(row.ends("bc"), time_stamp=ahead)
+    begun[1]()
+    assert roots.tolist() == between and len(set(between)) == 2
+    assert row.parts() == ["a", "b", "cdh", *"efg"]
+
+
+@pytest.mark.timeout(120)
+def test_a_climb_that_breaks_twice_at_one_place_is_made_once_more(rows_of, monkeypatch):
+    """Nobody is said to write there, and no write ended since the last look: that climb
+    raises of damage, and is right where the rows it lacked have landed meanwhile."""
+    row = rows_of("late rows")
+    cg, own = row.server(), serializers.serialize_uint64(row.sv["c"])
+    halves = (True, False)
+    some = lambda rows: [[r for r in rows if (r.row_key == own) is c] for c in halves]
+    edit = _other_edit(row, False)
+    end = _standing_still(monkeypatch, row.cg.client, edit, some)
+    looks, to_zero = [], []
+    nobody = lambda _, roots, *__: np.zeros(len(roots), dtype=bool)
+    monkeypatch.setattr(chunkedgraph, "are_open", nobody)
+
+    def forgets(*_):
+        looks.append(len(looks))
+        if len(looks) == 2:
+            end()
+
+    def climbs(asker, *_, fail_to_zero=False, **__):
+        if asker is cg:
+            to_zero.append(fail_to_zero)
+
+    spy(monkeypatch, chunkedgraph, "forget", forgets)
+    spy(monkeypatch, ChunkedGraph, "get_roots", climbs)
+    ahead = datetime.now(timezone.utc) + timedelta(minutes=1)
+    with request_scope(cg):
+        roots = cg.get_roots_beside_writes(row.ends("bc"), time_stamp=ahead)
+    # The last alone is asked to raise.
+    *before, last = to_zero
+    assert looks == [0, 1] and all(before) and not last
+    assert roots.tolist() == row.cg.get_roots(row.ends("bc")).tolist()
+    assert row.parts() == ["a", "b", "cd", *"efgh"]
+
+
+@pytest.mark.timeout(60)
+def test_a_lock_whose_edit_has_logged_no_time_tells_of_no_write(rows_of):
+    """It gives what it writes that time, and logs it first."""
+    row, now = rows_of("a lock alone"), datetime.now(timezone.utc)
+    cg, root = row.cg, np.array([row.cg.get_root(row.sv["c"])])
+    write_cell(cg, root[0], _LOCK, np.uint64(99))
+    assert not unfinished.has_ended(cg, np.uint64(99))
+    assert unfinished.are_open(cg, root, np.array([now]), now).tolist() == [False]
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("where", ["own", "beside", "beside a dead one, and older"])
+def test_a_parent_with_no_row_that_no_open_edit_explains_fails_the_edit(
+    rows_of, monkeypatch, every_edge_asked, where
+):
+    """In the edit's own object or in one that touches it, where the edit asks after that,
+    also where an edit that died in its write holds that one, but began later than the
+    parent was written."""
+    row = rows_of("damaged")
+    cg, column = row.server(), attributes.Hierarchy.Parent
+    cg.add_edges("user", row.ends("ab"), affinities=[0.3])
+    lost, when = row.sv["a" if where == "own" else "c"], None
+    if "dead" in where:
+        landing = _after(0, np.random.default_rng(1))
+        assert _run(monkeypatch, cg.client, landing, _other_edit(row, False)) is None
+        (log,) = cg.client.read_log_entries([last_operation(cg)]).values()
+        when = log["timestamp"] - timedelta(seconds=1)
+    gone = cg.id_client.create_node_id(cg.get_parent_chunk_id(lost))
+    write_cell(cg, lost, column, gone, when)
+    before = cg.get_whole_roots(row.ids)
+    with pytest.raises(Exception):
+        cg.add_edges("user", row.ends("bh"), affinities=[0.3])
+    log, _ = cg.client.read_log_entry(last_operation(cg))
+    assert "KeyError" in log[_LOGS.OperationException]
+    assert np.array_equal(cg.get_whole_roots(row.ids), before)
+
+
+@pytest.mark.timeout(120)
+def test_an_edit_beside_a_broken_object_it_need_not_ask_of_is_made(rows_of):
+    """The edge from `b` to `c`, whose parent has no row, proves no cross edge of `b`."""
+    row = rows_of("damaged beside")
+    cg = row.server()
+    gone = cg.id_client.create_node_id(cg.get_parent_chunk_id(row.sv["c"]))
+    write_cell(cg, row.sv["c"], attributes.Hierarchy.Parent, gone)
+    cg.add_edges("user", row.ends("ab"), affinities=[0.3])
+    assert row.root("a") == row.root("b") != 0
+    assert cg.get_parent(row.sv["c"]) == gone

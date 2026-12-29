@@ -20,7 +20,7 @@ hands its scope, `edits/ids.py`'s `IdMaker`, until a writing `finish` makes them
 
 from collections import defaultdict
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from typing import Callable, NamedTuple
 
 import fastremap
@@ -384,11 +384,15 @@ def _open_edit(cg) -> _Edit:
 
 class _RequestClient(read_scope.CachedClient):
     """A request's read cache of rows, and beside them what was worked out from them. That
-    goes with any row: every call that can change one, or drops one, empties it."""
+    goes with any row: every call that can change one, or drops one, empties it. What was
+    begun `ahead` of its use goes with any row forgotten."""
 
     def __init__(self, client) -> None:
         super().__init__(client)
         self.worked_out = {}
+        self.ahead: overlap.Begun | None = None
+        #: Reads begun for the rows they have the request keep, which nobody waits for.
+        self.coming: list[overlap.Begun] = []
         # Its own attributes are the client's calls that read rows, or can change one.
         for name, call in list(vars(self).items()):
             if callable(call) and not name.startswith(("_", "read_")):
@@ -403,12 +407,19 @@ class _RequestClient(read_scope.CachedClient):
         return empty_then_call
 
     def close(self) -> None:
-        self.worked_out.clear()
+        self._drop_beside()
         super().close()
 
     def forget(self, node_ids) -> None:
-        self.worked_out.clear()
+        self._drop_beside()
         super().forget(node_ids)
+
+    def _drop_beside(self) -> None:
+        self.worked_out.clear()
+        begun, self.ahead, self.coming = [*self.coming, self.ahead], None, []
+        for one in begun:
+            if one is not None:
+                one.close()
 
 
 @contextmanager
@@ -742,6 +753,40 @@ def worked_out(cg) -> dict[object, object]:
     whoever did, for the next time it is asked: kept until one of its rows is written or
     dropped. One of the caller's own with no request open."""
     return getattr(cg.client, "worked_out", {})
+
+
+def keep_ahead(cg, node_ids: np.ndarray) -> None:
+    """
+    Begin one read of the rows of `node_ids` beside the request open on `cg`, which keeps
+    each as it comes. `forget` ends it, as the request's end does, and a row asked for
+    before it is in is read by whoever asks.
+    """
+    client = cg.client
+    read = partial(client.read_newest, node_ids, (_PARENT,))
+    client.coming.append(overlap.beside(read))
+
+
+def read_ahead(cg, read: Callable[[], object]) -> None:
+    """
+    Begin `read` beside the request open on `cg`, for `taken_ahead` to give what it
+    returns. `forget` closes it, as the request's end does; it must read nothing that the
+    request writes before it is taken, and forget nothing itself. With a client whose
+    calls do not give way to each other nothing is begun.
+    """
+    client = cg.client
+    if client.takes_turns:
+        client.ahead = overlap.beside(read)
+
+
+def taken_ahead(cg) -> object | None:
+    """What the function `read_ahead` began returns, waited for, the first time it is
+    asked; None then on, and where nothing was begun or a row was forgotten since."""
+    client = cg.client
+    begun = getattr(client, "ahead", None)
+    if begun is None:
+        return None
+    client.ahead = None
+    return begun.result()
 
 
 def add_gate_time(cg, seconds: float) -> None:

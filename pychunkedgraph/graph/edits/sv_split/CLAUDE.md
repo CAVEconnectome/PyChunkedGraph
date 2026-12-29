@@ -185,7 +185,8 @@ update every atomic edge that used to reference an old SV.
 update_edges:
   1. fetch atomic subgraph in [bbs, bbe]
   2. dedup, drop self-loops
-  3. resolve partner roots via one batched call
+  3. resolve partner roots via one batched call, that of an object another
+     edit is writing as it was before that edit
   4. for each old SV being split:
        inactive partner   → broadcast edge to every fragment
        active partner

@@ -345,13 +345,14 @@ def test_a_walk_ahead_that_fails_leaves_the_gate_its_own(gen_graph, monkeypatch,
 
 
 @pytest.mark.timeout(120)
-def test_a_stitch_mode_edit_begins_nothing_beside_it(gen_graph, monkeypatch):
-    """No gate judges it, so a walk made ahead of one is work for nothing."""
+def test_a_stitch_mode_edit_begins_no_walk_beside_it(gen_graph, monkeypatch):
+    """No gate judges it, so a walk made ahead of one is work for nothing: it begins one
+    read alone, that of the nodes over its supervoxels, which its lock has dropped."""
     cg, sv = _two_objects(gen_graph)
     begun = []
     spy(monkeypatch, overlap, "beside", begun.append)
     cg.add_edges("user", [sv["q"], sv["w"]], affinities=[0.3], stitch_mode=True)
-    assert begun == [] and cg.get_root(sv["q"]) == cg.get_root(sv["w"])
+    assert len(begun) == 1 and cg.get_root(sv["q"]) == cg.get_root(sv["w"])
 
 
 def _row(gen_graph):

@@ -705,8 +705,9 @@ def _fetch_subgraph_for_edges(cg, root, bbox, parent_ts, _prof):
 
     t0 = time.time()
     with _prof.profile("roots"):
-        all_edge_svs = np.unique(edges)
-        all_roots = cg.get_roots(all_edge_svs, time_stamp=parent_ts)
+        all_edge_svs = unique(edges)
+        # Some lie in other objects, which other edits can be writing.
+        all_roots = cg.get_roots_beside_writes(all_edge_svs, time_stamp=parent_ts)
         sv_root_map = dict(zip(all_edge_svs, all_roots))
     n_roots = len(all_edge_svs)
     t_roots = time.time() - t0

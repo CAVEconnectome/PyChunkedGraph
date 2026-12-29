@@ -57,7 +57,8 @@ def _replaced_by(cg, root_ids: np.ndarray) -> dict[np.uint64, np.ndarray]:
 class RootLock:
     """Attempts to lock the requested root IDs using a unique operation ID, asking for
     them `tries` times, `_ROOT_TRIES` unless given.
-    The tree under a root it locks is whole, `are_whole`.
+    The tree under a root it locks is whole, `are_whole`. Once each is seen live and so,
+    `meanwhile` is called, to begin what the trees are read for while they are locked.
     :raises exceptions.LockingError: throws when one or more root ID locks could not be
         acquired.
     """
@@ -71,6 +72,7 @@ class RootLock:
         "privileged_mode",
         "future_root_ids_d",
         "tries",
+        "meanwhile",
     ]
     # FIXME: `locked_root_ids` is only required and exposed because `cg.client.lock_roots`
     #        currently might lock different (more recent) root IDs than requested.
@@ -83,9 +85,11 @@ class RootLock:
         operation_id: np.uint64 = None,
         privileged_mode: bool = False,
         tries: int | None = None,
+        meanwhile: Callable[[], None] | None = None,
     ) -> None:
         self.cg = cg
         self.tries = tries or _ROOT_TRIES
+        self.meanwhile = meanwhile
         self.root_ids = np.atleast_1d(root_ids)
         self.locked_root_ids = []
         self.lock_acquired = False
@@ -111,6 +115,8 @@ class RootLock:
         column = attributes.Hierarchy.NewParent
         if self.cg.client.read_nodes(node_ids=self.root_ids, properties=column):
             self._find_successors()
+        elif self.meanwhile is not None:
+            self.meanwhile()
 
         self.lock_acquired, self.locked_root_ids = self.cg.client.lock_roots(
             root_ids=self.root_ids,
@@ -132,13 +138,13 @@ class RootLock:
         """
         Wait for the trees under the roots to be whole. A root whose edit has not ended is
         waited for as one held is: that edit still writes the tree, or its process died.
-        What was read before it ended is dropped.
         """
         for left in range(self.tries - 1, -1, -1):
+            # What was read before can be of a tree whose edit was writing it then.
+            forget(self.cg)
             whole = are_whole(self.cg, self.root_ids)
             if whole.all():
                 return
-            forget(self.cg)
             if left:
                 time.sleep(_ROOT_WAIT_S)
         unfinished = self.root_ids[~whole].tolist()
