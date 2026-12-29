@@ -275,8 +275,8 @@ def test_the_logs_go_by_time_whatever_the_ids(app, gen_graph, monkeypatch, step)
 
 @pytest.fixture
 def server(monkeypatch) -> tuple[Flask, io.StringIO]:
-    """An app that logs as the server's does, its merge route calling the handler, and
-    what it prints."""
+    """An app that logs as the server's does, its routes calling the handlers, and what it
+    prints."""
     loggers = [logging.getLogger(n) for n in ("pychunkedgraph", "pychunkedgraph.app")]
     for one in (*loggers, logging.getLogger()):
         monkeypatch.setattr(one, "handlers", [])
@@ -294,10 +294,18 @@ def server(monkeypatch) -> tuple[Flask, io.StringIO]:
         exceptions.ChunkedGraphAPIError, app_common.api_exception
     )
     server.register_error_handler(Exception, app_common.unhandled_exception)
-    server.add_url_rule(
-        "/merge", "merge", lambda: str(common.handle_merge("test")), methods=["POST"]
-    )
+    for kind in ("merge", "split", "split_preview"):
+        handler = getattr(common, f"handle_{kind}")
+        answer = lambda table_id, handler=handler: str(handler(table_id))
+        server.add_url_rule(f"/table/<table_id>/{kind}", kind, answer, methods=["POST"])
     return server, printed
+
+
+def _refused(line: str) -> str:
+    """What a refused request's line says, but for the time it ends with."""
+    told, _, took = line.partition("] ")[2].rpartition(" ")
+    assert re.fullmatch(r"\d+\.\d\ds", took)
+    return told
 
 
 def _asked(server, query: str, nodes: list[list[int]]) -> tuple[int, str, str]:
@@ -305,7 +313,7 @@ def _asked(server, query: str, nodes: list[list[int]]) -> tuple[int, str, str]:
     app, printed = server
     printed.seek(0)
     printed.truncate()
-    answer = app.test_client().post(f"/merge{query}", json=nodes)
+    answer = app.test_client().post(f"/table/test/merge{query}", json=nodes)
     (line,) = printed.getvalue().splitlines()
     return answer.status_code, answer.get_json()["message"], line
 
@@ -319,7 +327,8 @@ def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
 
     def merge() -> None:
         nodes = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
-        assert app.test_client().post("/merge", json=nodes).status_code == 200
+        answer = app.test_client().post("/table/test/merge", json=nodes)
+        assert answer.status_code == 200
 
     ends = {"source_ids": svs[0], "sink_ids": svs[1]}
     edits = {
@@ -346,16 +355,17 @@ def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
 @pytest.mark.timeout(60)
 def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch):
     """
-    Refused for what it asks, or for a lock another holds: who asked, what and why, with
-    no trace. Any other failure: one JSON record, with its trace. The answers stay.
+    Refused for what it asks, or for a lock another holds: its table, what was asked, why in
+    one sentence, who asked, and the ID of its log row, or its points where it has none; no
+    trace. Any other failure: one JSON record, with its trace. The answers tell all of it.
     """
     cg, svs = _two_objects(gen_graph)
     _handled(monkeypatch, cg, svs)
     apart = [[int(root), 0, 0, 0] for root in cg.get_roots(svs)]
     status, told, line = _asked(server, "?chebyshev_distance=0", apart)
     assert status == 400 and told.startswith("[400]: Chebyshev distance")
-    assert "/merge refused in " in line and "s: Chebyshev distance" in line
-    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+    why = "Chebyshev distance between merge points exceeded allowed maximum (3 chunks)"
+    assert _refused(line) == f"test merge: {why} | user 7 | {json.dumps(apart)}"
 
     status, _, line = _asked(server, "", [])
     record = json.loads(line)
@@ -365,11 +375,71 @@ def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch)
     def refused(lock):
         raise exceptions.LockingError("Could not acquire root lock")
 
-    monkeypatch.setattr(locks.RootLock, "__enter__", refused)
-    status, told, line = _asked(server, "", apart)
+    with monkeypatch.context() as patch:
+        patch.setattr(locks.RootLock, "__enter__", refused)
+        status, told, line = _asked(server, "", apart)
     assert status == 500 and told == "[500]: Could not acquire root lock"
-    assert "/merge refused in " in line and "s: Could not acquire root lock | " in line
-    assert line.endswith(f"user 7 | {json.dumps(apart)}")
+    named = f"test {last_operation(cg)} merge"
+    assert _refused(line) == f"{named}: Could not acquire root lock | user 7"
+
+    (root,) = cg.add_edges("anyone", svs, affinities=[0.3]).new_root_ids
+    status, told, line = _asked(server, "", [[int(root), 0, 0, 0]] * 2)
+    assert status == 400 and f"sv_id->root: {{{svs[0]}: {root}, " in told
+    why, asked = "Supervoxels must belong to different objects", last_operation(cg)
+    assert _refused(line) == f"test {asked} merge: {why} | user 7"
+    log = cg.client.read_log_entries([asked])[asked]
+    logs = attributes.OperationLogs
+    assert log[logs.AddedEdge].tolist() == [svs.tolist()]
+    assert np.shape(log[logs.SourceCoordinate]) == np.shape(log[logs.SinkCoordinate])
+
+
+@pytest.mark.parametrize(
+    "message, said",
+    [
+        ("One\n  thing", "One thing"),
+        ("[A._b] At [1.5, 2]. Then more. ", "At [1.5, 2]"),
+        ("word " * 60, " ".join(["word"] * 23) + " ..."),
+        (ValueError("raised."), "raised"),
+    ],
+)
+def test_a_refusal_is_told_by_one_sentence(server, message, said):
+    app, printed = server
+
+    def refuse(table_id):
+        raise exceptions.BadRequest(message)
+
+    app.add_url_rule("/table/<table_id>/node/1/root", "root", refuse)
+    app.add_url_rule("/versions", "versions", lambda: refuse(None))
+    asked_of = {"/table/t/node/1/root": "t node/1/root", "/versions": "/versions"}
+    for path, asked in asked_of.items():
+        printed.seek(0)
+        printed.truncate()
+        answer = app.test_client().get(path)
+        assert answer.get_json()["message"] == f"[400]: {message}"
+        (line,) = printed.getvalue().splitlines()
+        assert _refused(line) == f"{asked}: {said} | user 7"
+
+
+@pytest.mark.parametrize(
+    "asked, whole",
+    [
+        *(("split_preview", True), ("graph/split", True), ("graph/merge", True)),
+        *(("merge_admin", True), ("node/leaves_many", False)),
+    ],
+)
+def test_the_points_of_an_edit_with_no_log_row_are_told_whole(server, asked, whole):
+    app, printed = server
+
+    def refuse(table_id):
+        raise exceptions.BadRequest("Not so.")
+
+    path = f"/other/<table_id>/{asked}"
+    app.add_url_rule(path, "refuse", refuse, methods=["POST"])
+    points = json.dumps({"sources": [[1, 2.5, 3, 4]] * 90, "sinks": [[5, 6, 7, 8]]})
+    app.test_client().post(f"/other/t/{asked}", data=points)
+    told = points if whole else points[:300]
+    (line,) = printed.getvalue().splitlines()
+    assert _refused(line) == f"t {asked}: Not so | user 7 | {told}"
 
 
 @pytest.mark.timeout(60)
@@ -397,21 +467,26 @@ def test_a_split_whose_points_give_no_cut_is_one_line_of_the_log(
         cut = cutting.LocalMincutGraph
         monkeypatch.setattr(cut, "compute_mincut", lambda self: empty)
         said = "Mincut could not find any edges" if route == "split_preview" else said
-    handler = getattr(common, f"handle_{route}")
-    app.add_url_rule(f"/{route}", route, lambda: str(handler("test")), methods=["POST"])
     root, size = int(cg.get_root(sv["a"])), cg.meta.graph_config.CHUNK_SIZE
     ends = [[root, 0, 0, 0]], [[root, 2 * size[0], 0, 0]]
     asked = json.dumps(dict(zip(("sources", "sinks"), ends)))
     printed.seek(0)
     printed.truncate()
-    answer = app.test_client().post(f"/{route}", data=asked)
+    answer = app.test_client().post(f"/table/test/{route}", data=asked)
     assert answer.status_code == 500, answer.get_json()
     assert "traceback" not in answer.get_json()
     assert answer.get_json()["message"].startswith(f"[500]: {said}")
     logged = printed.getvalue()
     (line,) = [one for one in logged.splitlines() if "split inputs" not in one]
-    assert f"/{route} refused in " in line and f"s: {said}" in line
-    assert line.endswith(f"user 7 | {asked}")
+    named = (
+        "test split_preview"
+        if "preview" in route
+        else f"test {last_operation(cg)} split"
+    )
+    assert _refused(line).startswith(f"{named}: {said.partition('.')[0]}")
+    assert _refused(line).endswith(
+        f" | user 7 | {asked}" if "preview" in route else " | user 7"
+    )
 
 
 def test_a_record_is_printed_once(server):
@@ -438,13 +513,14 @@ def test_the_log_alone_says_what_failed_in_finishing_a_dead_edit(
     monkeypatch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
     nodes = _clicks(monkeypatch, app, cg, svs)
     printed.truncate(0)
-    answer = app.test_client().post("/merge", json=nodes)
+    answer = app.test_client().post("/table/test/merge", json=nodes)
     assert answer.status_code == 500
     told = f"Earlier edit {died} is unfinished"
     assert answer.get_json()["message"] == f"[500]: {told}"
     assert "ZeroDivisionError" not in answer.text
     logged = printed.getvalue()
-    assert logged.count("/merge refused in ") == logged.count(told) == 1
+    assert re.search(rf"test {last_operation(cg)} merge: {told} \| ", logged)
+    assert logged.count(told) == 1
     assert logged.count("ZeroDivisionError: division by zero") == 1
 
 

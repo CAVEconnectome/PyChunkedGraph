@@ -178,9 +178,12 @@ class _Waiting:
                     continue
                 if made is not None:
                     return made
-        if isinstance(self.refused, LockingError):
-            raise self.refused
-        raise LockingError("Its objects were not whole in time.") from self.refused
+        refused = self.refused
+        if not isinstance(refused, LockingError):
+            refused = LockingError("Its objects were not whole in time.")
+            refused.__cause__ = self.refused
+        refused.operation_id = self.operation_id
+        raise refused
 
     def _look(self) -> GraphEditOperation.Result | None:
         """What was made of it, by another or, its objects free, by itself; None when it
