@@ -520,10 +520,10 @@ class GraphEditOperation(ABC):
                 finally:
                     if not retry:
                         self._gate_s = edit.gate_s
-        except PreconditionError as err:
-            raise PreconditionError(err) from err
-        except PostconditionError as err:
-            raise type(err)(err) from err
+        except (PreconditionError, PostconditionError) as err:
+            # By this ID the operation log tells what was asked.
+            err.operation_id = lock.operation_id
+            raise
         except (AssertionError, RuntimeError) as err:
             if isinstance(err, DamagedHierarchy):
                 raise

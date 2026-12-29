@@ -1,7 +1,9 @@
 # pylint: disable=invalid-name, missing-docstring, unspecified-encoding
 
 import os
+import re
 import json
+import textwrap
 import time
 import traceback
 from datetime import datetime, timezone
@@ -131,16 +133,28 @@ def unhandled_exception(e):
 
 
 def _log_refused(e, response_time):
-    """One line for a request refused for what it asks, a split whose points give no cut
-    among them, or for another edit that holds its object: where that was raised tells
-    nothing."""
+    """One short line for a request refused for what it asks, a split whose points give no
+    cut among them, or for another edit that holds its object: its table, its ID, what was
+    asked, why in one sentence, who asked, and its time. The answer tells all of why, and
+    the ID's row in the operation log the points; without such a row the line does."""
     user_id = g.get("auth_user", {}).get("id", USER_NOT_FOUND)
-    said, asked = str(e.message), request.data.decode(errors="replace")
-    said, asked = " ".join(said.split()), " ".join(asked.split())
-    logger.note(
-        f"{request.path} refused in {response_time / 1000:.2f} s: {said}"
-        f" | user {user_id} | {asked[:300]}"
+    table = (request.view_args or {}).get("table_id")
+    asked = request.path.partition(f"/{table}/")[2] or request.path
+    operation_id = getattr(e.__context__, "operation_id", None)
+    named = " ".join(str(one) for one in (table, operation_id, asked) if one)
+    points = "" if operation_id else request.data.decode(errors="replace")
+    points = " ".join(points.split())
+    # A merge's or a split's are here alone, so whole; others ask of up to a million IDs.
+    if not re.match(r"(graph/)?(merge|split)", asked):
+        points = points[:300]
+    points = f" | {points}" if points else ""
+    # A message can open with the code it is from, and end with every ID it is about.
+    said = re.sub(r"^\[[^]]*\] ", "", " ".join(str(e.message).split()))
+    said = textwrap.shorten(
+        said.partition(". ")[0].rstrip("."), 120, placeholder=" ..."
     )
+    took = f"{response_time / 1000:.2f}s"
+    logger.note(f"{named}: {said} | user {user_id}{points} {took}")
 
 
 def api_exception(e):

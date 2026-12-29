@@ -176,11 +176,12 @@ def test_an_edit_that_gets_no_turn_gives_up(row, monkeypatch, kind):
         ),
     }[kind]
     with held(row, "a"):
-        with pytest.raises(LockingError, match="^Could not acquire root lock$"):
+        with pytest.raises(LockingError, match="^Could not acquire root lock$") as told:
             ask()
     logged = cg.client.read_log_entries().items()
     logged = {one: log for one, log in logged if one not in before}
     assert len(logged) == (kind == "merge") and row.parts() == parts
+    assert [told.value.operation_id] == (list(logged) or [None])
     for log in logged.values():
         assert log[_LOGS.Status] == _CODES.EXCEPTION.value
         assert log[_LOGS.UserID] == "late" and _LOGS.CombinedOperationID not in log
