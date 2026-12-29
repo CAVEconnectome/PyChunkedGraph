@@ -597,15 +597,27 @@ class CreatedFork(NamedTuple):
 
 
 def handle_fork(table_id: str) -> CreatedFork:
-    """Forks `table_id` into the JSON body's `fork_id` at the `timestamp` arg, else now; a
-    fork `create_fork` refuses answers 400, and the fork it opens is closed."""
+    """Forks `table_id` into the JSON body's `fork_id` at the `timestamp` arg, else as it
+    was before its first edit; a table that cannot tell when that was and a fork
+    `create_fork` refuses answer 400, and the fork it opens is closed."""
     current_app.table_id = table_id
     fork_id = (request.get_json(silent=True) or {}).get("fork_id")
     if not fork_id:
         raise cg_exceptions.BadRequest("a fork needs a `fork_id` in the request body")
-    at = _parse_timestamp("timestamp", time.time(), return_datetime=True)
+    at = _parse_timestamp("timestamp", None, return_datetime=True, allow_none=True)
+    unedited = at is None
+    if unedited:
+        at = app_utils.get_cg(table_id).get_earliest_timestamp()
+    # The epoch, for a table that does not know: it held nothing then.
+    if at.timestamp() <= 0:
+        raise cg_exceptions.BadRequest(
+            f"{table_id} does not tell when its ingest ended: name a `timestamp`"
+        )
+    info = get_default_client_info()
     try:
-        fork = create_fork(table_id, fork_id, at, client_info=get_default_client_info())
+        # Right after an ingest a fork waits until its end is settled: one as of a time
+        # before that would lack the last of it.
+        fork = create_fork(table_id, fork_id, at, wait=unedited, client_info=info)
     except cg_exceptions.PreconditionError as err:
         raise cg_exceptions.BadRequest(str(err)) from err
     try:
