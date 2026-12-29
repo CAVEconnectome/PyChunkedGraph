@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from ..helpers import SV, StorageReads, above, build_graph, edges, partners, spy
-from ..helpers import write_cell
+from ..helpers import last_operation, write_cell
 from ...graph import attributes, cache, operation
 from ...graph.edits import edits
 from ...graph.edits.repair import check, gate, judging, rebuild
@@ -410,4 +410,4 @@ def test_a_new_node_that_fails_its_check_fails_the_edit_as_damage(
         _split(cg, sv["r"], sv["r1"])
     assert cg.get_root(sv["r"]) == cg.get_root(sv["r1"]) == former
     assert former in _flags(cg, [former])
-    assert Damage.FAILED_CHECK.value in _failure_text(cg, 1)
+    assert Damage.FAILED_CHECK.value in _failure_text(cg, last_operation(cg))

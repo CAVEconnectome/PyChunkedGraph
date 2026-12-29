@@ -321,7 +321,8 @@ class TestATreeHalfWritten:
         """Some of its rows are in storage, the log row's among them, and no new root's:
         the operation reads as unfinished, as it is, and its object stays closed."""
         cg, _, sv = graph
-        former, number = cg.get_root(sv["a"]), 1
+        former, number = cg.get_root(sv["a"]), np.uint64(1)
+        monkeypatch.setattr(cg.id_client, "create_operation_id", lambda: number)
 
         def fail():
             raise ConnectionError("the storage server is gone")
@@ -329,7 +330,6 @@ class TestATreeHalfWritten:
         while_written(monkeypatch, cg.client, fail, landed=[number])
         with pytest.raises(ConnectionError):
             _split(cg, sv["a"], sv["b"])
-        assert cg.id_client.get_max_operation_id() == number
         log, _ = cg.client.read_log_entry(number)
         started = attributes.OperationLogs.StatusCodes.WRITE_STARTED
         assert log[attributes.OperationLogs.Status] == started.value

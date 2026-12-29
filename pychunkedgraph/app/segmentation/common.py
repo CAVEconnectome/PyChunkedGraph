@@ -649,8 +649,7 @@ def all_user_operations(
     timestamp_list = []
     undone_ids = np.array([], dtype=np.uint64)
 
-    entry_ids = np.sort(list(log_rows.keys()))
-    for entry_id in entry_ids:
+    for entry_id in segmenthistory.in_time_order(log_rows):
         entry = log_rows[entry_id]
         user_id = entry[attributes.OperationLogs.UserID]
 
@@ -880,7 +879,7 @@ def tabular_change_log_recent(table_id):
     is_merge_list = []
     combined_list = []
 
-    operation_ids = np.sort(list(log_rows.keys()))
+    operation_ids = segmenthistory.in_time_order(log_rows)
     for operation_id in operation_ids:
         operation = log_rows[operation_id]
 

@@ -15,6 +15,7 @@ from itertools import count
 
 import numpy as np
 import pytest
+from kvdbclient.base import OPERATION_IDS_END
 
 from ...helpers import spy, while_written, write_cell
 from ....graph import attributes, basetypes, operation, types, waiting_edits
@@ -167,7 +168,7 @@ def test_an_edit_that_gets_no_turn_gives_up(row, monkeypatch, kind):
     cg, a, b = row.server(), row.sv["a"], row.sv["b"]
     if kind == "split":
         cg.add_edges("user", [a, b])
-    before, parts = cg.id_client.get_max_operation_id(), row.parts()
+    before, parts = set(cg.client.read_log_entries()), row.parts()
     ask = {
         "merge": lambda: cg.add_edges("late", [a, b]),
         "split": lambda: cg.remove_edges(
@@ -177,8 +178,8 @@ def test_an_edit_that_gets_no_turn_gives_up(row, monkeypatch, kind):
     with held(row, "a"):
         with pytest.raises(LockingError, match="^Could not acquire root lock$"):
             ask()
-    ids = range(int(before) + 1, int(cg.id_client.get_max_operation_id()) + 1)
-    logged = cg.client.read_log_entries([np.uint64(one) for one in ids])
+    logged = cg.client.read_log_entries().items()
+    logged = {one: log for one, log in logged if one not in before}
     assert len(logged) == (kind == "merge") and row.parts() == parts
     for log in logged.values():
         assert log[_LOGS.Status] == _CODES.EXCEPTION.value
@@ -193,7 +194,8 @@ def test_an_edit_that_gets_no_turn_gives_up(row, monkeypatch, kind):
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("told", ["made", "refused"])
 def test_the_history_is_whole_when_the_first_to_ask_is_the_last_to_be_told(row, told):
-    """Its number is the lowest and its time the latest of the graph's first edits."""
+    """Its number is the lowest and its time the latest of the graph's first edits, which
+    are told in the order they were made."""
     first, made = row.waiting("ab"), []
     for pair in ("cd", "bc"):
         made.append(row.cg.add_edges("user", row.ends(pair)).operation_id)
@@ -203,7 +205,7 @@ def test_the_history_is_whole_when_the_first_to_ask_is_the_last_to_be_told(row, 
     else:
         assert first._withdraw()
     history = SegmentHistory(row.cg, row.root("b")).tabular_changelog()
-    assert sorted(history["operation_id"]) == sorted(made)
+    assert history["operation_id"].tolist() == made
 
 
 @pytest.mark.timeout(120)
@@ -360,12 +362,13 @@ def test_two_merges_of_a_set_that_start_at_once_each_go_alone(row, monkeypatch):
 def _ids(scheme: str) -> Callable[[], np.uint64]:
     """A maker of operation IDs that rise with no time: at random, or each below the one
     before."""
+    end = int(OPERATION_IDS_END)
     if scheme == "backwards":
-        return map(np.uint64, count(2**50, -7)).__next__
+        return map(np.uint64, count(end - 1, -7)).__next__
     rng, given = np.random.default_rng(3), set()
 
     def one() -> np.uint64:
-        while (new := int(rng.integers(1, 2**54))) in given:
+        while (new := int(rng.integers(1, end))) in given:
             pass
         given.add(new)
         return np.uint64(new)

@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 def derive_initial_ts(cg: ChunkedGraph) -> int:
     """Unix-seconds boundary for ``mesh.initial_ts`` (see ``segregate_node_ids``).
 
-    ``get_earliest_timestamp`` returns the first edit, or — pre-edit — the
-    ingest-completion boundary stamped during the root-layer build. ``+1`` makes the
+    ``get_earliest_timestamp`` returns the ingest-completion boundary stamped during the
+    root-layer build, or, unstamped, a time before the first edit. ``+1`` makes the
     second-granularity threshold strictly above the last initial root (the check
     is ``<`` and ``int()`` truncates).
     """

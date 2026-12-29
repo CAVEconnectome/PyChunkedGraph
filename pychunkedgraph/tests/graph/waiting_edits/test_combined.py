@@ -125,8 +125,8 @@ def test_they_make_one_object_in_a_sound_tree_and_the_log_tells_how(
 def test_each_is_in_the_history_with_its_person_and_the_two_objects_it_joined(
     gen_graph, unrepaired, seed
 ):
-    """As when made one by one, but for the root that came of them all; an edit after them
-    and one before keep their places."""
+    """As when made one by one, but for the root that came of them all, and in no order,
+    as they are one edit; an edit before them keeps its place."""
     cg, ids, objects, pairs = _random(gen_graph, seed)
     files, (first, *rest) = cg.mock_edges, pairs
     before = cg.add_edges("before", first, affinities=[0.3]).operation_id
@@ -139,7 +139,9 @@ def test_each_is_in_the_history_with_its_person_and_the_two_objects_it_joined(
 
     history = SegmentHistory(cg, root)
     table = history.tabular_changelog().set_index("operation_id")
-    assert table.index.tolist() == [before, *asked.ids]
+    past = np.concatenate(table["before_root_ids"].tolist())
+    assert table.index[0] == before and len(table) == len(pairs)
+    table = table.loc[[before, *asked.ids]]
     assert table["user_id"].tolist() == [
         "before",
         *(f"user {n}" for n in range(len(rest))),
@@ -154,14 +156,11 @@ def test_each_is_in_the_history_with_its_person_and_the_two_objects_it_joined(
         assert table["after_root_ids"][one] == [root]
     told = history.change_log_summary()
     assert (told["n_mergers"], told["n_splits"]) == (len(pairs), 0)
-    past = np.concatenate(table["before_root_ids"].tolist())
     assert told["past_ids"].tolist() == list(dict.fromkeys(past.tolist()))
     assert set(old.tolist()) < set(told["past_ids"].tolist())
     assert [log.user_id for log in get_all_log_entries(cg)].count("") == 0
     old_roots, new_roots = get_proofread_root_ids(cg)
-    assert new_roots.tolist()[-1] == root and set(old.tolist()) <= set(
-        old_roots.tolist()
-    )
+    assert root in new_roots and set(old.tolist()) <= set(old_roots.tolist())
 
 
 @pytest.mark.timeout(300)
