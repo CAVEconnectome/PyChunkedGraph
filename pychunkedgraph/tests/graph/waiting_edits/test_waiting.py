@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from functools import wraps
+from functools import partial, wraps
 from itertools import count
 
 import numpy as np
@@ -18,7 +18,8 @@ import pytest
 from kvdbclient.base import OPERATION_IDS_END
 
 from ...helpers import SV, build_graph, spy, while_written, write_cell
-from ....graph import attributes, basetypes, operation, types, waiting_edits
+from ....graph import attributes, basetypes, operation, serializers, types
+from ....graph import waiting_edits
 from ....graph.cache import request_scope
 from ....graph.edits import locks, unfinished
 from ....graph.edits.repair.exceptions import DamagedHierarchy
@@ -533,6 +534,104 @@ def test_an_edit_whose_object_is_replaced_as_it_locks_it_looks_again(
     assert row.parts()[:2] == (["a", "b"] if kind == "merge" else ["abc", "d"])
     assert look(late).new_root_ids.size == (1 if kind == "merge" else 2)
     row.assert_sound()
+
+
+def _supervoxels_first(row: Objects) -> Callable[[list], tuple[list, list]]:
+    """Parts the rows of a write in two: with those of the supervoxels in alone, these
+    lead to nodes that have no row."""
+    keys = {serializers.serialize_uint64(one) for one in row.ids}
+
+    def parted(rows):
+        low = [one for one in rows if one.row_key in keys]
+        return low, [one for one in rows if one.row_key not in keys]
+
+    return parted
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("by_then", ["half in", "ended"])
+@pytest.mark.parametrize("kind", ["merge", "split"])
+def test_an_edit_whose_object_is_half_written_as_it_looks_it_up_looks_again(
+    row, monkeypatch, kind, by_then
+):
+    """
+    Another edit takes the object once a look saw it free, and the run climbs from a
+    supervoxel to a node whose own row is not in yet. By the time it asks who holds its
+    object that write is still half in, or has ended.
+    """
+    if kind == "merge":
+        late, others = row.waiting("bc"), row.ends("cd")
+    else:
+        row.cg.add_edges("user", row.ends("ab"))
+        ends = dict(removed_edges=[row.ends("ab")])
+        split = operation.SplitOperation(row.server(), user_id="user", **ends)
+        late = _Waiting(split, LockingError("Could not acquire root lock"), alone=True)
+        others = row.ends("bc")
+    with held(row, "b"):
+        # From here on it knows its roots, and climbs no more before its run does.
+        assert look(late) is None
+    execute, came = GraphEditOperation.execute, []
+
+    def amid_another_s_write(act):
+        with monkeypatch.context() as patch:
+            while_written(patch, row.cg.client, act, some=_supervoxels_first(row))
+            row.cg.add_edges("other", others)
+
+    def runs():
+        came.append(_Waiting._go_alone(late))
+
+    def reads(**named):
+        with pytest.raises(KeyError) as raised:
+            execute(late.edit, **named)
+        came.append(raised.value)
+
+    def go():
+        amid_another_s_write(runs)
+        return came[0]
+
+    def read_half(edit, **named):
+        if edit is not late.edit:
+            return execute(edit, **named)
+        amid_another_s_write(partial(reads, **named))
+        raise came[0]
+
+    with monkeypatch.context() as patch:
+        if by_then == "half in":
+            patch.setattr(late, "_go_alone", go, raising=False)
+        else:
+            patch.setattr(GraphEditOperation, "execute", read_half)
+        assert look(late) is None and len(came) == 1
+    assert look(late).new_root_ids.size == (1 if kind == "merge" else 2)
+    row.assert_sound()
+
+
+@pytest.mark.timeout(120)
+def test_an_edit_waits_for_one_that_died_before_its_roots_had_rows(row, monkeypatch):
+    """The supervoxels lead to the ID of a root with no row, on which nobody's lock can
+    be seen. Amid the write of whoever finishes that edit they lead to half a tree."""
+    dead = partial(row.cg.add_edges, "dead", row.ends("ab"))
+    no_root = lambda rows, last: [] if last else None
+    assert dead_edits._run(monkeypatch, row.cg.client, no_root, dead) is None
+    late, looks = row.waiting("bc"), []
+    assert look(late) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(unfinished, "DEAD_AFTER", timedelta(0))
+        act, half = lambda: looks.append(look(late)), _supervoxels_first(row)
+        while_written(patch, row.cg.client, act, some=half)
+        finished = row.server().add_edges("next", row.ends("ab"))
+    assert looks == [None] and row.parts()[0] == "ab"
+    assert look(late).new_root_ids.tolist() == [row.root("a")]
+    row.assert_sound(finished.operation_id)
+
+
+@pytest.mark.timeout(120)
+def test_an_edit_no_look_can_mend_is_refused_at_once(row, monkeypatch):
+    """Nobody writes its object, so what its run raises as it looks it up is so."""
+    late = row.waiting("ab")
+    unread = _raising(KeyError("no parent"))
+    monkeypatch.setattr(MergeOperation, "_update_root_ids", unread)
+    with pytest.raises(KeyError, match="no parent"):
+        look(late)
 
 
 @pytest.mark.timeout(120)

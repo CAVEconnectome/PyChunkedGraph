@@ -38,6 +38,7 @@
 1. `execute` lets the edit ask for its locks once. Whatever it raises before its log row is written, a refused lock or half a tree read, starts a `_Waiting`; anything later is the edit's own answer.
 2. A merge that can go with others takes the operation ID its refused try asked for its locks by, writes its log row, then locks that row by that ID. In that order: a merge found by its lock has a row to read.
 3. A look reads the merge's own row and those of its roots in one read, `_seen`. A replaced root sends it up from its supervoxels again, `_climb`, twice at most a look.
+   - It goes by the roots of trees that are whole. While another edit writes one, or after one died writing it, that is the root that edit holds: the new one's ID can be read before its row is there, and such a root has nothing on it that says who writes it.
 4. When every root is free, `Waiters.found` gives the merges that wait. With none it goes alone; else it leads, under another operation ID:
    1. `Taken.hold_free` locks its own roots, then reads them, and gives up the lead when it did not get them all; its next lead goes by the same ID.
    2. `_take_along` climbs from every supervoxel of those merges at once, keeps those that link up, `_linked`, locks their other roots, and drops each merge a root of which it did not get.
@@ -46,6 +47,7 @@
    5. The leader sends the one message and returns its own ID with no level 2 node, so its handler sends none.
 5. Each merge taken along sees the claim at its next look. Once its row names the combined operation and that has ended, the root logged there is its answer.
 6. An edit that goes alone locks its roots, checks that none is replaced, then claims its own log row, `_own_lock`: who holds the objects decides.
+   - What it raises before it holds them is its answer only when they are still free and none is replaced, `_still_free`. Else another took them as it looked them up, and it looks again.
 7. At the end of its time `_withdraw` claims the row and marks it failed. Where another has the claim, that one's fate decides, `_is_left_by`.
 
 ### What does a merge's log row tell
