@@ -185,7 +185,7 @@ class LocalMincutGraph:
         # (both sides mapped to the same representative → need SV split)
         overlap = intersect1d(self.sources, self.sinks)
         if len(overlap) > 0:
-            msg = "A red and a blue point are on the same supervoxel."
+            msg = "Points of both groups are on the same supervoxel."
             if self.sv_split_supported:
                 raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
             raise PreconditionError(msg)
@@ -299,7 +299,10 @@ class LocalMincutGraph:
             )
         except AssertionError:
             self._check_each_side_is_joined()
-            msg = "Points of one color are only connected through the other color."
+            msg = (
+                "One group lies between the points of the other. "
+                "Split off one side at a time."
+            )
             if self.sv_split_supported:
                 raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
             raise PreconditionError(msg)
@@ -322,7 +325,7 @@ class LocalMincutGraph:
                     )
                 except AssertionError:
                     raise PreconditionError(
-                        "Red and blue paths overlap, split in several steps."
+                        "Paths of the two groups overlap, split in several steps."
                     )
 
         self.source_path_vertices = flatgraph.flatten_edge_list(paths_e_s_no)
@@ -340,7 +343,7 @@ class LocalMincutGraph:
         for points in (self.source_graph_ids_raw, self.sink_graph_ids_raw):
             if sum(isin(points, part).any() for part in parts) > 1:
                 raise PreconditionError(
-                    "Points of the same color are not connected in this region."
+                    "Points of the same group are not connected in this region."
                 )
 
     def rerun_paths_without_overlap(
@@ -653,7 +656,7 @@ class LocalMincutGraph:
                 # but return a flag to return a message to the user
                 illegal_split = True
             else:
-                msg = "No cut separates the red points from the blue ones."
+                msg = "No cut separates the two groups of points."
                 if self.sv_split_supported:
                     raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
                 raise PreconditionError(msg)
@@ -662,7 +665,8 @@ class LocalMincutGraph:
                 illegal_split = True
             else:
                 raise PreconditionError(
-                    "Only the points of one color would come off, add more points."
+                    "Only the supervoxels at and between one group's points would be "
+                    "split off. Add more points to that group."
                 )
 
         dt = time.time() - time_start

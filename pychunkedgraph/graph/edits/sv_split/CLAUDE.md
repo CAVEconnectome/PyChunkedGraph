@@ -438,7 +438,7 @@ Nothing recovers either kind.
 
 | trigger | message / type |
 |---|---|
-| no root holds both a src and a sink | `PreconditionError("The red and blue points are already on separate objects.")` |
+| no root holds both a src and a sink | `PreconditionError("The two groups of points are already on separate objects.")` |
 | a root holds both, and another point has another root | `PreconditionError("All points must be on the same object.")` |
 | retry multicut still returns SvSplitRequired | `PreconditionError("Still connected after the split, place points farther apart.")` |
 | mincut produced no removable edges | `NoCut("Nothing to cut in this region.")` |

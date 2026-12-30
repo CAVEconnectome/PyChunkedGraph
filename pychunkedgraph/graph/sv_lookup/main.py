@@ -56,10 +56,9 @@ def resolve_supervoxels_at_coords(
     Segmentation-agnostic (OCDBT or precomputed CV; dispatched by
     ``get_local_segmentation``). By the layer of the node id:
 
-    - layer 1 (2D slice click) -> accept the SV sent, the one the viewer drew there at the
-      scale it shows. Where SVs can be split it may be from before a split: accept the
-      literal seg SV instead.
-    - layer >= 2 (3D mesh click, ``node_id`` interpreted as root) ->
+    - layer 1, a supervoxel -> accept it, whatever the seg has there. Where SVs can be
+      split it may be from before a split: accept the literal seg SV instead.
+    - layer >= 2, an object, ``node_id`` interpreted as its root ->
       accept the literal SV when its current root matches; otherwise
       run a per-root parent-constrained nearest-SV search.
 
@@ -81,7 +80,7 @@ def resolve_supervoxels_at_coords(
     layers = cg.get_chunk_layers(node_ids)
     is_3d = layers >= 2
     out = node_ids.copy()
-    # Without splits a supervoxel never changes, however old the viewer's picture is.
+    # Without splits a supervoxel never changes, however long ago its ID was read.
     looked_up = np.full(len(out), True) if cg.meta.ocdbt_seg else layers != 1
     if looked_up.any():
         out[looked_up] = lookup_svs_from_seg(cg.meta, coordinates[looked_up])

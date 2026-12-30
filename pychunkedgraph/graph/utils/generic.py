@@ -54,14 +54,14 @@ __all__ = [
 
 
 def assert_same_root(*sides: np.ndarray) -> np.ndarray:
-    """The one root of a split's points, given the roots of all, or of the red and of the
-    blue ones. With two or more it raises, and says so where no red point shares an object
-    with a blue one, as once the same split was made."""
+    """The one root of a split's points, given the roots of all, or of its sources and of
+    its sinks. With two or more it raises, and says so where no source shares an object
+    with a sink, as once the same split was made."""
     root_ids = unique(np.concatenate(sides))
     if len(root_ids) > 1:
         if len(sides) == 2 and not isin(*sides).any():
             raise PreconditionError(
-                "The red and blue points are already on separate objects."
+                "The two groups of points are already on separate objects."
             )
         raise PreconditionError("All points must be on the same object.")
     return root_ids

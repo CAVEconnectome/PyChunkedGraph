@@ -22,7 +22,7 @@
 | edit | the person gives | what is changed | what comes out |
 |---|---|---|---|
 | merge | a point on each of two objects | the two supervoxels at the points are joined by an edge | one object |
-| split | points of two colours on one object | the weakest edges between the two colours are cut | two objects or more; still one, when edges further away hold it together |
+| split | two groups of points on one object | the weakest edges between the two groups are cut | two objects or more; still one, when edges further away hold it together |
 | undo | an edit made before | what it joined is cut, or what it cut is joined | the objects without that edit |
 | redo | an edit that was undone | the same edit is made again | the objects with it |
 
@@ -58,9 +58,9 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 
 ### How does a split find its cut
 - It looks at the supervoxels in a box around the points, not at the whole object.
-- The cut is the set of edges with the least affinity in all that parts one colour from the other: where the segmentation was least sure, it is most likely wrong.
-- The points of one colour are first tied together, so the cut never runs between them.
-- When both colours lie in one supervoxel, there is no edge between them to cut. The supervoxel itself is [cut in two](sv_split/README.md) first.
+- The cut is the set of edges with the least affinity in all that parts one group from the other: where the segmentation was least sure, it is most likely wrong.
+- The points of one group are first tied together, so the cut never runs between them.
+- When both groups have a point in one supervoxel, there is no edge between them to cut. The supervoxel itself is [cut in two](sv_split/README.md) first.
 - Edges outside the box can still hold the two sides together. The object then stays one, and a further split where they meet parts it.
 - [How a split finds its cut](CUTTING.md) goes through it step by step.
 
@@ -76,7 +76,7 @@ layer 2    a      b       c      d               a    b' ─── c'   d
 |---|---|
 | somebody else is editing one of the objects | the edit waits, for 10 seconds at most |
 | both points of a merge lie in one object | it is refused at once, whoever else edits that object: there is nothing to join |
-| the two colours of a split cannot be parted, or are not connected near the points | it is refused, and the message says why |
+| the two groups of a split cannot be parted, or are not connected near the points | it is refused, and the message says why |
 | the edit meets damage that cannot be mended for sure | it fails, and nothing of it is written |
 | the server stops before it writes | nothing was changed, and the objects are free again after 3 minutes |
 | the server stops while it writes | the objects stay locked, and everyone sees them as they were before; the next edit on one of them finishes the first, then goes on |

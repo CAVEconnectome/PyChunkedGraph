@@ -475,13 +475,13 @@ def test_a_split_sent_twice_is_told_that_it_is_made(server, gen_graph, monkeypat
     monkeypatch.setattr(app_utils, "get_edit_cg", lambda table_id: copy.copy(cg))
     monkeypatch.setattr(common, "publish_edit", lambda *_, **__: None)
     ends = np.array([sv["a"], sv["d"]], dtype=np.uint64)
-    red, blue = _clicks(monkeypatch, app, cg, ends)
-    asked = json.dumps({"sources": [red], "sinks": [blue]})
+    source, sink = _clicks(monkeypatch, app, cg, ends)
+    asked = json.dumps({"sources": [source], "sinks": [sink]})
     post = lambda route: app.test_client().post(f"/table/test/{route}", data=asked)
-    assert red[0] == blue[0] and post("split").status_code == 200
+    assert source[0] == sink[0] and post("split").status_code == 200
     roots = cg.get_roots(ends).tolist()
-    assert len({red[0], *roots}) == 3
-    said = "The red and blue points are already on separate objects"
+    assert len({source[0], *roots}) == 3
+    said = "The two groups of points are already on separate objects"
     for route in ("split", "split_preview"):
         printed.seek(0)
         printed.truncate()
