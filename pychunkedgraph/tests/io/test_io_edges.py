@@ -4,9 +4,11 @@ import gc
 import os
 import subprocess
 import sys
+import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -686,12 +688,12 @@ class TestOneFetchARequest:
 ARRAYS = ("node_ids1", "node_ids2", "affinities", "areas")
 
 
-def same(one: dict[str, Edges], other: dict[str, Edges]) -> bool:
+def same(one: dict[str, Edges], other: dict[str, Edges], types=EDGE_TYPES) -> bool:
     """Whether two reads hold the same arrays, in the same order and of the same dtype."""
     return all(
         getattr(one[t], name).dtype == getattr(other[t], name).dtype
         and np.array_equal(getattr(one[t], name), getattr(other[t], name))
-        for t in EDGE_TYPES
+        for t in types
         for name in ARRAYS
     )
 
@@ -757,6 +759,232 @@ def pools(monkeypatch) -> list[ThreadPoolExecutor]:
 
     monkeypatch.setattr(edges_io, "ThreadPoolExecutor", recorded)
     return made
+
+
+class TestAWideRead:
+    """Of more chunks than are held decoded, for the edges of some supervoxels."""
+
+    @pytest.fixture(autouse=True)
+    def of(self, several, monkeypatch) -> np.ndarray:
+        """A read of three chunks is a wide one; it asks for the edges of these."""
+        monkeypatch.setattr(edges_io, "HELD", 2)
+        whole = concatenate_chunk_edges(_parse_edges(several[2]))
+        firsts = np.concatenate([edges.node_ids1 for edges in whole.values()])
+        return np.unique(firsts)[::3]
+
+    @pytest.mark.parametrize("types", [EDGE_TYPES, (EDGE_TYPES.cross_chunk,)])
+    def test_it_answers_as_one_that_holds_every_file(self, several, of, types):
+        """In the order asked, a missing and an empty file among them."""
+        folder, chunks, contents = several
+        Path(folder.removeprefix("file://"), _names(5)[0]).write_bytes(b"")
+        asked = [chunks[2], chunk(9), chunks[0], chunk(5), chunks[3], chunks[1]]
+        parsed = _parse_edges([contents[x] for x in (2, 0, 3, 1)])
+        for some, any_ in ((of, True), (of[:0], False)):
+            expected = concatenate_chunk_edges(parsed, types, some)
+            assert any_ == any(len(edges) for edges in expected.values())
+            for read in (ChunkEdgesMemo(folder).get, partial(get_chunk_edges, folder)):
+                got = read(asked, types, some)
+                assert list(got) == list(types) and same(got, expected, types)
+
+    @pytest.mark.parametrize("disk", [None, "kept", "trimmed"])
+    def test_no_file_is_fetched_twice_or_held_decoded(
+        self, several, of, fetched, monkeypatch, tmp_path_factory, disk
+    ):
+        """Whatever the request read before or reads after, and whatever the disk lets go
+        of meanwhile; one there is not is asked for once too."""
+        folder, chunks, contents = several
+        where = tmp_path_factory.mktemp("cache")
+        cache = edge_cache.EdgeFileCache(str(where), 2**30) if disk else None
+        monkeypatch.setattr(edge_cache, "from_environment", lambda: cache)
+        memo, parsed = ChunkEdgesMemo(folder), _parse_edges(contents)
+        assert same(memo.get(chunks[:1]), concatenate_chunk_edges(parsed[:1]))
+        for _ in range(2):
+            got = memo.get([*chunks, chunk(9)], of=of)
+            assert same(got, concatenate_chunk_edges(parsed, of=of))
+            held = [memo._files[x, 0, 0].content.result() for x in (1, 2, 3, 9)]
+            assert held == [*contents[1:], b""]
+            for file in where.rglob("*") if disk == "trimmed" else ():
+                file.unlink() if file.is_file() else None
+        assert same(memo.get(chunks[2:]), concatenate_chunk_edges(parsed[2:]))
+        assert rows(memo.get([chunk(9)])) == {t: [] for t in EDGE_TYPES}
+        assert fetched == [0, 1, 2, 3, 9]
+
+    def test_the_disk_is_asked_first_and_gets_what_it_lacks(
+        self, several, of, fetched, monkeypatch, tmp_path_factory
+    ):
+        folder, chunks, contents = several
+        where = str(tmp_path_factory.mktemp("cache"))
+        cache = edge_cache.EdgeFileCache(where, 2**30)
+        monkeypatch.setattr(edge_cache, "from_environment", lambda: cache)
+        ChunkEdgesMemo(folder).get(chunks[1:2])
+        for _ in range(2):
+            got = ChunkEdgesMemo(folder).get(chunks, of=of)
+            assert same(got, concatenate_chunk_edges(_parse_edges(contents), of=of))
+        assert fetched == [1, 0, 2, 3]
+        assert [cache.get(folder, name) for name in _names(0, 1, 2, 3)] == contents
+
+    def test_a_file_on_its_way_over_a_lane_is_waited_for(
+        self, several, of, stores, over_lane
+    ):
+        """And serves a read after it."""
+        folder, chunks, contents = several
+        memo, parsed = ChunkEdgesMemo(folder), _parse_edges(contents)
+        on_their_way = memo.ahead(chunks[:2])
+        assert same(memo.get(chunks, of=of), concatenate_chunk_edges(parsed, of=of))
+        assert [one.waited for one in on_their_way] == [1, 1]
+        assert same(memo.get(chunks[:2]), concatenate_chunk_edges(parsed[:2]))
+        assert over_lane == [_names(0, 1), _names(2, 3), []]
+
+    def test_a_file_a_lane_does_not_bring_is_asked_of_the_store_once(
+        self, several, of, fetched, monkeypatch
+    ):
+        """Whatever the request reads after."""
+        folder, chunks, contents = several
+        lost = lambda _, names: [_Asked(b"", status=503) for _ in names]
+        monkeypatch.setattr(bucket, "ask", lost)
+        memo, parsed = ChunkEdgesMemo(folder), _parse_edges(contents)
+        for _ in range(2):
+            got = memo.get(chunks, of=of)
+            assert same(got, concatenate_chunk_edges(parsed, of=of))
+        assert same(memo.get(chunks[:2]), concatenate_chunk_edges(parsed[:2]))
+        assert sorted(fetched) == [0, 1, 2, 3]
+
+    def test_its_files_are_asked_ahead_and_none_is_decoded_for_that(
+        self, several, of, fetched, decoded
+    ):
+        folder, chunks, _ = several
+        memo = ChunkEdgesMemo(folder)
+        for task in memo.ahead(chunks):
+            task.result(timeout=20)
+        assert fetched == [0, 1, 2, 3] and not decoded
+        memo.get(chunks, of=of)
+        assert [count for count, _ in decoded] == [1] * 4
+        assert threading.get_ident() not in {thread for _, thread in decoded}
+
+    def test_its_tasks_may_be_begun_in_any_order(
+        self, several, of, pools, held_back, monkeypatch
+    ):
+        """By one thread, the newest first: none waits for another of its own pool."""
+        folder, chunks, contents = several
+        monkeypatch.setattr(edges_io.os, "cpu_count", lambda: 1)
+        memo = ChunkEdgesMemo(folder)
+        for pool in pools:
+            pool._work_queue = queue.LifoQueue()
+        memo.ahead(chunks[:2])
+        with ThreadPoolExecutor(1) as asker:
+            wide = asker.submit(memo.get, chunks, of=of)
+            time.sleep(0.1)
+            held_back.set()
+            try:
+                got = wide.result(timeout=20)
+            finally:
+                for pool in pools:
+                    pool.shutdown(wait=False, cancel_futures=True)
+        assert same(got, concatenate_chunk_edges(_parse_edges(contents), of=of))
+
+    def test_each_file_is_decoded_by_itself_with_no_request_too(
+        self, several, of, decoded
+    ):
+        """So the edges of a file that nobody asked for are let go of before the next."""
+        folder, chunks, _ = several
+        get_chunk_edges(folder, chunks, of=of)
+        assert [count for count, _ in decoded] == [1] * 4
+        assert threading.get_ident() not in {thread for _, thread in decoded}
+
+    def test_what_it_took_serves_the_reads_after_it(self, several, of, decoded):
+        """Of the same supervoxels or fewer, of a type alone, narrow or wide; a supervoxel
+        no edge of a file starts at, as a piece an edit made, is no reason to decode."""
+        folder, chunks, contents = several
+        memo, parsed = ChunkEdgesMemo(folder), _parse_edges(contents)
+        memo.get(chunks, of=of)
+        done, some = len(decoded), (EDGE_TYPES.in_chunk,)
+        more = np.r_[np.uint64(0), of, of[-1:] + np.uint64(1) << np.uint64(20)]
+        for chosen, ids, types in (
+            ([0, 1, 2, 3], of, EDGE_TYPES),
+            ([2, 1], of[::2], some),
+            ([3, 0, 1], more, EDGE_TYPES),
+        ):
+            got = memo.get([chunks[x] for x in chosen], types, ids)
+            asked = [parsed[x] for x in chosen]
+            assert same(got, concatenate_chunk_edges(asked, types, ids), types)
+        assert len(decoded) == done
+
+    def test_only_a_file_that_was_not_asked_for_an_end_is_decoded_again(
+        self, several, of, decoded
+    ):
+        """Each file's first ends in a range of their own, as a graph's are."""
+        folder, chunks, _ = several
+        whole = {}
+        for x, xyz in enumerate(chunks):
+            ends = np.arange(100 * x + 10, 100 * x + 20, dtype=np.uint64)
+            whole[x] = {t: Edges(ends, ends + np.uint64(50)) for t in EDGE_TYPES}
+            put_chunk_edges(folder, xyz, whole[x], compression_level=3)
+        memo, ids = ChunkEdgesMemo(folder), np.array([10, 12, 115, 213, 319], np.uint64)
+        some = (EDGE_TYPES.in_chunk, EDGE_TYPES.between_chunk)
+        for of, types, again in (
+            (ids, some, 4),
+            (np.sort(np.r_[ids, np.uint64([5, 25, 199, 999])]), some, 0),
+            (np.sort(np.r_[ids, np.uint64([116])]), some, 1),
+            (ids, EDGE_TYPES, 4),
+        ):
+            before = len(decoded)
+            got = memo.get(chunks, types, of)
+            assert {t: got[t].node_ids1.tolist() for t in types} == {
+                t: [i for i in of.tolist() if 10 <= i % 100 < 20] for t in types
+            }
+            assert len(decoded) - before == again
+
+    def test_reads_one_after_another_answer_as_each_alone(self, several, of):
+        """Asked by one array a caller writes each read's supervoxels into, too."""
+        folder, chunks, contents = several
+        rng, parsed = np.random.default_rng(363), _parse_edges(contents)
+        firsts = [edges.node_ids1 for file in parsed for edges in file.values()]
+        firsts = np.unique(np.concatenate([*firsts, np.arange(9, dtype=np.uint64)]))
+        for size in [1, 5, 60, firsts.size - 5] * 5:
+            memo, asked_by = ChunkEdgesMemo(folder), np.zeros(size, dtype=np.uint64)
+            for _ in range(6):
+                chosen = rng.permutation(4)[: rng.integers(1, 5)]
+                types = [t for t in EDGE_TYPES if rng.random() < 0.7] or [*EDGE_TYPES]
+                ids = np.sort(rng.choice(firsts, size, replace=False))
+                asked_by[:] = ids
+                got = memo.get([chunks[x] for x in chosen], types, asked_by)
+                asked = [parsed[x] for x in chosen]
+                assert same(got, concatenate_chunk_edges(asked, types, ids), types)
+
+    @pytest.mark.parametrize("beside", ["a turn", "a thread"])
+    def test_who_reads_beside_it_asks_for_none_of_its_files(
+        self, several, of, fetched, held_back, beside
+    ):
+        """In a turn of the same thread or on another, before one of them is decoded."""
+        folder, chunks, contents = several
+        memo = ChunkEdgesMemo(folder)
+        memo.ahead(chunks)
+
+        def narrow():
+            overlap.sent()
+            asked = memo.ahead(chunks[1:3])
+            held_back.set()
+            overlap.until(asked)
+            return memo.get(chunks[1:3])
+
+        if beside == "a turn":
+            with overlap.beside(narrow) as other:
+                wide, its = memo.get(chunks, of=of), other.result()
+        else:
+            with ThreadPoolExecutor(1) as pool:
+                other = pool.submit(narrow)
+                wide, its = memo.get(chunks, of=of), other.result(timeout=20)
+        parsed = _parse_edges(contents)
+        assert same(wide, concatenate_chunk_edges(parsed, of=of))
+        assert same(its, concatenate_chunk_edges(parsed[1:3]))
+        assert fetched == [0, 1, 2, 3]
+
+    def test_one_that_fails_raises(self, several, of, stores):
+        folder, chunks, _ = several
+        stores.failing.add(folder + "/")
+        for read in (ChunkEdgesMemo(folder).get, partial(get_chunk_edges, folder)):
+            with pytest.raises(ValueError, match="UNAVAILABLE"):
+                read(chunks, of=of)
 
 
 class TestSideBySideDecode:
@@ -841,19 +1069,22 @@ class TestSideBySideDecode:
         memo = ChunkEdgesMemo(folder)
         memo.get(chunks[:2])
         memo.get(chunks[2:])
-        assert len(pools) == 1
+        assert [len(pool._threads) > 0 for pool in pools] == [True, False]
 
-    def test_the_pool_is_shut_when_the_memo_is_dropped(self, several, pools):
+    def test_the_pools_are_shut_when_the_memo_is_dropped(
+        self, several, pools, monkeypatch
+    ):
         folder, chunks, _ = several
+        monkeypatch.setattr(edges_io, "HELD", 3)
         memo = ChunkEdgesMemo(folder)
-        memo.get(chunks)
-        threads = list(pools[0]._threads)
+        memo.get(chunks, of=np.arange(9, dtype=np.uint64))
+        threads = [thread for pool in pools for thread in pool._threads]
         del memo
         gc.collect()
         for thread in threads:
             thread.join(timeout=10)
-        assert pools[0]._shutdown
-        assert not any(thread.is_alive() for thread in threads)
+        assert [pool._shutdown for pool in pools] == [True, True]
+        assert threads and not any(thread.is_alive() for thread in threads)
 
     def test_an_edit_s_pool_is_shut_at_the_edit_s_end(self, several, pools):
         folder, _, _ = several
@@ -861,8 +1092,8 @@ class TestSideBySideDecode:
         with edit_scope(graph):
             graph.read_chunk_edges([0, 1])
             graph.read_chunk_edges([2, 3])
-            assert len(pools) == 1 and not pools[0]._shutdown
-        assert pools[0]._shutdown
+            assert [pool._shutdown for pool in pools] == [False, False]
+        assert [pool._shutdown for pool in pools] == [True, True]
 
     def test_get_chunk_edges_with_no_memo_decodes_every_file_in_one_call(
         self, several, decoded, pools

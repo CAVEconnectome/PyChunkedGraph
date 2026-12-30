@@ -21,6 +21,7 @@
 | a reader of an object's edges, such as a path between two points | the chunks it goes through |
 
 - To fetch a file from the bucket is the longest wait of many edits, so an edit fetches each file once.
+- A split with its points far apart needs hundreds of files. They are fetched side by side, and of each only the edges of the object are taken.
 
 ### What about the edges people add
 - A merge can join two supervoxels that do not touch, across a gap in the image. No file has that edge.

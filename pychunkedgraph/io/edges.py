@@ -8,10 +8,12 @@ import threading
 import weakref
 from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Callable
 from typing import Dict
 from typing import Iterable
 from typing import List
+from typing import NamedTuple
 from typing import Optional
 from typing import Tuple
 
@@ -19,6 +21,7 @@ import numpy as np
 import zstandard as zstd
 from kvdbclient import lanes
 from kvdbclient import overlap
+from kvdbclient.id_arrays import isin
 
 from . import bucket
 from . import edge_cache
@@ -29,6 +32,13 @@ from ..graph.edges import Edges
 from ..graph.edges import EDGE_TYPES
 from ..graph import basetypes
 from ..graph.edges.utils import concatenate_chunk_edges
+from ..graph.edges.utils import starting_in
+
+#: The most chunks whose files are held decoded, some 3 MB each. A read of more for the
+#: edges of some supervoxels is a wide one, as of points far apart: of its files an object
+#: has under a hundredth, so they are held as they came, compressed to a fourth, and each
+#: is decoded, cut to the edges asked for and let go of.
+HELD = 32
 
 
 def serialize(edges: Edges) -> EdgesMsg:
@@ -214,8 +224,113 @@ def get_chunk_edges(
     """The chunks' edges of `edge_types` joined by type, with `of`, supervoxels sorted,
     those alone whose first end is one of them; their files read through the folder's
     kept store; ingest's and repair's read, which never uses the edge file cache."""
+    if of is not None and len(chunks_coordinates) > HELD:
+        kept, edge_types = store.kept_store(edges_dir), tuple(edge_types)
+        reads = [(name, kept.read(name)) for name in _chunk_files(chunks_coordinates)]
+
+        def part(name: str, read) -> Optional[Dict[str, Edges]]:
+            return _cut(_read_file(edges_dir, name, None, read), edge_types, of)
+
+        with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+            return _joined(pool, [partial(part, *one) for one in reads], edge_types)
     found = read_chunk_files(edges_dir, chunks_coordinates)
     return concatenate_chunk_edges(list(found.values()), edge_types, of)
+
+
+def _cut(
+    edges: Optional[Dict[str, Edges]], edge_types: Iterable[str], of: np.ndarray
+) -> Optional[Dict[str, Edges]]:
+    """A file's edges of `edge_types` that start in `of`; None for no file."""
+    return edges and {kind: starting_in(edges[kind], of) for kind in edge_types}
+
+
+class _Taken(NamedTuple):
+    """
+    What a read took of a file: its edges of some types that start at one of `ids`, the
+    supervoxels it asked for between `low` and `high`, the lowest and the highest that an
+    edge of these types starts at in the file.
+    """
+
+    low: int
+    high: int
+    ids: np.ndarray
+    edges: Dict[str, Edges]
+
+    @classmethod
+    def of_file(cls, edges: Dict[str, Edges], edge_types, of: np.ndarray) -> "_Taken":
+        firsts = [edges[kind].node_ids1 for kind in edge_types]
+        firsts = [ids for ids in firsts if ids.size] or [np.array([0], of.dtype)]
+        low, high = min(ids.min() for ids in firsts), max(ids.max() for ids in firsts)
+        # A copy, as the caller may write other supervoxels into its array.
+        asked = _within(of, low, high).copy()
+        return cls(low, high, asked, _cut(edges, edge_types, of))
+
+    def holds(self, edge_types: Iterable[str], of: np.ndarray) -> bool:
+        """Whether every edge of the file of `edge_types` that starts in `of` is here."""
+        ids = _within(of, self.low, self.high)
+        return self.edges.keys() >= set(edge_types) and isin(ids, self.ids).all()
+
+
+def _within(of: np.ndarray, low: int, high: int) -> np.ndarray:
+    """Those of `of`, sorted, from `low` to `high`."""
+    return of[np.searchsorted(of, low) : np.searchsorted(of, high, side="right")]
+
+
+class _Compressed:
+    """A file of a wide read as a memo holds it: `content`, the task that brings it, and
+    what the last read that had it decoded took of it."""
+
+    def __init__(self, content: Future):
+        self.content = content
+        self._taken: Optional[_Taken] = None
+
+    def edges(self) -> Optional[Dict[str, Edges]]:
+        """Its edges by type, decoded anew each time; None for a missing or empty file."""
+        content = self.content.result()
+        return _parse_file(content) if content else None
+
+    def cut(self, edge_types, of: np.ndarray) -> Optional[Dict[str, Edges]]:
+        """`_cut` of its edges, for which it is decoded where what was taken of it does
+        not hold them."""
+        taken = self._taken
+        if taken is None or not taken.holds(edge_types, of):
+            edges = self.edges()
+            if edges is None:
+                return None
+            taken = self._taken = _Taken.of_file(edges, edge_types, of)
+        return _cut(taken.edges, edge_types, of)
+
+
+def _joined(
+    pool: ThreadPoolExecutor,
+    parts: List[Callable[[], Optional[Dict[str, Edges]]]],
+    edge_types: Iterable[str],
+) -> Dict[str, Edges]:
+    """What each of `parts` gives of a file, called by a task of `pool`, joined by type in
+    their order."""
+    tasks = [pool.submit(part) for part in parts]
+    overlap.until([_last_of(tasks)])
+    found = [task.result() for task in tasks]
+    return concatenate_chunk_edges([edges for edges in found if edges], edge_types)
+
+
+def _last_of(tasks: List[Future]) -> Future:
+    """What ends with the last of `tasks`: who waits for each of hundreds looks at all the
+    others again whenever one ends."""
+    last, lock, left = Future(), threading.Lock(), len(tasks) + 1
+
+    def ended(_) -> None:
+        nonlocal left
+        with lock:
+            left -= 1
+            if left:
+                return
+        last.set_result(None)
+
+    for task in tasks:
+        task.add_done_callback(ended)
+    ended(None)
+    return last
 
 
 class ChunkEdgesMemo:
@@ -234,19 +349,25 @@ class ChunkEdgesMemo:
     the CPUs. It is shut when the memo is dropped, at its request's end, and a file not
     begun by then is never read. No pool is kept past a memo: ingest reads through
     `get_chunk_edges`, and a forked worker cannot use its parent's threads.
+
+    A file first asked for by a wide read, of more than `HELD` chunks, is held compressed
+    with what was taken of it. A pool of its own brings such files: a task that decodes
+    waits for one that brings, never for another of its own pool, which it could keep from
+    its turn.
     """
 
     def __init__(self, edges_dir: str):
         self._edges_dir = edges_dir
         self._cache = edge_cache.from_environment()
         # chunk coordinates -> its edges by type, None for no file, worked out by the
-        # pool, or its file on its way over a lane.
-        self._files: Dict[Tuple[int, ...], "Future | lanes.Answer"] = {}
+        # pool, or its file: on its way over a lane, or held compressed.
+        self._files: Dict[Tuple[int, ...], "Future | lanes.Answer | _Compressed"] = {}
         self._lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(
-            max_workers=os.cpu_count() or 1, thread_name_prefix="edge-files"
-        )
-        weakref.finalize(self, self._pool.shutdown, wait=False, cancel_futures=True)
+        cpus = os.cpu_count() or 1
+        self._pool = ThreadPoolExecutor(cpus, thread_name_prefix="edge-files")
+        self._bringers = ThreadPoolExecutor(cpus, thread_name_prefix="edge-files-come")
+        for pool in (self._pool, self._bringers):
+            weakref.finalize(self, pool.shutdown, wait=False, cancel_futures=True)
 
     def ahead(self, chunks_coordinates: List[np.ndarray]) -> overlap.Awaited:
         """What each chunk's file is waited for by, one not asked before asked now."""
@@ -262,21 +383,34 @@ class ChunkEdgesMemo:
             asked = dict(zip(lacking, asked))
             for name in new:
                 one = asked.get(name)
-                over_lane = isinstance(one, lanes.Answer)
-                self._files[chunks[name]] = one if over_lane else self._task(name, one)
-            return [self._files[chunk] for chunk in chunks.values()]
+                if not isinstance(one, lanes.Answer):
+                    one = self._task(name, one, decoded=len(chunks) <= HELD)
+                self._files[chunks[name]] = one
+            held = [self._files[chunk] for chunk in chunks.values()]
+        return [x.content if isinstance(x, _Compressed) else x for x in held]
 
-    def _task(self, name: str, asked) -> Future:
-        """The pool's, from a file to its edges; `asked` as `_read_file` takes it."""
-        return self._pool.submit(_read_file, self._edges_dir, name, self._cache, asked)
+    def _task(self, name: str, asked, decoded: bool = True) -> "Future | _Compressed":
+        """The pool's, from a file to its edges, or the bringers', no further than its
+        content; `asked` as `_file` takes it."""
+        what = self._edges_dir, name, self._cache, asked
+        if decoded:
+            return self._pool.submit(_read_file, *what)
+        return _Compressed(self._bringers.submit(_file, *what))
 
-    def _tasks(self, chunks_coordinates: List[np.ndarray]) -> List[Future]:
-        """The pool's task of each chunk's file, one that came over a lane begun now."""
+    def _held(
+        self, chunks_coordinates: List[np.ndarray], whole: bool
+    ) -> "List[Future | _Compressed]":
+        """What is held of each chunk's file, one that came over a lane given to a pool
+        now; with `whole` the pool's task to its edges, one held compressed decoded."""
         chunks = _chunk_files(chunks_coordinates)
         with self._lock:
             for name, chunk in chunks.items():
-                if isinstance(self._files[chunk], lanes.Answer):
-                    self._files[chunk] = self._task(name, self._files[chunk])
+                one = self._files[chunk]
+                if isinstance(one, lanes.Answer):
+                    decoded = whole or len(chunks) <= HELD
+                    self._files[chunk] = self._task(name, one, decoded)
+                elif whole and isinstance(one, _Compressed):
+                    self._files[chunk] = self._pool.submit(one.edges)
             return [self._files[chunk] for chunk in chunks.values()]
 
     def get(
@@ -288,28 +422,48 @@ class ChunkEdgesMemo:
         """The chunks' edges of `edge_types` joined by type, with `of`, supervoxels
         sorted, those alone whose first end is one of them; what `overlap` runs beside
         the caller goes on while a file is waited for."""
-        overlap.until(self.ahead(chunks_coordinates))
-        tasks = self._tasks(chunks_coordinates)
-        overlap.until(tasks)
-        held = [task.result() for task in tasks]
-        held = [edges for edges in held if edges is not None]
-        return concatenate_chunk_edges(held, edge_types, of)
+        coming, edge_types = self.ahead(chunks_coordinates), tuple(edge_types)
+        # What comes over a lane is taken in by this thread alone.
+        overlap.until([one for one in coming if isinstance(one, lanes.Answer)])
+        held = self._held(chunks_coordinates, whole=of is None)
+        # The pool's tasks are waited for here, so none of them waits for another.
+        overlap.until([one for one in held if isinstance(one, Future)])
+        if any(isinstance(one, _Compressed) for one in held):
+
+            def part(one) -> Optional[Dict[str, Edges]]:
+                if isinstance(one, _Compressed):
+                    return one.cut(edge_types, of)
+                return _cut(one.result(), edge_types, of)
+
+            return _joined(self._pool, [partial(part, one) for one in held], edge_types)
+        found = [task.result() for task in held]
+        found = [edges for edges in found if edges is not None]
+        return concatenate_chunk_edges(found, edge_types, of)
 
 
 def _read_file(
     edges_dir: str, name: str, cache: Optional[edge_cache.EdgeFileCache], asked
 ) -> Optional[Dict[str, Edges]]:
+    """One file's edges by type, None for a missing or empty one; `asked` as `_file`
+    takes it."""
+    content = _file(edges_dir, name, cache, asked)
+    return _parse_file(content) if content else None
+
+
+def _file(
+    edges_dir: str, name: str, cache: Optional[edge_cache.EdgeFileCache], asked
+) -> "Optional[bytes | memoryview]":
     """
-    One file's edges by type, None for a missing or empty one: of `cache` when `asked` is
-    None, else by `asked`, its read already sent, over a lane or to the store, and put in
-    `cache` then. A file `cache` lets go before it is read is asked of the store.
+    One file's content, none for a missing one: of `cache` when `asked` is None, else by
+    `asked`, its read already sent, over a lane or to the store, and put in `cache` then.
+    A file `cache` lets go before it is read is asked of the store.
     """
     content = cache.get(edges_dir, name) if asked is None else None
     if content is None:
         content = _content(edges_dir, name, asked)
         if cache is not None and content:
             cache.put(edges_dir, name, content)
-    return _parse_file(content) if content else None
+    return content
 
 
 def _content(edges_dir: str, name: str, asked) -> "Optional[bytes | memoryview]":
