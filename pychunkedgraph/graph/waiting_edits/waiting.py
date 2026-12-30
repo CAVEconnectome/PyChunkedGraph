@@ -220,13 +220,14 @@ class _Waiting:
         return own, seen
 
     def _climb(self) -> None:
-        """Find the roots over its supervoxels as they are now. One of no parent is not in
-        the graph, whoever writes: that is what its first try met."""
+        """Find the roots of the newest whole trees over its supervoxels: while another
+        edit writes one, or once it died writing it, the root that one holds. One of no
+        parent is not in the graph, whoever writes: that is what its first try met."""
         forget(self.cg)
         sides = np.concatenate(self.edit._sides())
         if not np.all(self.cg.get_parents(sides, fail_to_zero=True)):
             raise self.refused
-        roots = unique(self.cg.get_roots(sides, fail_to_zero=True))
+        roots = unique(self.cg.get_whole_roots(sides))
         self.roots = roots if roots.all() else types.empty_1d
 
     def _made_with_others(
@@ -253,15 +254,23 @@ class _Waiting:
 
     def _go_alone(self) -> GraphEditOperation.Result | None:
         """Its own run, by its own operation ID where it has one. None when another got
-        its objects first, or had made it by the time it held them."""
+        its objects first, or had made it by the time it held them, and when another took
+        them as this run looked them up, which can have read half of what that one wrote.
+        """
         self.edit.root_lock = self._own_lock
         try:
             return self.edit.execute(operation_id=self.operation_id)
         except Exception as error:
             self.told = self.edit._log_created is not None
-            if self.told or not isinstance(error, LockingError):
+            if self.told or not isinstance(error, LockingError) and self._still_free():
                 raise
         return None
+
+    def _still_free(self) -> bool:
+        """Whether its objects are free and none is replaced since they were last seen so:
+        then nobody wrote them in between."""
+        _, seen = self._seen()
+        return not any(row.replaced or not row.is_free(self.expiry) for row in seen)
 
     @contextmanager
     def _own_lock(self, root_ids: np.ndarray, **asked) -> Generator[locks.RootLock]:
