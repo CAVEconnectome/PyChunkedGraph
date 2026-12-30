@@ -25,7 +25,7 @@ from ...app import common as app_common
 from ...app.segmentation import common
 from ...graph import ChunkedGraph, attributes, exceptions, waiting_edits
 from ...graph.edits import cutting, locks, unfinished
-from ...graph.operation import MergeOperation
+from ...graph.operation import GraphEditOperation, MergeOperation
 from ...graph.segmenthistory import SegmentHistory, get_all_log_entries
 from ...graph.sv_lookup import main as sv_lookup
 from ..graph.waiting_edits.helpers import AskedTogether
@@ -39,6 +39,13 @@ def app() -> Flask:
     app = Flask(__name__)
     app.user_id = "test_user"
     return app
+
+
+@pytest.fixture(autouse=True)
+def _own_messaging():
+    """What a test sends its messages by is not kept for the next one."""
+    yield
+    common._messaging.cache_clear()
 
 
 def _two_objects(gen_graph) -> tuple[ChunkedGraph, np.ndarray]:
@@ -136,6 +143,31 @@ def test_an_edit_s_log_is_answered_as_json_takes_it(app, gen_graph, monkeypatch)
     assert log["operation_status"] == 0
     assert log["roots"] == made.new_root_ids.tolist()
     assert log["added_edges"] == [svs.tolist()]
+
+
+@pytest.mark.timeout(30)
+def test_the_messages_of_a_process_go_by_one_client(monkeypatch):
+    """One made for each would sign in and connect anew before its message goes. One that
+    cannot be made is tried again by the next edit."""
+    clients, sent = [], []
+
+    class _Client:
+        def __init__(self) -> None:
+            clients.append(self)
+            if len(clients) == 1:
+                raise ConnectionError("no way out")
+
+        def publish(self, exchange, payload, attributes):
+            sent.append(pickle.loads(payload)["operation_id"])
+
+    monkeypatch.setattr(common, "MessagingClient", _Client)
+    none = np.array([], dtype=np.uint64)
+    results = [GraphEditOperation.Result(at, none, none, none) for at in range(3)]
+    with pytest.raises(ConnectionError, match="no way out"):
+        common.publish_edit("test", "user", results[0])
+    for result in results[1:]:
+        common.publish_edit("test", "user", result)
+    assert len(clients) == 2 and sent == [1, 2]
 
 
 @pytest.mark.timeout(60)

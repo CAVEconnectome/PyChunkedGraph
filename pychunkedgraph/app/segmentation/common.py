@@ -6,7 +6,7 @@ import pickle
 import time
 from datetime import datetime, timezone
 from collections import deque, defaultdict
-from functools import partial
+from functools import cache, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -348,8 +348,14 @@ def publish_edit(
         ]
 
     exchange = os.getenv("PYCHUNKEDGRAPH_EDITS_EXCHANGE", "pychunkedgraph")
-    c = MessagingClient()
-    c.publish(exchange, pickle.dumps(payload), attributes)
+    _messaging().publish(exchange, pickle.dumps(payload), attributes)
+
+
+@cache
+def _messaging() -> MessagingClient:
+    """The one messaging client of a process, signed in and connected by its first message:
+    made then, as the server's processes are forked from one that must hold none."""
+    return MessagingClient()
 
 
 def _get_edit_cg(table_id: str) -> ChunkedGraph:
