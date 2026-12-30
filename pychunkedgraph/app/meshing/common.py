@@ -183,12 +183,12 @@ def handle_remesh(table_id):
 
 def _remeshing(serialized_cg_info, lvl2_nodes):
     # nested: pulls meshing/cloudvolume, only needed at call time
-    from pychunkedgraph.meshing import meshgen
     from pychunkedgraph.meshing.mesh_meta import MeshMeta
+    from pychunkedgraph.meshing.remesh import remeshing
 
     cg = chunkedgraph.ChunkedGraph(**serialized_cg_info)
     mm = MeshMeta(cg)
-    meshgen.remeshing(
+    remeshing(
         cg,
         lvl2_nodes,
         stop_layer=mm.max_layer,

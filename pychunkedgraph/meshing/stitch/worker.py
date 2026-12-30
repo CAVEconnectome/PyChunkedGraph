@@ -81,7 +81,7 @@ def _fetch_fragments(cv, meta, labels, mesh_subdir=None):
     return out
 
 
-def _stitch_one(
+def stitch_one(
     prof, meta, fragment_bytes, parent_id, descendants, boundary, layer, mip_info
 ):
     """Stitch one parent from prefetched ``fragment_bytes`` ({label: raw draco
@@ -221,11 +221,11 @@ def stitch_parents_batch(batch):
                     _fetch_fragments, cv, meta, _group_labels(groups[i + 1])
                 )
             # one RSS sample pair per batch wraps the substages (light); the
-            # substages themselves are timed individually inside _stitch_one.
+            # substages themselves are timed individually inside stitch_one.
             with prof.profile("stitch", sampled_rss=True):
                 for parent_id, descendants in group:
                     results.append(
-                        _stitch_one(
+                        stitch_one(
                             prof,
                             meta,
                             fragment_bytes,

@@ -65,7 +65,8 @@ def get_next_layer_draco_encoding_settings_pure(
     chunk_offset,
     segmentation_resolution,
 ):
-    """``cg``-free form of ``meshgen.get_next_layer_draco_encoding_settings``."""
+    """The Draco settings of a chunk of the layer above, from those of the layer below,
+    for stitching."""
     old_draco_bin_size = prev_layer_encoding_settings["quantization_range"] // (
         2 ** prev_layer_encoding_settings["quantization_bits"] - 1
     )
@@ -166,8 +167,8 @@ def get_draco_encoding_settings_for_chunk(meta, chunk_id, mip_info, high_padding
 
 
 def compute_merge_boundary(meta, chunk_id, mip_info, high_padding):
-    """Parent-chunk quantized boundary plane for ``merge_*_pure``; identical for
-    every parent in the task. ``meta``+``mip_info`` form of meshgen lines 720-750."""
+    """The quantized planes in which the children of a chunk meet, for ``merge_*_pure``:
+    the same for every parent in the chunk."""
     chunk_coords = chunk_utils.get_chunk_coordinates(meta, chunk_id)
     coords_bottom_corner_child_chunk = chunk_coords * 2 + 1
     child_chunk_id = chunk_utils.get_chunk_id(
@@ -221,7 +222,7 @@ def merge_draco_meshes_across_boundaries_pure(
     fragments, quantized_chunk_boundary, return_zmesh_object=False
 ):
     """``cg``-free merge: concatenate fragment vertices/faces and dedup vertices
-    on the (precomputed) quantized chunk boundary. meshgen lines 711-717 + 752-794."""
+    on the (precomputed) quantized chunk boundary."""
     vertexct = np.zeros(len(fragments) + 1, np.uint32)
     vertexct[1:] = np.cumsum([x["mesh"]["num_vertices"] for x in fragments])
     vertices = np.concatenate([x["mesh"]["vertices"] for x in fragments])

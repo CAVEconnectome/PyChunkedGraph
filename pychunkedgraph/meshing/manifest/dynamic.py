@@ -6,6 +6,7 @@ whatever the hint says, and never another node's under a reused id.
 """
 
 import posixpath
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -18,6 +19,10 @@ from ...graph.basetypes import NODE_ID
 
 #: What ``search_dynamic`` asks of a dir: each name it holds, mapped to a truthy value.
 Probe = Callable[[str, List[str]], Dict[str, object]]
+
+#: What the meshing asks of the buckets, one file a task: cloud-files looks only each
+#: tenth of a second whether a request for several is done. No task waits for another.
+bucket_pool = ThreadPoolExecutor(32, thread_name_prefix="mesh-file")
 
 
 class Found(NamedTuple):
@@ -50,12 +55,7 @@ def probe_exists(path: str, names: List[str]) -> Dict[str, bool]:
 
 def probe_read(path: str, names: List[str]) -> Dict[str, Optional[bytes]]:
     """Each named mesh's content in ``path``, ``None`` where it holds none."""
-    contents = {}
-    for res in dynamic_store(path).get(names):
-        if res["error"]:
-            raise res["error"]
-        contents[res["path"]] = res["content"]
-    return contents
+    return dict(zip(names, bucket_pool.map(dynamic_store(path).get, names)))
 
 
 def search_dynamic(cg, new_ids, probe: Probe) -> Dict[int, Found]:

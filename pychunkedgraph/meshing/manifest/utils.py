@@ -1,5 +1,6 @@
 # pylint: disable=invalid-name, missing-docstring, import-outside-toplevel
 
+from collections import defaultdict
 from datetime import datetime
 from typing import List
 from typing import Dict
@@ -12,6 +13,7 @@ from cloudvolume import CloudVolume
 from cloudvolume import Mesh
 
 from .cache import ManifestCache
+from .dynamic import bucket_pool
 from .dynamic import dynamic_row
 from .dynamic import probe_exists
 from .dynamic import probe_read
@@ -173,16 +175,18 @@ def check_skips(
     return np.concatenate(result), np.array(skips, dtype=np.uint64)
 
 
-def segregate_node_ids(cg, node_ids):
+def segregate_node_ids(cg, node_ids, node_ids_ts=None):
     """
     Group node IDs based on timestamp
     initial = created at the time of ingest
     new = created by proofreading edit operations
+    `node_ids_ts` are the times they were created, read when not given.
     """
 
     initial_ts = MeshMeta(cg).initial_ts
     initial_mesh_dt = np.datetime64(datetime.fromtimestamp(initial_ts))
-    node_ids_ts = cg.get_node_timestamps(node_ids)
+    if node_ids_ts is None:
+        node_ids_ts = cg.get_node_timestamps(node_ids)
     initial_mesh_mask = node_ids_ts < initial_mesh_dt
     initial_ids = node_ids[initial_mesh_mask]
     new_ids = node_ids[~initial_mesh_mask]
@@ -224,20 +228,42 @@ class NodeMeshReader:
         if node_ids.size == 0:
             return {}
         initial_ids, new_ids = segregate_node_ids(self._cg, node_ids)
-        result = {}
-        for node_id, hit in search_dynamic(self._cg, new_ids, probe_read).items():
-            result[node_id] = Mesh.from_draco(hit.value, segid=node_id)
+        found = {**self.edited(new_ids), **self.initial(initial_ids)}
+        return {node: Mesh.from_draco(one, segid=node) for node, one in found.items()}
+
+    def edited(self, new_ids: np.ndarray) -> Dict[int, bytes]:
+        """The mesh file of each of ``new_ids``, made by edits; one with none is absent."""
+        found = search_dynamic(self._cg, new_ids, probe_read)
+        return {node_id: hit.value for node_id, hit in found.items()}
+
+    def initial(self, initial_ids: np.ndarray) -> Dict[int, bytes]:
+        """The mesh of each of ``initial_ids``, nodes of the first meshing, as its shard
+        holds it; one with none is absent."""
+        layers = self._cg.get_chunk_layers(initial_ids).tolist()
+        parts = defaultdict(list)
+        for layer, node in zip(layers, initial_ids.tolist()):
+            name, part = self._source.readers[layer].compute_shard_location(node)
+            parts[layer, name, part].append(node)
+        # A shard's index first, which its reader keeps: once for all its parts.
+        for _ in bucket_pool.map(self._index, {place[:2] for place in parts}):
+            pass
+        found = {}
+        for one in bucket_pool.map(self._part, parts, parts.values()):
+            found.update(one)
+        return found
+
+    def _index(self, shard: Tuple[int, str]) -> None:
+        layer, name = shard
+        self._source.readers[layer].get_indices([name], path=self._shards_of(layer))
+
+    def _part(self, place: Tuple[int, str, int], nodes: List[int]) -> Dict[int, bytes]:
+        layer, *_ = place
+        found = self._source.readers[layer].get_data(nodes, path=self._shards_of(layer))
+        return {node: one for node, one in found.items() if one is not None}
+
+    def _shards_of(self, layer: int) -> str:
         meta = self._source.meta
-        layers = self._cg.get_chunk_layers(initial_ids)
-        for layer in np.unique(layers):
-            path = meta.join(meta.mesh_path, meta.sharded_mesh_dir, str(layer))
-            found = self._source.readers[int(layer)].get_data(
-                initial_ids[layers == layer], path=path
-            )
-            for label, binary in found.items():
-                if binary is not None:
-                    result[int(label)] = Mesh.from_draco(binary, segid=int(label))
-        return result
+        return meta.join(meta.mesh_path, meta.sharded_mesh_dir, str(layer))
 
 
 def get_mesh_paths(

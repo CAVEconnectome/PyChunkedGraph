@@ -11,10 +11,12 @@ from messagingclient import MessagingClient
 
 from pychunkedgraph.graph import ChunkedGraph
 from pychunkedgraph.graph import basetypes
-from pychunkedgraph.meshing import meshgen
 from pychunkedgraph.meshing.mesh_meta import MeshMeta
+from pychunkedgraph.meshing.remesh import remeshing
 
 PCG_CACHE = {}
+#: The mesh dirs seen to hold an `info`, which none loses again.
+WITH_INFO = set()
 
 # Own handler + level: messagingclient/grpc configure root logging at import, so
 # logging.basicConfig is a no-op and root-level records below WARNING are dropped.
@@ -56,9 +58,11 @@ def callback(payload):
         logger.warning("no mesh metadata for %s; ignoring", table_id)
         return
 
-    if not CloudFiles(spec_dir).exists("info"):
-        logger.warning("no meshes at %s for %s; ignoring", spec_dir, table_id)
-        return
+    if spec_dir not in WITH_INFO:
+        if not CloudFiles(spec_dir).exists("info"):
+            logger.warning("no meshes at %s for %s; ignoring", spec_dir, table_id)
+            return
+        WITH_INFO.add(spec_dir)
 
     logger.info(
         "remeshing %s l2 ids %s; graph %s operation %s",
@@ -67,7 +71,7 @@ def callback(payload):
         table_id,
         op_id,
     )
-    meshgen.remeshing(
+    remeshing(
         cg,
         l2ids,
         stop_layer=layer,
@@ -77,6 +81,10 @@ def callback(payload):
     )
     logger.info("remeshing complete; graph %s operation %s", table_id, op_id)
     gc.collect()
+    if not gc.get_freeze_count():
+        # What is left after the first message, the modules and the graph, stays for good:
+        # going through it again would take longer than a small remesh.
+        gc.freeze()
 
 
 c = MessagingClient()

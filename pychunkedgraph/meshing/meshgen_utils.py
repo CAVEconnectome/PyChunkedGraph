@@ -80,26 +80,6 @@ def get_mesh_block_shape_for_mip(cg, graphlayer: int, source_mip: int) -> np.nda
     )
 
 
-def get_downstream_multi_child_node(cg, node_id: np.uint64, stop_layer: int = 1):
-    """
-    Return the first descendant of `node_id` (including itself) with more than
-    one child, or the first descendant of `node_id` (including itself) on or
-    below layer `stop_layer`.
-    """
-    layer = cg.get_chunk_layer(node_id)
-    if layer <= stop_layer:
-        return node_id
-
-    children = cg.get_children(node_id)
-    if len(children) > 1:
-        return node_id
-
-    if not children:
-        raise ValueError(f"Node {node_id} on layer {layer} has no children.")
-
-    return get_downstream_multi_child_node(cg, children[0], stop_layer)
-
-
 def get_downstream_multi_child_nodes(
     cg, node_ids: Sequence[np.uint64], require_children=True
 ):

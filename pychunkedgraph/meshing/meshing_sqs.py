@@ -17,9 +17,7 @@ def _mesh_chunk(cg_name, layer, chunk_id, mip, cache):
     reset_connection_pools()
     chunk_id = np.uint64(chunk_id)
     if layer == 2:
-        return meshgen.chunk_initial_mesh_task(
-            cg_name, chunk_id, None, mip=mip, sharded=True, cache=cache
-        )
+        return meshgen.chunk_initial_mesh_task(cg_name, chunk_id, mip=mip, cache=cache)
     return chunk_initial_sharded_stitching_task_mp(cg_name, chunk_id, mip, cache=cache)
 
 
