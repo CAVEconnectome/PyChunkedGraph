@@ -116,13 +116,21 @@ def clicked(gen_graph, monkeypatch) -> _Clicked:
     return _Clicked(cg, sv, at, found, searched)
 
 
-def test_a_click_in_2d_is_the_supervoxel_it_lies_on(clicked, monkeypatch):
-    """0 on background, and no root is asked for."""
-    sv = clicked.sv
+@pytest.mark.parametrize("can_split", [False, True])
+def test_a_click_in_2d_is_the_supervoxel_seen_or_where_it_can_be_split_the_one_there(
+    clicked, monkeypatch, can_split
+):
+    """What was seen may lie beside another's voxel or on background, and is taken with no
+    read; else the segmentation tells, 0 on background. No root is asked for."""
+    meta, sv = clicked.cg.meta, clicked.sv
+    volume = meta.ws_ts_scale()
+    monkeypatch.setattr(type(meta), "ocdbt_seg", can_split)
+    monkeypatch.setattr(type(meta), "ws_ocdbt", volume)
     monkeypatch.setattr(clicked.cg, "get_roots", None)
-    clicks = [("a", sv["a"]), ("c", sv["c"]), ("b", sv["b"]), ("", sv["a"])]
-    assert clicked.resolve(*clicks).tolist() == [sv["a"], sv["c"], sv["b"], 0]
-    assert not clicked.searched
+    clicks = [("a", sv["a"]), ("c", sv["a"]), ("b", sv["b"]), ("", sv["a"])]
+    seen, there = [one for _, one in clicks], [sv["a"], sv["c"], sv["b"], 0]
+    assert clicked.resolve(*clicks).tolist() == (there if can_split else seen)
+    assert bool(volume.boxes) is can_split and not clicked.searched
 
 
 def test_a_click_in_3d_on_its_object_searches_for_nothing(clicked):
