@@ -25,6 +25,7 @@ from ...graph.edges.stale import get_stale_nodes, get_new_nodes
 from ...graph.edits.repair import proof
 from ...graph.edits.repair.exceptions import DamagedHierarchy
 from ...graph.edits.repair.proof import unresolved_damage
+from ...graph.operation import GraphEditOperation
 from ...ingest.upgrade import parent_layer as upgrade_parent_layer
 from .edits import test_dead_edits as dead_edits
 
@@ -448,6 +449,13 @@ def _far_cut(gen_graph):
     return cg, sv, far, above_a
 
 
+def _hold_alone(cg, supervoxel: int, far: int) -> None:
+    """Have the level 2 node of `supervoxel` hold `far` at layer 4, and no other there."""
+    node = cg.get_parent(supervoxel)
+    column = attributes.Connectivity.CrossChunkEdge[4]
+    write_cell(cg, node, column, edges([node, far]))
+
+
 def _joined_a_layer_at_a_time(cg, far: np.ndarray, nodes: np.ndarray) -> np.ndarray:
     """`stale._joined` of live nodes as its loop gave it: a climb to each layer in turn."""
     under = np.zeros(len(far), dtype=np.uint64)
@@ -659,6 +667,7 @@ class TestStaleNamesReplaced:
         it: one makes the node at each end anew, and `a`'s holds the one once over `bz`.
         """
         cg, sv, far, _ = _far_cut(gen_graph)
+        _hold_alone(cg, sv["a"], far)
         pairs = edges([sv["a"], sv["bz"]])
         partners = np.array([far], dtype=np.uint64)
         found, lost, apart = stale._far_parents(cg, pairs, partners, None)
@@ -673,6 +682,7 @@ class TestStaleNamesReplaced:
         though the climb from `bz` breaks; and so is `bz`'s own after it."""
         for rows in count():
             cg, sv, far, _ = _far_cut(partial(gen_graph, graph_id=f"cut-{rows}"))
+            _hold_alone(cg, sv["a"], far)
             ends = dict(source_ids=sv["e"], sink_ids=sv["bz"], mincut=False)
             landing = dead_edits._after(rows, np.random.default_rng(rows))
             ask = lambda: cg.remove_edges("user", **ends)
@@ -686,6 +696,42 @@ class TestStaleNamesReplaced:
             if not gone:
                 break
         assert rows > 5
+
+    @pytest.mark.timeout(60)
+    def test_a_merge_beside_a_cut_takes_no_pair_that_was_cut_for_an_edge(
+        self, gen_graph, monkeypatch
+    ):
+        """
+            x=2   x=3          x=4       x=5
+            f     a ┅┅┅┅┅┅┅┅┅┅ b, b1 ━━━ d
+                  e ┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┅┘
+
+        `a` is cut from `b`, and merged with `e` of its own chunk. `e`'s node still holds
+        the node there was over `b` and `d`, by its edge to `d`. The pair `a`-`b` lay
+        under that one too, but it is `a`'s node, made anew by the cut, that would hold it.
+        """
+        at = {"f": SV(x=2), "a": SV(x=3), "e": SV(x=3, seg=1), "d": SV(x=5)}
+        at |= {"b": SV(x=4), "b1": SV(x=4, seg=1)}
+        pairs = [("a", "e"), ("a", "b"), ("b", "d"), ("e", "d")]
+        cg, sv = build_graph(gen_graph, 5, at, [(*pair, 0.5) for pair in pairs])
+        cut = partial(cg.remove_edges, "user", mincut=False)
+        cut(source_ids=sv["a"], sink_ids=sv["e"])
+        # A node anew over `b` and `d` is written into `e`'s cell, with none over `e`'s
+        # own there; once `f` gives it one, the next is written into that one's alone.
+        cg.add_edges("user", [sv["b"], sv["b1"]], affinities=[0.3])
+        over = above(cg, sv["b"])
+        cg.add_edges("user", [sv["e"], sv["f"]], affinities=[0.3])
+        cut(source_ids=sv["a"], sink_ids=sv["b"])
+        assert partners(cg, cg.get_parent(sv["e"]), 4) == [over]
+        assert partners(cg, cg.get_parent(sv["a"]), 4) == []
+        assert over != above(cg, sv["b"])
+        monkeypatch.setattr(GraphEditOperation, "_repeatable", lambda _: False)
+        cg.add_edges("user", [sv["a"], sv["e"]], affinities=[0.3])
+        merged = cg.get_parent(sv["a"])
+        assert merged == cg.get_parent(sv["e"])
+        across = {cg.get_parent(sv["b"]), cg.get_parent(sv["d"])}
+        assert set(partners(cg, merged, 4)) == across
+        assert np.unique(cg.get_roots(list(sv.values()))).size == 1
 
     @pytest.mark.timeout(60)
     def test_two_stale_partners_of_one_chain_are_one_partner_paired_once(
