@@ -61,6 +61,7 @@
 - Not by the parents. A wrong parent is what damage is, and of two facts that contradict, neither says which one is wrong.
 - By the pairs of supervoxels. The build and every merge wrote down the pairs they joined, and the log of edits says what each split was asked to cut. The last word on a pair counts.
 - So a repair gives back what damage took, and leaves cut what a person cut.
+- A node that still names an old neighbour was joined to it once, so a pair that touches there and reads as cut can be an edge the tree has lost. That holds for this node alone: a merge makes one node of two, which then names the neighbours of both, and what a person cut from the one stays cut.
 - When nothing tells whether a person or a fault parted a pair, the edit fails.
 
 ### What is not repaired

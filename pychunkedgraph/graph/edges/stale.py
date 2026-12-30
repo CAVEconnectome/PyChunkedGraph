@@ -605,11 +605,13 @@ def _left_apart(
     edges still, though they read inactive, their two ends apart in one live object or in
     two; `under` has a column for each of the node's `stale_partners`, true where a pair
     lay under it. Such a pair was an edge
-    while that partner was current: the node holds the partner, and the level 2 node over
-    the pair's far end at the partner's own time held the node back, one of the two by a
-    level 2 node. A cx partner above level 2 lies over other nodes too, so two of those
-    can meet over nodes that only touch. None has been cut since: an edit makes the node
-    at each end of a pair it cuts anew, from the active pairs alone.
+    while that partner was current: the stored level 2 node over the pair's near end holds
+    the partner, and the level 2 node over the pair's far end at the partner's own time
+    held the node back, one of the two by a level 2 node. A cx partner above level 2 lies
+    over other nodes too, so two of those can meet over nodes that only touch. None has
+    been cut since: an edit makes the node at each end of a pair it cuts anew, from the
+    active pairs alone. A node an open edit makes of several is not asked: it holds what
+    any of them held, beside pairs that were cut from another.
     """
     roots = cg.get_live_roots(pairs.ravel(), parent_ts, stored=True)
     held = roots.reshape(-1, 2).all(axis=1)
@@ -617,6 +619,11 @@ def _left_apart(
     if len(pairs) == 0:
         return types.empty_1d
     layer = int(cg.get_cross_chunk_edges_layer(pairs[:1])[0])
+    listed = cg.get_parents(pairs[:, 0], time_stamp=parent_ts, stored=True)
+    listed, of = unique(listed, return_inverse=True)
+    cells = cg.get_cross_chunk_edges(listed, time_stamp=parent_ts, stored=True)
+    holds = [cells[node].get(layer, types.empty_2d)[:, 1] for node in listed]
+    under = under & np.array([isin(stale_partners, one) for one in holds])[of]
     low = cg.get_chunk_layers(stale_partners) == 2
     ends = [types.empty_1d]
     for level2, columns in ((False, low), (True, ~low)):
