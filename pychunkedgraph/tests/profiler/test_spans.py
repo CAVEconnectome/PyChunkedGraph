@@ -13,13 +13,11 @@ from kvdbclient import overlap
 from pychunkedgraph.graph import operation
 from pychunkedgraph.graph.edits import cutting, err_dump
 from pychunkedgraph.graph.chunkedgraph import ChunkedGraph
-from pychunkedgraph.graph.edits.sv_split import edits as sv_edits
 from pychunkedgraph.graph.edits.sv_split import splitter
-from pychunkedgraph.graph.edits.sv_split.state import SplitResult
 from pychunkedgraph.profiler import main, spans
 
 from ..graph.test_repair import _named, _split, _two_objects
-from ..helpers import SV, build_graph
+from ..helpers import SV, build_graph, split_no_supervoxel
 
 
 def _span(name, memory=False, then=None):
@@ -312,14 +310,9 @@ def test_a_split_that_needs_a_supervoxel_split_times_that_phase_under_apply(
     size = cg.meta.graph_config.CHUNK_SIZE
     edge = np.array([[sv["a0"], sv["b"]]], dtype=np.uint64)
     answers = iter([cutting.SvSplitRequired({}), cutting.Cut(edge)])
-
-    def unsplit(_cg, *, source_ids, sink_ids, **_):
-        return SplitResult([], source_ids, sink_ids, [], [])
-
-    # The multicut asks for a supervoxel split once, and that split changes nothing.
+    # The multicut asks for a supervoxel split once.
     monkeypatch.setattr(operation, "run_multicut", lambda *_, **__: next(answers))
-    monkeypatch.setattr(sv_edits, "plan_sv_splits", lambda *_, **__: ([], []))
-    monkeypatch.setattr(sv_edits, "split_supervoxels", unsplit)
+    split_no_supervoxel(monkeypatch)
     spans.install()
     try:
         cg.remove_edges(

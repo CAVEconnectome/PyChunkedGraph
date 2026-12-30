@@ -438,11 +438,12 @@ Nothing recovers either kind.
 
 | trigger | message / type |
 |---|---|
-| src and sink resolve to different roots | `PreconditionError("Supervoxels must belong to the same object ...")` |
-| retry multicut still returns SvSplitRequired | `PreconditionError("Supervoxel split succeeded but source and sink remain connected; place source and sink farther apart.")` |
-| mincut produced no removable edges | `PostconditionError("Mincut could not find any edges to remove.")` |
-| no edges in retry's local subgraph | `PreconditionError("No local edges found.")` |
-| src and sink in different CCs of retry's local subgraph | `PreconditionError("Sinks and sources are not connected through the local graph.")` |
+| no root holds both a src and a sink | `PreconditionError("The red and blue points are already on separate objects.")` |
+| a root holds both, and another point has another root | `PreconditionError("All points must be on the same object.")` |
+| retry multicut still returns SvSplitRequired | `PreconditionError("Still connected after the split, place points farther apart.")` |
+| mincut produced no removable edges | `NoCut("Nothing to cut in this region.")` |
+| no edges in retry's local subgraph | `PreconditionError("Nothing to cut in this region.")` |
+| src and sink in different CCs of retry's local subgraph | `NoCut("The points are not connected in this region, nothing to cut.")` |
 | in-mask seed connection failed | `RuntimeError("In-mask connection failed for at least one team; skipping split.")` |
 | new fragment landed in different chunk than its old SV | `PreconditionError("new supervoxel landed in a different chunk than the SV it split from")` |
 | `{1, 2}` cross-side INF bridge via unsplit partner / self-loop / missing replacement / missing 0.001 bridge | `PostconditionError(...)` |

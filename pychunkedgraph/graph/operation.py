@@ -1344,14 +1344,14 @@ class SplitOperation(GraphEditOperation):
     def _update_root_ids(self) -> np.ndarray:
         sv_ids = self.removed_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
-        return assert_same_root(sv_ids, roots, source="SplitOperation._update_root_ids")
+        return assert_same_root(roots)
 
     def _apply(
         self, *, operation_id, timestamp, repair: Repair | None = None
     ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
         sv_ids = self.removed_edges.ravel()
         roots = self.cg.get_roots(sv_ids, assert_roots=True, time_stamp=self.parent_ts)
-        assert_same_root(sv_ids, roots, source="SplitOperation._apply")
+        assert_same_root(roots)
         return self._build(operation_id, timestamp, repair, removed=self.removed_edges)
 
     def _asked(self) -> Dict[attributes._Attribute, Any]:
@@ -1440,11 +1440,7 @@ class MulticutOperation(GraphEditOperation):
         roots = self.cg.get_roots(
             sink_and_source_ids, assert_roots=True, time_stamp=self.parent_ts
         )
-        return assert_same_root(
-            sink_and_source_ids,
-            roots,
-            source="MulticutOperation._update_root_ids",
-        )
+        return assert_same_root(*np.split(roots, [self.source_ids.size]))
 
     def _apply(
         self, *, operation_id, timestamp, repair: Repair | None = None
@@ -1504,14 +1500,13 @@ class MulticutOperation(GraphEditOperation):
             result, _ = self._run_multicut(operation_id)
             if isinstance(result, SvSplitRequired):
                 raise PreconditionError(
-                    "Supervoxel split succeeded but source and sink remain "
-                    "connected; place source and sink farther apart."
+                    "Still connected after the split, place points farther apart."
                 )
 
         assert isinstance(result, Cut), f"unexpected multicut result: {result!r}"
         self.removed_edges = result.atomic_edges
         if not self.removed_edges.size:
-            raise NoCut("Mincut could not find any edges to remove.")
+            raise NoCut("Nothing to cut in this region.")
         if twice.size and not (repair is not None and repair.retry):
             # The repair judges the object along the cut too.
             ends = self.cg.get_parents(
@@ -1543,25 +1538,11 @@ class MulticutOperation(GraphEditOperation):
         and again after an SV split to get fresh atomic_edges against the
         post-split graph topology.
         """
-        sink_and_source_ids = np.concatenate([self.source_ids, self.sink_ids]).astype(
-            basetypes.NODE_ID
-        )
-        roots = self.cg.get_roots(
-            sink_and_source_ids,
-            assert_roots=True,
-            time_stamp=self.parent_ts,
-        )
-        root_ids = set(
-            assert_same_root(
-                sink_and_source_ids,
-                roots,
-                source="MulticutOperation._run_multicut",
-            ).tolist()
-        )
+        root_ids = set(self._update_root_ids().tolist())
 
         edges, twice = taken_ahead(self.cg) or self._region(root_ids.pop())
         if len(edges) == 0:
-            raise PreconditionError("No local edges found.")
+            raise PreconditionError("Nothing to cut in this region.")
 
         result = run_multicut(
             edges,

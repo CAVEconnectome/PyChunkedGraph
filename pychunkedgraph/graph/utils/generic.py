@@ -20,7 +20,7 @@ from collections import defaultdict
 from itertools import islice
 
 import numpy as np
-from kvdbclient.id_arrays import unique
+from kvdbclient.id_arrays import isin, unique
 
 from ..chunks import utils as chunk_utils
 from ..exceptions import PreconditionError
@@ -53,27 +53,17 @@ __all__ = [
 ]
 
 
-def assert_same_root(
-    sv_ids: np.ndarray, roots: np.ndarray, *, source: str
-) -> np.ndarray:
-    """Raise PreconditionError if `roots` spans more than one root.
-
-    Required root = the most common root. Offenders are the supervoxels
-    whose root differs from it. `source` tags the call site so the same
-    error wording fired from different places is greppable.
-    """
-    root_ids, root_counts = unique(roots, return_counts=True)
+def assert_same_root(*sides: np.ndarray) -> np.ndarray:
+    """The one root of a split's points, given the roots of all, or of the red and of the
+    blue ones. With two or more it raises, and says so where no red point shares an object
+    with a blue one, as once the same split was made."""
+    root_ids = unique(np.concatenate(sides))
     if len(root_ids) > 1:
-        required_root = int(root_ids[np.argmax(root_counts)])
-        offenders_by_root: dict = {}
-        for sv, r in zip(sv_ids.tolist(), roots.tolist()):
-            if int(r) != required_root:
-                offenders_by_root.setdefault(int(r), []).append(int(sv))
-        raise PreconditionError(
-            f"[{source}] Supervoxels must belong to the same object "
-            f"(required root {required_root}). "
-            f"offenders by root: {offenders_by_root}"
-        )
+        if len(sides) == 2 and not isin(*sides).any():
+            raise PreconditionError(
+                "The red and blue points are already on separate objects."
+            )
+        raise PreconditionError("All points must be on the same object.")
     return root_ids
 
 

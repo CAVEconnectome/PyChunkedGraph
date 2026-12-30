@@ -1,6 +1,7 @@
 """The cut between points of an object: the edges it removes, and what it refuses."""
 
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,9 +15,14 @@ from pychunkedgraph.graph.edits.cutting import (
     SvSplitRequired,
     merge_cross_chunk_edges_graph_tool,
     run_multicut,
+    run_split_preview,
 )
-from pychunkedgraph.graph.exceptions import PostconditionError, PreconditionError
-from pychunkedgraph.graph.exceptions import SupervoxelSplitRequiredError
+from pychunkedgraph.graph.exceptions import (
+    NoCut,
+    PostconditionError,
+    PreconditionError,
+    SupervoxelSplitRequiredError,
+)
 
 _INF = float("inf")
 #: Affinities by the two supervoxels each edge joins.
@@ -100,7 +106,7 @@ class TestCrossChunkEdges:
         assert _cut(_line(0.5, _INF, 0.4), [1], [4]) == {(3, 4)}
 
     def test_nothing_but_them_can_not_be_cut(self):
-        with pytest.raises(PostconditionError, match="cross chunk edges"):
+        with pytest.raises(PostconditionError, match="Nothing to cut"):
             _graph(_line(_INF, _INF), [1], [3])
 
 
@@ -165,10 +171,18 @@ class TestCut:
     def test_ends_one_supervoxel_joins_need_it_split(self):
         """Which only a graph whose supervoxels can be split does."""
         asked = _line(0.5, _INF, 0.5), [2], [3]
-        with pytest.raises(PreconditionError, match="cross-chunk edge representative"):
+        with pytest.raises(PreconditionError, match="on the same supervoxel"):
             _graph(*asked)
         with pytest.raises(SupervoxelSplitRequiredError):
             _graph(*asked, sv_split_supported=True)
+
+    def test_parts_that_each_hold_both_sides_points_are_refused(self, monkeypatch):
+        """Which the edges put between the points of a side keep from being."""
+        graph, parts = _graph(_line(0.5), [1], [2]), [np.array([0]), np.array([1])]
+        flat = cutting.flatgraph
+        monkeypatch.setattr(flat, "connected_components", lambda _: parts)
+        with pytest.raises(PreconditionError, match="Some points are not connected"):
+            graph._filter_graph_connected_components()
 
 
 class TestIsolatingCut:
@@ -177,7 +191,7 @@ class TestIsolatingCut:
     _ASKED = dict(edges=_line(0.01, 0.9, 0.9), sources=[1], sinks=[4])
 
     def test_it_is_refused_unless_allowed(self):
-        with pytest.raises(PreconditionError, match="cut off only the labeled"):
+        with pytest.raises(PreconditionError, match="Only the points of one color"):
             _cut(**self._ASKED, disallow_isolating_cut=True)
         assert _cut(**self._ASKED) == {(1, 2)}
 
@@ -196,9 +210,9 @@ class TestIsolatingCut:
 
 class TestRunMulticut:
     @staticmethod
-    def _run(edges: Affinities, source: int, sink: int, **options):
+    def _run(edges: Affinities, source, sink, **options):
         pairs, affinities = _arrays(edges)
-        ends = ([np.uint64(one)] for one in (source, sink))
+        ends = (np.atleast_1d(np.uint64(one)) for one in (source, sink))
         options = {"disallow_isolating_cut": False, **options}
         return run_multicut(Edges(*pairs.T, affinities=affinities), *ends, **options)
 
@@ -235,9 +249,76 @@ class TestRunMulticut:
         assert isinstance(made, PreviewCut) and made.illegal_split is False
         assert [set(part.tolist()) for part in made.supervoxel_ccs] == parts
 
+    @pytest.mark.parametrize("splittable", [False, True])
+    @pytest.mark.parametrize(
+        "sources, sinks, error, said",
+        [
+            (1, 4, NoCut, "The points are not connected in this region"),
+            (
+                [1, 3],
+                2,
+                PreconditionError,
+                "Points of the same color are not connected",
+            ),
+            (
+                1,
+                [2, 5],
+                PreconditionError,
+                "Points of the same color are not connected",
+            ),
+        ],
+    )
+    def test_points_on_parts_that_do_not_join_are_refused_as_such(
+        self, sources, sinks, error, said, splittable
+    ):
+        """No supervoxel that is split would join 1 ── 2, 3 ── 4 ── 5 and 6 ── 7."""
+        edges = dict.fromkeys([(1, 2), (3, 4), (4, 5), (6, 7)], 0.5)
+        with pytest.raises(error, match=said):
+            self._run(edges, sources, sinks, sv_split_supported=splittable)
+
+    def test_points_only_another_sides_point_joins_are_refused_as_such(self):
+        with pytest.raises(PreconditionError, match="connected through the other"):
+            self._run(_line(0.5, 0.5), [1, 3], 2)
+
     def test_a_split_supervoxel_is_asked_for(self):
         """With which supervoxels are one."""
         asked = _line(0.5, _INF, 0.5), 2, 3
         made = self._run(*asked, sv_split_supported=True)
         assert isinstance(made, SvSplitRequired)
         assert made.sv_remapping == {1: 1, 2: 2, 3: 2, 4: 4}
+
+    @pytest.mark.parametrize(
+        "roots, said",
+        [
+            ([1, 1, 2], "already on separate objects"),
+            ([1, 2, 3], "already on separate objects"),
+            ([1, 2, 2], "must be on the same object"),
+            ([2, 2, 1], "already on separate objects"),
+            ([2, 1, 2], "must be on the same object"),
+        ],
+    )
+    def test_points_of_several_objects_are_refused_by_whether_red_and_blue_share_one(
+        self, roots, said
+    ):
+        """Two red points and a blue one, on these."""
+        cg = SimpleNamespace(get_roots=lambda *_, **__: np.uint64(roots))
+        points = [[0, 0, 0], [1, 1, 1]], [[9, 9, 9]]
+        with pytest.raises(PreconditionError, match=said):
+            run_split_preview(cg, np.uint64([11, 12]), np.uint64([13]), *points)
+
+    def test_a_preview_splits_no_supervoxel(self, monkeypatch):
+        """And says so alike where both sides are on one, and where only a point of the
+        other side joins those of one."""
+        cg = SimpleNamespace(
+            get_roots=lambda ids, **_: np.ones(len(ids), dtype=np.uint64),
+            meta=SimpleNamespace(ocdbt_seg=True),
+        )
+        shared = _line(0.5, _INF, 0.5), [2], [3]
+        between = _line(0.5, 0.5), [1, 3], [2]
+        for edges, sources, sinks in (shared, between):
+            pairs, affinities = _arrays(edges)
+            region = Edges(*pairs.T, affinities=affinities), np.array([])
+            monkeypatch.setattr(cutting, "local_graph", lambda *_, at=region: at)
+            points = [[0, 0, 0]] * len(sources), [[9, 9, 9]] * len(sinks)
+            with pytest.raises(PreconditionError, match="No preview for this cut, sub"):
+                run_split_preview(cg, np.uint64(sources), np.uint64(sinks), *points)

@@ -15,6 +15,8 @@ import numpy as np
 
 from ..graph.edges import Edges
 from ..graph.edges import EDGE_TYPES
+from ..graph.edits.sv_split import edits as sv_edits
+from ..graph.edits.sv_split.state import SplitResult
 from ..graph import attributes, basetypes, cache, get_valid_timestamp, serializers
 from ..graph.segmenthistory import in_time_order
 from ..ingest.create.atomic_layer import add_atomic_chunk
@@ -561,6 +563,16 @@ def spy(monkeypatch, owner, name, record) -> None:
         return original(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, spied)
+
+
+def split_no_supervoxel(monkeypatch) -> None:
+    """Have the split of a supervoxel that a cut asks for change nothing."""
+
+    def unsplit(_cg, *, source_ids, sink_ids, **_):
+        return SplitResult([], source_ids, sink_ids, [], [])
+
+    monkeypatch.setattr(sv_edits, "plan_sv_splits", lambda *_, **__: ([], []))
+    monkeypatch.setattr(sv_edits, "split_supervoxels", unsplit)
 
 
 def while_written(monkeypatch, client, act, landed=(), some=None) -> None:
