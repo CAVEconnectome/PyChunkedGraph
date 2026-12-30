@@ -24,4 +24,5 @@
 | where a tree is damaged, the parents over a pair say nothing of whether it is active | `still_edges` in `../edits/repair/history.py` |
 | an edit writes the ID of a new node into the nodes that touch it and those over them, and leaves the old ID in the nodes below | the partner update in `../edits/edits.py` |
 | the next edit that reads an old ID puts the new nodes in its place, found through the edges of the children, down to active pairs | `stale.py` |
-| an edit that finds no node to take an old ID's place fails | the function a caller hands `stale.py` for such an ID |
+| an edit leaves no ID it replaced itself in a cell it writes, nor in one of a child it keeps under a new node, and puts right the older stale IDs of such a cell with it, as two of them can stand for one place | the last pass of the rebuild, `CreateParentNodes._resolve_rewritten`, in `../edits/edits.py` |
+| an edit that finds no node to take an old ID's place fails; an older one that an earlier edit replaced stays in its cell | the function a caller hands `stale.py` for such an ID, and `_resolve_old_names` in `../edits/edits.py` |

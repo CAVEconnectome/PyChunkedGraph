@@ -521,11 +521,6 @@ def _update_neighbor_cx_edges_single(
                 # against the unsorted list sorts the whole of it on each call.
                 descendants = unique(descendants_d[new_id])
             below = descendants if held_back else None
-            if partner in own_old_ids:
-                updated_edges_d[layer] = _replaced_rows(
-                    edges, own_old_ids, partner, new_id, below
-                )
-                continue
             partners = _renamed_names(edges[:, 1], own_old_ids, new_id, below)
             updated_edges_d[layer] = cx_rows(partner, partners)
         if updated_edges_d:
@@ -551,61 +546,41 @@ def _renamed_names(
     return unique(np.asarray(replaced, dtype=basetypes.NODE_ID))
 
 
-def _replaced_rows(
-    edges: np.ndarray,
-    own_old_ids: dict[int, int],
-    partner: int,
-    new_id: int,
-    descendants: np.ndarray | None,
-) -> np.ndarray:
-    """
-    `_renamed_names` for a partner the new node itself replaces: the replacing changes
-    the source column too, so whole rows are replaced and the back edge keeps the old
-    source.
-    """
-    edges = fastremap.remap(edges, own_old_ids, preserve_missing_labels=True)
-    if descendants is not None:
-        flip_edge = np.array([partner, new_id], dtype=basetypes.NODE_ID)
-        edges = np.concatenate([edges, [flip_edge]]).astype(basetypes.NODE_ID)
-        edges[find_sorted(descendants, edges[:, 1]) >= 0, 1] = new_id
-    return unique(edges, axis=0)
-
-
-def _resolve_replaced_names(
+def _resolve_old_names(
     cg,
-    cx_edges_d: dict[int, dict[int, np.ndarray]],
-    changed_layers: dict[int, set[int]],
+    cells: dict[tuple[int, int], np.ndarray],
     parent_ts,
     judged: Staleness,
-) -> dict[int, set[int]]:
+) -> dict[tuple[int, int], np.ndarray]:
     """
-    In each partner's rewritten cx edges, an ID the edit replaced that no new ID took
-    the place of is replaced as a stale one is, from the cx edges below, and the edit fails
-    when nothing takes its place. Its replacement by lineage may hold no such edge.
-    Returns the layers of each partner whose cx edges this changed.
+    The cx partners of each of `cells`, by node and layer, each holding one the edit
+    replaced, with every stale one replaced from the cx edges below: its replacement by
+    lineage may hold no such edge. One an earlier edit replaced is, too: two names can
+    stand for one place, and the older one taken for current would hide what stands for
+    the other. The edit fails when nothing takes the place of one it replaced itself;
+    where that is so of an older one, its cell keeps the older ones it holds.
     """
-    cells, gone, changed = {}, [types.empty_1d], defaultdict(set)
-    for partner, layers in changed_layers.items():
-        for layer in layers:
-            partners = unique(cx_edges_d[partner][layer][:, 1])
-            replaced = partners[
-                judged.replaces(partners) & judged.known_stale(partners, True)
-            ]
-            if replaced.size:
-                cells[(partner, layer)] = partners
-                gone.append(replaced)
-    gone = unique(np.concatenate(gone))
-    for (partner, layer), partners in resolve_names(
+    if not cells:
+        return {}
+    stale = judged.among(np.concatenate(list(cells.values())))
+    lost = []
+    resolved = resolve_names(
+        cg, cells, stale, parent_ts, judged, unresolved=lost.extend
+    )
+    if not lost:
+        return resolved
+    # One lost in a cell further down can be behind any of these.
+    met = {(one.node, one.layer) for one in lost}
+    again = {at: cells[at] for at in met} if met <= cells.keys() else cells
+    # By a record that knows the older ones as stale, the cells below would lose them.
+    return resolved | resolve_names(
         cg,
-        cells,
-        gone,
+        again,
+        judged.replaced,
         parent_ts,
-        judged,
+        judged.afresh(),
         unresolved=unresolved_damage(cg, parent_ts),
-    ).items():
-        cx_edges_d[partner][layer] = cx_rows(partner, partners)
-        changed[partner].add(layer)
-    return changed
+    )
 
 
 def _held_above(
@@ -668,9 +643,9 @@ def _update_neighbor_cx_edges(
     ID working on the edges the ones before it left; an edge new to a partner is given
     to the nodes over it too, `_held_above`. Each partner is stated
     once, written at every layer any new ID changed. Returns, by partner, the layers
-    whose written cell still holds an ID the edit replaces, for `run`'s last pass.
-    A partner the edit does not replace that `judged` finds stale is left out, with
-    its layers: no live tree holds its row. `passed_over` is `_pass_over`'s record.
+    written, for `run`'s last pass, which puts the old names in them right.
+    A partner the edit replaces, or one `judged` finds stale, is left out, with its
+    layers: no live tree holds its row. `passed_over` is `_pass_over`'s record.
     """
     newid_cx_edges_d = cg.get_cross_chunk_edges(new_ids, time_stamp=parent_ts)
     all_partners = set()
@@ -681,7 +656,8 @@ def _update_neighbor_cx_edges(
         newid_partner_info[_id] = partner_layers
     # `among` reads only a partner the edit never judged, which the build leaves none of.
     held = np.array(list(all_partners), dtype=basetypes.NODE_ID)
-    stale = set(judged.among(held[~judged.replaces(held)]))
+    ends = judged.replaces(held)
+    stale = {*held[ends], *judged.among(held[~ends])}
     if stale:
         all_partners -= stale
         for _id, partner_layers in newid_partner_info.items():
@@ -728,8 +704,6 @@ def _update_neighbor_cx_edges(
         changed_layers[node].add(layer)
     if passed_over:
         _keep_passed_over(cx_edges_d, before, changed_layers, passed_over, judged)
-    _resolve_replaced_names(cg, cx_edges_d, changed_layers, parent_ts, judged)
-    left = defaultdict(set)
     for partner, layers in changed_layers.items():
         set_cross_edges(
             cg,
@@ -738,10 +712,7 @@ def _update_neighbor_cx_edges(
             time_stamp=time_stamp,
             layers=layers,
         )
-        for layer in layers:
-            if judged.replaces(cx_edges_d[partner][layer][:, 1]).any():
-                left[partner].add(layer)
-    return left
+    return changed_layers
 
 
 @dataclass(frozen=True)
@@ -816,7 +787,8 @@ class CreateParentNodes:
         self._old_new_id_d = old_new_id_d
         self._new_ids_d = defaultdict(list)
         # Each partner the neighbour rewrite wrote, across every layer, with the layers
-        # of its cx edges it wrote: the cells the last pass of `run` reads again.
+        # of its cx edges it wrote, and each kept child of a new node with the layers it
+        # holds an old ID at: the cells the last pass of `run` reads again.
         self._rewritten = defaultdict(set)
         # Old IDs a part of which has no new node at their layer: `_pass_over`'s record.
         self._passed_over: dict[int, int] = {}
@@ -1145,6 +1117,11 @@ class CreateParentNodes:
         all_children_d = self.cg.get_children(new_ids)
         all_children = np.concatenate(list(all_children_d.values()))
         updated_cx_edges, edge_nodes = self._latest_cross_edges(all_children)
+        # A kept child can hold an old ID of a layer not yet built: the last pass's.
+        for layer, edges in updated_cx_edges.items():
+            held = self._stale_partners.replaces(edges[:, 1])
+            for child in unique(edges[held, 0]).tolist():
+                self._rewritten[child].add(layer)
 
         # Distribute results back to each parent
         # Key insight: edges[:, 0] are children, map them to their parent
@@ -1250,8 +1227,8 @@ class CreateParentNodes:
         Cross edges are used to determine existing siblings. The layer 2 pass first
         tests the new level 2 IDs' current cx partners for a supervoxel edge behind each,
         but in stitch mode, which runs no gate. Once every layer is built, the last pass
-        resolves the old IDs left in the new nodes' cross edges and in the partners' cells
-        the neighbour rewrite wrote.
+        resolves the old IDs left in the new nodes' cross edges, in the partners' cells
+        the neighbour rewrite wrote and in those of the children the new nodes keep.
         """
         self._before_run = written_rows(self.cg)
         self._new_ids_d[2] = list(self._new_l2_ids)
@@ -1294,31 +1271,34 @@ class CreateParentNodes:
     def _resolve_rewritten(self) -> None:
         """
         The last pass: every new ID now exists, so every ID the edit replaced is stale.
-        The cx edges of each new node, and each partner cell the neighbour rewrite wrote,
-        are read as the edit states them, and an old ID left there, one a layer not yet
-        built held when the cell was stated, is resolved by the resolution the step of
-        each layer runs; only the cells that change are written.
+        The cx edges of each new node, and each cell of a kept node the neighbour rewrite
+        wrote or a new parent was lifted from, are read as the edit states them. One that
+        holds an ID the edit replaced has its stale partners resolved by the resolution the
+        step of each layer runs; only the cells that change are written.
         """
-        self._stale_partners.built(self.cg.meta.layer_count)
+        judged = self._stale_partners
+        judged.built(self.cg.meta.layer_count)
         new_ids = {int(node) for ids in self._new_ids_d.values() for node in ids}
+        kept = list(self._rewritten.keys() - new_ids)
         cx_edges_d = self.cg.get_cross_chunk_edges(
-            [*new_ids, *(self._rewritten.keys() - new_ids)], time_stamp=self._last_ts
+            [*new_ids, *kept], time_stamp=self._last_ts
         )
-        nodes, layers, partners = cx_columns(cx_cells(cx_edges_d))
-        left, cells = self._stale_partners.replaces(partners), defaultdict(set)
-        for node, layer in zip(nodes[left], layers[left].tolist()):
-            if node in new_ids or layer in self._rewritten[node]:
-                cells[node].add(layer)
-        if not cells:
-            return
-        changed = _resolve_replaced_names(
-            self.cg, cx_edges_d, cells, self._last_ts, self._stale_partners
-        )
-        for partner, layers in changed.items():
+        cells = [(node, at) for node in new_ids for at in cx_edges_d[node]]
+        cells += [(node, at) for node in kept for at in self._rewritten[node]]
+        held = [cx_edges_d[node].get(at, types.empty_2d)[:, 1] for node, at in cells]
+        partners, number = flat(held, np.arange(len(cells)))
+        left = unique(number[judged.replaces(partners)]).tolist()
+        asked = {cells[at]: held[at] for at in left}
+        resolved = _resolve_old_names(self.cg, asked, self._last_ts, judged)
+        changed = defaultdict(set)
+        for (node, layer), names in resolved.items():
+            cx_edges_d[node][layer] = cx_rows(node, names)
+            changed[node].add(layer)
+        for node, layers in changed.items():
             set_cross_edges(
                 self.cg,
-                partner,
-                cx_edges_d[partner],
+                node,
+                cx_edges_d[node],
                 time_stamp=self._time_stamp,
                 layers=layers,
             )

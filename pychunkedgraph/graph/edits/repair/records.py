@@ -39,6 +39,10 @@ class Damage(Enum):
     NO_CHILD_EDGE = "are a node and the cx partners no child of it has an edge for"
     NO_REPLACEMENT = "are a node and the stale cx partners no node takes the place of"
     STALE_NODE = "are level 2 nodes a tree lists that an edit has replaced"
+    STALE_ABOVE = (
+        "are nodes above level 2 a tree lists whose supervoxels an edit has put under"
+        " others"
+    )
     FAILED_CHECK = "are new roots whose trees failed a check after the rebuild"
     PARENT_LINK = (
         "are listed by a node their own parent cell does not name, or are roots"

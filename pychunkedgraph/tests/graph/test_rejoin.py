@@ -481,6 +481,69 @@ def test_a_repair_drops_a_branch_beside_its_replacement(gen_graph):
 
 
 @pytest.mark.timeout(180)
+def test_a_repair_drops_a_branch_told_above_level_2_alone(gen_graph):
+    """
+    The level 2 nodes across hold the replacement alone, and those over them the replaced
+    branch's upper node beside it, so only that one is known to be replaced: a merge at the
+    replacement drops the branch.
+    """
+    graph = _beside(gen_graph)
+    cg, sv = graph.cg, graph.sv
+    for name in ("n", "p"):
+        node = cg.get_parent(sv[name])
+        write_cell(cg, node, _CX[3], edges([node, graph.new]))
+    cg.add_edges("user", [sv["c"], sv["d"]], affinities=[0.3])
+    assert _objects(cg, sv) == [set(sv)]
+    root = cg.get_root(sv["c"])
+    assert not {graph.old, graph.over} & set(cg.get_children(root).tolist())
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
+def test_a_repair_drops_a_branch_its_own_round_is_the_first_to_meet(gen_graph):
+    """
+    A cross edge `b`-`z` with no supervoxel edge behind it stops a merge at `b` before it
+    reads what the node over `f` holds: the upper node of a replaced branch over `g`, deep
+    in the tree, beside its replacement's. The round that repairs the first meets it.
+    """
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=5,
+        supervoxels={
+            "a": SV(x=3),
+            "k": SV(x=3, y=1),
+            "g": SV(x=3, y=2),
+            "b": SV(x=4),
+            "h": SV(x=4, y=1),
+            "f": SV(x=4, y=2),
+            "d": SV(x=4, seg=1),
+            "z": SV(x=5),
+        },
+        edges=[(*pair, 0.5) for pair in ("ab", "ak", "kg", "bh", "hf", "gf")],
+    )
+    old, over = cg.get_parent(sv["g"]), above(cg, sv["g"])
+    (k, f, b, h, z), at = cg.get_parents([sv[one] for one in "kfbhz"]), None
+    k3, f3 = above(cg, sv["k"]), above(cg, sv["f"])
+    new = _made(cg, old, [sv["g"]], 4, [f], at)
+    new_over = _made(cg, over, [new], 4, [f3], at)
+    _listed(cg, cg.get_parent(over), new_over, at)
+    for node, layer, *held in (
+        (new, 3, k),
+        (new_over, 3, k3),
+        (k, 3, new),
+        (k3, 3, new_over),
+        (f, 4, new),
+        (f3, 4, over, new_over),
+        (b, 2, h, z),
+    ):
+        write_cell(cg, node, _CX[layer], edges(*[[node, one] for one in held]), at)
+    cg.add_edges("user", [sv["b"], sv["d"]], affinities=[0.3])
+    assert _objects(cg, sv) == [set(sv) - {"z"}, {"z"}]
+    assert over not in cg.get_children(cg.get_parent(new_over))
+    _assert_one_parent_each(cg, sv.values())
+
+
+@pytest.mark.timeout(180)
 def test_a_replaced_branch_no_cell_holds_parts_no_children(gen_graph):
     """
     The replaced branch and the rest hold no cross edge between them, and a supervoxel

@@ -1023,6 +1023,22 @@ def partners_elsewhere(cg, tree: Tree, judged: Staleness) -> list[Finding]:
     )
 
 
+def stale_nodes(tree: Tree, judged: Staleness) -> list[Finding]:
+    """
+    The nodes of the tree that `judged`, the edit's record, holds as stale: no live tree
+    lists one. The build takes a stale name out of each cell it puts right, so the cells
+    the edit leaves do not tell of it. One the edit never judged is passed over, as
+    nothing is read; one above level 2 leads a repair to what is wrong under it.
+    """
+    stale, low = judged.known_stale(tree.nodes, mask=True), tree.layers == 2
+    kinds = ((Damage.STALE_NODE, stale & low), (Damage.STALE_ABOVE, stale & ~low))
+    return [
+        found
+        for kind, at in kinds
+        for found in findings_by_layer(kind, tree.layers[at], tree.nodes[at])
+    ]
+
+
 def _live(
     cg, nodes: np.ndarray, judged: Staleness, rowless: bool = False
 ) -> np.ndarray:
@@ -1448,6 +1464,7 @@ def judge(
     unlifted = cx_edges_not_lifted(tree, new)
     return [
         *_stored_rules(cg, tree, judged),
+        *stale_nodes(tree, judged),
         *unlifted,
         *lone_holders(cg, tree, unlifted, new, judged, evidence),
         *lineage(cg, tree, new, edit.repaired),

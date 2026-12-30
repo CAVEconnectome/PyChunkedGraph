@@ -195,6 +195,12 @@ class Staleness:
         """A mask over `nodes`: those the edit replaces."""
         return find_sorted(self.replaced, nodes) >= 0
 
+    def afresh(self) -> "Staleness":
+        """A record of the same edit, built as far, that has judged no other node yet."""
+        record = Staleness(self._cg, self._parent_ts, self.replaced, self.fresh)
+        record._stale = self._stale[self.replaces(self._stale)]
+        return record
+
 
 def _through_cache(
     cache: LRUCache, nodes: Iterable, read: Callable[[list], dict], keep: bool

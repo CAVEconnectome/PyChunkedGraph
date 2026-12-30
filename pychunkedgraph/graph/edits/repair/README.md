@@ -48,6 +48,7 @@
 - The new nodes hold every part of the nodes they replace, each once, and no part is left without an object.
 - Behind each edge of a new node stand two supervoxels that touch, and both sides of the edge know of it.
 - No new node leads to one that the edit has just replaced.
+- The new tree lists no part that an edit replaced earlier: its supervoxels would be in the object twice. The edit comes to know such parts as it looks up [old names](../../edges/README.md#what-happens-to-an-edge-when-a-node-is-replaced), and the gate goes by what it found.
 - The new objects name all the objects they came from.
 - The tree around the changed place does not contradict itself.
 
