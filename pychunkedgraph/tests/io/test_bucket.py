@@ -118,6 +118,12 @@ def test_what_a_lane_can_read_none_of(host, monkeypatch):
     assert not host.asked
 
 
+def test_more_files_than_one_connection_is_quick_for_are_left_to_the_store(host):
+    names = [str(at) for at in range(bucket._MOST + 1)]
+    assert bucket.ask(FOLDER, names) is None and not host.asked
+    assert len(bucket.ask(FOLDER, iter(names[1:]))) == bucket._MOST
+
+
 class TestSigning:
     def test_who_asks_is_proved_anew_for_files_asked_anew(self, host):
         """So a token its maker has replaced is never sent again."""

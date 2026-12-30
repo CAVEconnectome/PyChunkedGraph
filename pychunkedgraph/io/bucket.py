@@ -19,6 +19,9 @@ _ORIGIN = "https://storage.googleapis.com"
 _SCOPES = ["https://www.googleapis.com/auth/devstorage.read_only"]
 #: The most seconds a file is waited for.
 _FILE_S = 60.0
+#: The most files asked for at once here. They share one connection, which brings some
+#: 150 MB a second: more come sooner over the many a folder's kept store opens.
+_MOST = 12
 
 
 class Unread(Exception):
@@ -78,8 +81,9 @@ def read_key() -> None:
 def ask(folder: str, names: Iterable[str]) -> list[lanes.Answer] | None:
     """Each file of `names` in `folder`, asked for at once, what comes of it told by
     `content`; None where a lane can read none of them: another kind of folder, no lanes,
-    or no credentials."""
-    if not folder.startswith("gs://") or not lanes.usable():
+    or no credentials; and where they are more than `_MOST`."""
+    names = list(names)
+    if not folder.startswith("gs://") or len(names) > _MOST or not lanes.usable():
         return None
     headers = _SIGNER.headers()
     if headers is None:
