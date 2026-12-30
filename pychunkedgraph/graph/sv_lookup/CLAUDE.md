@@ -17,17 +17,17 @@
 - The segmentation is read by `graph.utils.generic.get_local_segmentation`, from OCDBT or a precomputed volume, whichever the graph has.
 
 ### What is the contract
-- `node_ids` are read as a layer hint alone, to tell a click on a slice from one on a mesh. No supervoxel, root or other value from the client is taken as the answer.
+- The layer of each of `node_ids` tells a click on a slice from one on a mesh. A supervoxel among them is the answer itself where supervoxels cannot be split, `meta.ocdbt_seg` false; nothing else from the client is.
 
 | input layer | click | behaviour |
 |---|---|---|
-| 1 | on a slice: the viewer attaches the supervoxel of its slice view | the supervoxel in the segmentation at that voxel; no constraint, no search; a stale ID from the viewer is ignored |
+| 1 | on a slice: the viewer attaches the supervoxel it drew there, at the scale it shows, which at full resolution can have a neighbour at that voxel | the supervoxel attached; where supervoxels can be split, the one in the segmentation at that voxel, as the one attached may be from before a split; no constraint, no search |
 | 2 or above | on a mesh: the viewer attaches the root that was clicked | the supervoxel at the voxel, when its present root is the root supplied; otherwise a search for the nearest supervoxel of that root, at growing radii |
 
 ### What may a lookup cost
 | case | segmentation reads | `get_roots` | `get_atomic_ids_from_coords` |
 |---|---|---|---|
-| all coordinates are on slices | 1 | 0 | 0 |
+| all coordinates are on slices | 0, or 1 where supervoxels can be split | 0 | 0 |
 | all are on meshes and inside their object | 1 | 1 | 0 |
 | some need a search, all of one root | 1 | 1 | at most `len(max_dist_steps)` |
 | some need a search, of `k` roots | 1 | 1 | one row of growing radii for each root |
@@ -48,5 +48,5 @@ app.app_utils.handle_supervoxel_id_lookup            # thin wrapper of the Flask
 - `cg.get_atomic_ids_from_coords` wraps the function of `utils`: it takes `parent_ts` from the parent's time and answers `[parent_id] * N` for a parent of layer 1. The entry point calls it with a root alone, so that shortcut never runs from here.
 
 ### Where are the tests
-- `tests/graph/test_sv_lookup_main.py`: the entry point on a real graph, with a small segmentation in memory in place of its volume. Clicks on slices, inside an object, on background, a search that finds nothing, one that ends early, clicks of several objects in one call, and the costs above.
+- `tests/graph/test_sv_lookup_main.py`: the entry point on a real graph, with a small segmentation in memory in place of its volume. Clicks on slices, of a graph whose supervoxels can be split and of one whose cannot, inside an object, on background, a search that finds nothing, one that ends early, clicks of several objects in one call, and the costs above.
 - `tests/graph/test_sv_lookup_utils.py`: the lookups of `utils.py`.
