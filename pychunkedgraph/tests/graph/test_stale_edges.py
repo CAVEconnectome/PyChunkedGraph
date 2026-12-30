@@ -16,6 +16,7 @@ from cachetools import LRUCache
 
 from ..helpers import SV, above, build_graph, edges, partners, spy, write_cell
 from ...graph import attributes, get_valid_timestamp, serializers
+from ...graph.edges import Edges
 from ...graph.edits import edits
 from ...graph.cache import edit_scope
 from ...graph.edges import stale
@@ -362,7 +363,12 @@ class TestStaleEdges:
         assert result[0] == root
 
 
-def _row_of_chunks(gen_graph):
+def _names(*nodes) -> np.ndarray:
+    """The cx partners a cell holds."""
+    return np.array(nodes, dtype=np.uint64)
+
+
+def _row_of_chunks(gen_graph, **more):
     """
     One object over four level 2 chunks in a row along x, in a five layer graph:
 
@@ -372,7 +378,8 @@ def _row_of_chunks(gen_graph):
 
     `a`-`b1` and `e`-`bz` cross at layer 4, `d`-`a1` at layer 3, `a1`-`a` at layer 2.
     At layer 4 the cross edges of the level 3 node over `a1` and `a` hold the level 2
-    node of `b1` and `bz`: that side has no node between level 2 and layer 4.
+    node of `b1` and `bz`: that side has no node between level 2 and layer 4. `more` are
+    supervoxels by name, each an object of its own.
     """
     return build_graph(
         gen_graph,
@@ -385,6 +392,7 @@ def _row_of_chunks(gen_graph):
             "e": SV(x=3, seg=1),
             "b1": SV(x=4),
             "bz": SV(x=4, seg=1),
+            **more,
         },
         edges=[
             ("c", "d", 0.5),
@@ -1261,25 +1269,6 @@ class TestNeighbourRewrite:
             assert updated[partner][4].tolist() == [[partner, new_id]]
             assert updated[partner][4].dtype == np.uint64
 
-    @pytest.mark.timeout(60)
-    def test_a_partner_the_new_node_replaces_is_renamed_in_both_columns(
-        self, gen_graph
-    ):
-        """Its rows take the new node as source, and the back edge keeps the old one."""
-        cg, sv = _row_of_chunks(gen_graph)
-        new_id = above(cg, sv["a"])
-        partner, other = 111, 222
-        updated = edits._update_neighbor_cx_edges_single(
-            cg,
-            new_id,
-            {partner: new_id},
-            {partner: 4},
-            {partner: {4: edges([partner, other])}},
-            {new_id: np.array([], dtype=np.uint64)},
-        )
-        expected = sorted([[new_id, other], [partner, new_id]])
-        assert updated[partner][4].tolist() == expected
-
     def test_the_name_wise_rewrite_equals_the_row_wise_one(self):
         """Renaming a cell's partners alone gives the rows a row by row rename gives: for
         small ids and ids past the signed range, with plain and with numpy dict keys."""
@@ -1310,10 +1299,6 @@ class TestNeighbourRewrite:
                     (np.full(got.size, partner, dtype=np.uint64), got)
                 )
                 assert rows.tolist() == want.tolist()
-                rows = edits._replaced_rows(
-                    edges, own_old_ids, partner, new_id, descendants
-                )
-                assert rows.tolist() == want.tolist()
 
     @pytest.mark.timeout(60)
     def test_a_replaced_name_no_new_node_took_is_read_from_the_cells_below(
@@ -1322,20 +1307,124 @@ class TestNeighbourRewrite:
         """The cross edges hold the half of the replaced node that holds the edge, not
         its lineage."""
         cg, sv, far, above_a = _far_cut(gen_graph)
-        cells = {above_a: {4: edges([above_a, far])}}
-        edits._resolve_replaced_names(
-            cg, cells, {above_a: {4}}, None, self._replaced(cg, far)
-        )
-        assert cells[above_a][4].tolist() == [[above_a, cg.get_parent(sv["b1"])]]
+        cells = {(above_a, 4): _names(far)}
+        now = edits._resolve_old_names(cg, cells, None, self._replaced(cg, far))
+        assert now[(above_a, 4)].tolist() == [cg.get_parent(sv["b1"])]
 
     @pytest.mark.timeout(60)
     def test_a_replaced_name_with_no_edge_behind_it_fails_the_edit(self, gen_graph):
         cg, sv, far, gone, above_a = TestGroupingAndWriteBack()._two_cuts(gen_graph)
-        cells = {above_a: {4: edges([above_a, far], [above_a, gone])}}
+        cells = {(above_a, 4): _names(far, gone)}
         with pytest.raises(AssertionError, match=f"Edge not found.*{gone}"):
-            edits._resolve_replaced_names(
-                cg, cells, {above_a: {4}}, None, self._replaced(cg, far, gone)
+            edits._resolve_old_names(cg, cells, None, self._replaced(cg, far, gone))
+
+    @pytest.mark.timeout(60)
+    def test_an_older_name_with_no_edge_behind_it_stays_in_its_cell(self, gen_graph):
+        """An earlier edit replaced it, or left the false edge it stands for: this one
+        does not fail on it, and puts right what it replaced itself."""
+        cg, sv, far, gone, above_a = TestGroupingAndWriteBack()._two_cuts(gen_graph)
+        cells = {(above_a, 4): _names(far, gone)}
+        now = edits._resolve_old_names(cg, cells, None, self._replaced(cg, far))
+        assert now[(above_a, 4)].tolist() == sorted([cg.get_parent(sv["b1"]), gone])
+
+    @pytest.mark.timeout(60)
+    def test_an_older_name_is_resolved_with_the_one_that_took_its_place(
+        self, gen_graph
+    ):
+        """
+        A cell holds a node and the one a merge made of it, and a cut of `b1` from `bz`
+        replaces the second: taken for current, the first would hide what stands for `b1`.
+        """
+        cg, sv, older, newer, of_a = self._older_and_newer(gen_graph)
+        cg.remove_edges("user", source_ids=sv["b1"], sink_ids=sv["bz"], mincut=False)
+        cells = {(of_a, 4): _names(older, newer)}
+        now = edits._resolve_old_names(cg, cells, None, self._replaced(cg, newer))
+        assert now[(of_a, 4)].tolist() == [cg.get_parent(sv["b1"])]
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize("below", [False, True], ids=["it alone", "its child too"])
+    def test_an_older_name_with_no_edge_behind_it_keeps_to_its_own_cell(
+        self, gen_graph, below
+    ):
+        """
+        The node over `a` holds one, of an object that touches none of its own: the cell
+        of `a` beside it has its older name resolved all the same. With no node at the
+        layer between, `a`'s own cell holds that name by the same ID, and neither fails.
+        """
+        apart = dict(g=SV(x=4, seg=3), h=SV(x=4, seg=4))
+        cg, sv, older, newer, of_a = self._older_and_newer(gen_graph, **apart)
+        cg.add_edges("user", [sv["g"], sv["h"]], affinities=[0.3])
+        gone = cg.get_parent(sv["g"])
+        for one, other in (("g", "h"), ("b1", "bz")):
+            cg.remove_edges(
+                "user", source_ids=sv[one], sink_ids=sv[other], mincut=False
             )
+        over_a, now_b1 = above(cg, sv["a"]), cg.get_parent(sv["b1"])
+        cells = {(over_a, 4): _names(gone, newer)}
+        if below:
+            column = attributes.Connectivity.CrossChunkEdge[4]
+            write_cell(cg, of_a, column, edges([of_a, newer], [of_a, gone]))
+        else:
+            cells[(of_a, 4)] = _names(older, newer)
+        now = edits._resolve_old_names(cg, cells, None, self._replaced(cg, newer))
+        assert now.pop((over_a, 4)).tolist() == sorted([now_b1, gone])
+        assert [names.tolist() for names in now.values()] == [[now_b1]] * (not below)
+
+    def _older_and_newer(self, gen_graph, **more):
+        """
+        After a merge of `n`, alone in the chunk of `b1`, onto it: the graph, the level 2
+        node of `b1` before the merge and after it, and that of `a`, which the merge keeps
+        and whose cell at layer 4 holds both. `more` are supervoxels by name, each an
+        object of its own.
+        """
+        cg, sv = _row_of_chunks(gen_graph, n=SV(x=4, seg=2), **more)
+        of_a, older = cg.get_parents([sv["a"], sv["b1"]])
+        cg.add_edges("user", [sv["b1"], sv["n"]], affinities=[0.3])
+        newer = cg.get_parent(sv["b1"])
+        assert newer != older and cg.get_parent(sv["a"]) == of_a
+        assert partners(cg, of_a, 4) == [newer]
+        column = attributes.Connectivity.CrossChunkEdge[4]
+        write_cell(cg, of_a, column, edges([of_a, older], [of_a, newer]))
+        return cg, sv, older, newer, of_a
+
+    @pytest.mark.timeout(120)
+    def test_an_old_name_a_kept_child_holds_is_put_right(self, gen_graph):
+        """
+        A neurite `a`-`m`-`x`-`y`-`e`-`b` crosses a high border of chunks at `x`-`y`, and
+        `c`-`d`-`f` runs beside it and touches it at `a` and at `b`. The neurite was merged
+        of pieces, the one of the border first. The cut of the two replaces the nodes over
+        `y`, `e` and `b`, and those over `m` and `x`, whose own nodes it keeps: a kept one
+        that held one of the first by its ID would hold an edge its parent does not.
+        """
+        cg, sv = build_graph(
+            gen_graph,
+            n_layers=7,
+            supervoxels={
+                "a": SV(x=6, y=1, z=1),
+                "m": SV(x=6, y=1),
+                "x": SV(x=7, y=1),
+                "y": SV(x=8, y=1),
+                "e": SV(x=9, y=1),
+                "b": SV(x=10, y=1),
+                "c": SV(x=7, y=2, z=1),
+                "d": SV(x=8, y=2, z=1),
+                "f": SV(x=9, y=2, z=1),
+            },
+            edges=[(*pair, 0.5) for pair in ("ye", "eb", "cd", "df", "bf")],
+        )
+        merged = [[sv[one], sv[other]] for one, other in ("xy", "mx", "am")]
+        touching = np.array([*merged, [sv["a"], sv["c"]]], dtype=np.uint64).T
+        cg.mock_edges += Edges(*touching) + Edges(*touching[::-1])
+        for pair in merged:
+            cg.add_edges("user", pair, affinities=[0.3])
+        assert np.unique(cg.get_roots(list(sv.values()))).size == 1
+        cut = [[sv["a"], sv["c"]], [sv["b"], sv["f"]]]
+        cg.remove_edges("user", atomic_edges=cut, mincut=False)
+        neurite, beside = (
+            cg.get_roots([sv[one] for one in of]) for of in ("amxyeb", "cdf")
+        )
+        assert np.unique(neurite).size == np.unique(beside).size == 1
+        assert neurite[0] != beside[0]
 
     @pytest.mark.timeout(120)
     def test_an_old_id_of_a_layer_above_the_rewrite_s_is_resolved_by_the_last_pass(
@@ -1371,10 +1460,9 @@ class TestNeighbourRewrite:
             y2┅┅┅┅y1━━━━y ┅┅┅┅┅┅┅┅┅ z━━z1, at y=5, and ┅┅z2, at y=3
                         w ┅┅┅┅┅┅┅┅┅ w1
 
-        The rewrite at layer 2 writes the cell of the old layer 3 node over `y`. The old
-        layer 5 node stays there and in the new layer 3 node's cell till the last pass,
-        which resolves it in both from the level 2 node below: the one the merge replaced,
-        and the one it made over the same supervoxels.
+        The rewrite at layer 2 passes over the old layer 3 node over `y`, whose row no live
+        tree holds. The old layer 5 node stays in the new layer 3 node's cell till the last
+        pass, which resolves it from the level 2 node the merge made below.
         """
         cg, sv = build_graph(
             gen_graph,
@@ -1410,7 +1498,9 @@ class TestNeighbourRewrite:
             for node in (cg.get_parent(sv[one]), over):
                 _write_names(cg, node, 6, [name])
         joins = [[sv["y"], sv["w"]], [sv["z"], sv["w1"]]]
+        before = {at: partners(cg, over_y, at) for at in range(3, 7)}
         cg.add_edges("user", joins, affinities=[0.3, 0.3])
+        assert {at: partners(cg, over_y, at) for at in range(3, 7)} == before
         assert np.unique(cg.get_roots(list(sv.values()))).size == 1
         lines = [[cg.get_parent(sv[one]), above(cg, sv[one])] for one in "yz"]
         for node, partner in zip(*lines):
@@ -1467,12 +1557,11 @@ class TestNeighbourRewrite:
         ]
 
     @pytest.mark.timeout(60)
-    def test_a_cell_naming_no_replaced_node_is_left_as_it_is(self, gen_graph):
+    def test_a_cell_naming_no_old_node_is_left_as_it_is(self, gen_graph):
         cg, sv = _row_of_chunks(gen_graph)
         above_a, far = above(cg, sv["a"]), cg.get_parent(sv["b1"])
-        cells = {above_a: {4: edges([above_a, far])}}
-        edits._resolve_replaced_names(cg, cells, {above_a: {4}}, None, Staleness(cg))
-        assert cells[above_a][4].tolist() == [[above_a, far]]
+        cells = {(above_a, 4): _names(far)}
+        assert edits._resolve_old_names(cg, cells, None, Staleness(cg)) == {}
 
 
 class TestUnresolvedDamage:

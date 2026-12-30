@@ -52,7 +52,8 @@ An edit replaces node `b` by `b'`, and node `c` in the next chunk touches it:
 3. It leaves `b` where it stands in nodes further down, which it does not read. To write them all would make a small edit as large as its object.
 4. The next edit that comes across an old `b` there looks up who took its place, by the supervoxels that touch, and goes on with that. `b` may have been split, and only the supervoxels say which part is meant.
 
-- When nobody took its place, the edit does not go on: an edge to a node that is gone would be copied into every later node.
+- So a node can hold two names for one place: an old `b`, and beside it the `b'` a later edit wrote. An edit that brings one of the two up to date does so with both. Else the old one, taken for a neighbour of today, would hide who took the place of the other.
+- When nobody took the place of a node the edit itself replaced, it does not go on: an edge to a node that is gone would be copied into every later node.
 
 ### What always holds
 | what always holds | why |

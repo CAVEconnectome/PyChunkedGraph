@@ -619,6 +619,27 @@ def test_cx_edges_its_children_s_do_not_give_are_a_finding(gen_graph):
 
 
 @pytest.mark.timeout(120)
+def test_a_node_of_the_tree_the_edit_s_record_holds_as_stale_is_a_finding(gen_graph):
+    """
+    A level 2 node, which a repair drops or makes anew, and one above, which leads a
+    repair down. One the record holds nothing of is asked of nobody.
+    """
+    cg, sv = _two_objects(gen_graph)
+    tree = check.read_tree(cg, [cg.get_root(sv["q"])], _path(cg, *sv.values()))
+    low, over = int(cg.get_parent(sv["q"])), int(above(cg, sv["q"]))
+    judged = stale.Staleness(cg, None, [low, over])
+    assert check.stale_nodes(tree, judged) == []
+    judged.built(2)
+    at_level_2 = Finding(Damage.STALE_NODE, 2, [low])
+    assert check.stale_nodes(tree, judged) == [at_level_2]
+    judged.built(3)
+    assert check.stale_nodes(tree, judged) == [
+        at_level_2,
+        Finding(Damage.STALE_ABOVE, 3, [over]),
+    ]
+
+
+@pytest.mark.timeout(120)
 def test_a_new_node_under_no_root_and_a_root_over_none_are_findings(gen_graph):
     """
     `LINEAGE`: a new level 2 node the tree does not hold, and a root of the tree that

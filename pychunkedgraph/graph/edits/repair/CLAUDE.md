@@ -197,6 +197,7 @@
     - `_left_apart` says which those are: the level 2 node over the far end at that partner's own time held the node back, and one of the two words was a level 2 node. One above level 2 also lies over nodes that only touch, and two such words can meet over a pair that never was an edge.
   - Where an edit made a level 2 node anew while a true pair read inactive, neither end holds the edge but the node across, by the node replaced. So a split's level 2 step, and a repair's, ask it of the nodes across each inactive pair of the nodes they make anew: `refuse_left_out` fails the run on what `left_out` finds.
   - In a retry `run` starts from `before_run`, the `written_rows` taken once the level 2 nodes are remade, so the nodes above them the repair makes are judged as `run`'s.
+- A stale node a tree lists is told by `stale_nodes`, by the edit's own record, `Staleness`, never by a cell that holds it: the last pass of `run` takes a stale ID out of each cell it puts right.
 - The write set, `write_set`, is the cells `run` changed, found by when they were written, never by their node's kind.
   - `CreateParentNodes.run` takes `written_rows` before its first statement and keeps it, `_before_run`: the level 2 rebuild's cells.
   - `write_set` keeps a cell of `written_rows` only when that snapshot holds no cell at its node, time stamp and column, or holds another value there, arrays compared by value.
@@ -400,7 +401,8 @@
 | `NO_SUPERVOXEL_EDGE` | the level 2 stale resolution, in the edit and in `judge_stored`; `_refuse_unbacked` on the new level 2 IDs; `_refuse_dropped` on a split's old ones; `no_supervoxel_edge` on the level 2 nodes with a cx edge cell in the write set; `lone_holders` | sure as read |
 | `NO_CHILD_EDGE` | the stale resolution from a node's children; `lone_holders` | as `NO_REPLACEMENT` |
 | `KEPT_PARTNER`, `KEPT_SIBLING` | the grouping | sure as read |
-| `STALE_NODE` | `judge_stored`, on path and frontier nodes at level 2; a stale one above leads the path down to it | sure as read |
+| `STALE_NODE` | `judge_stored`, on path and frontier nodes at level 2; a stale one above leads the path down to it; the path check, on each level 2 node of the tree the edit's record holds as stale | sure as read |
+| `STALE_ABOVE` | the path check, on each node above level 2 of the tree the edit's record holds as stale | sure as read; the judging along it tells what is wrong under it |
 | `FAILED_CHECK` | `_checked`, when `check_new_nodes` fails | never |
 | `PARENT_LINK`, `LISTED_TWICE`, `PLACEMENT` | the path check, on path and frontier nodes, `LISTED_TWICE` on a child one of them lists, and `judge_stored`, likewise; `LISTED_TWICE` also `_moved_children` | sure as read; the one `_moved_children` raises fails the retry |
 | `GROUP_APART` | the path check, on path and frontier parents, and `judge_stored`, likewise; a parent sharing a child with another by its own whole list, `own_groups` | when sure: once `_apart` proves its groups apart |

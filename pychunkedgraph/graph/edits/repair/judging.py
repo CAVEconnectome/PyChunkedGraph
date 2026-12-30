@@ -252,6 +252,7 @@ _SURE_AS_READ = {
     Damage.LISTED_TWICE,
     Damage.PLACEMENT,
     Damage.STALE_NODE,
+    Damage.STALE_ABOVE,
     Damage.KEPT_SIBLING,
     Damage.NO_SUPERVOXEL_EDGE,
     Damage.PARTNER_APART,
