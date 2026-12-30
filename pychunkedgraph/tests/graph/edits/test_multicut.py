@@ -4,14 +4,14 @@ from datetime import timedelta
 import numpy as np
 import pytest
 
-from ...helpers import SV, build_graph, spy
+from ...helpers import SV, build_graph, split_no_supervoxel, spy
 from ....graph import operation
 from ....graph.edges import EDGE_TYPES, Edges
 from ....graph.edits import locks
 from ....graph.edits.cutting import Cut, SvSplitRequired, run_multicut
 from ....graph.edits.dry_run import dry_run_scope
 from ....graph.edits.sv_split import profile
-from ....graph.exceptions import NoCut
+from ....graph.exceptions import NoCut, PreconditionError
 from ..test_edges_utils import _chunk_files
 
 
@@ -152,11 +152,42 @@ class TestTheRegionReadAhead:
         assert done == (["region", "lock"] if ahead else ["lock", "region"])
 
     @pytest.mark.timeout(60)
+    def test_the_same_split_made_while_it_waited_is_told_to_be_made(
+        self, graph, monkeypatch
+    ):
+        """Its points were on one object when it looked, before it asked for the lock."""
+        cg, a, b, _ = graph
+        first, left = copy.copy(cg), [(a, b)]
+
+        def made(*_, **__):
+            while left:
+                self._parted(first, *left.pop())
+
+        spy(monkeypatch, locks.RootLock, "__enter__", made)
+        with pytest.raises(PreconditionError, match="already on separate objects"):
+            self._parted(cg, a, b)
+        assert not left and cg.get_root(a) != cg.get_root(b)
+
+    @pytest.mark.timeout(60)
     def test_a_cut_of_no_edge_is_none(self, graph, monkeypatch):
         cg, a, b, _ = graph
         nothing = Cut(np.zeros((0, 2), dtype=np.uint64))
         monkeypatch.setattr(operation, "run_multicut", lambda *_, **__: nothing)
-        with pytest.raises(NoCut, match="could not find any edges"):
+        with pytest.raises(NoCut, match="Nothing to cut"):
+            self._parted(cg, a, b)
+        empty = Edges([], []), np.zeros(0, dtype=np.uint64)
+        monkeypatch.setattr(operation, "local_graph", lambda *_: empty)
+        with pytest.raises(PreconditionError, match="Nothing to cut"):
+            self._parted(cg, a, b)
+        assert cg.get_root(a) == cg.get_root(b)
+
+    @pytest.mark.timeout(60)
+    def test_points_a_split_leaves_joined_are_refused(self, graph, monkeypatch):
+        cg, a, b, _ = graph
+        needed = SvSplitRequired({})
+        monkeypatch.setattr(operation, "run_multicut", lambda *_, **__: needed)
+        split_no_supervoxel(monkeypatch)
+        with pytest.raises(PreconditionError, match="Still connected after the split"):
             self._parted(cg, a, b)
         assert cg.get_root(a) == cg.get_root(b)
 
@@ -181,6 +212,28 @@ class TestTheRegionReadAhead:
         removed = self._parted(cg, a, b)
         assert len(removed) == 2
         assert frozenset((int(a), int(b))) in removed
+
+
+@pytest.mark.timeout(60)
+def test_an_object_that_joins_only_far_from_the_points_is_refused_for_that(gen_graph):
+    """
+    a1 ━ a and b ━ b1 lie in the box, and `a` and `b` join by `c` and `d`, a chunk below it.
+    """
+    chunks = {"a": SV(), "a1": SV(seg=1), "b": SV(x=1), "b1": SV(x=1, seg=1)}
+    cg, sv = build_graph(
+        gen_graph,
+        n_layers=3,
+        supervoxels={**chunks, "c": SV(y=1), "d": SV(x=1, y=1)},
+        edges=[("a", "a1", 0.5), ("b", "b1", 0.5)]
+        + [("a", "c", 0.5), ("c", "d", 0.5), ("d", "b", 0.5)],
+    )
+    size, root = np.array(cg.meta.graph_config.CHUNK_SIZE), cg.get_root(sv["a"])
+    cg.meta.custom_data["split_bounding_offset"] = (1, 1, 1)
+    asked = {"source_ids": [sv["a"]], "sink_ids": [sv["b"]]}
+    points = [[[1, 1, 1]], [[int(size[0]) + 2, 1, 1]]]
+    with pytest.raises(NoCut, match="not connected in this region"):
+        cg.remove_edges("user", **asked, source_coords=points[0], sink_coords=points[1])
+    assert cg.get_root(sv["a"]) == cg.get_root(sv["b"]) == root
 
 
 @pytest.mark.timeout(60)

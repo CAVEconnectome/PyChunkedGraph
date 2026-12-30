@@ -15,9 +15,7 @@ from flask import current_app, g, jsonify, make_response, request
 from messagingclient import MessagingClient
 from pytz import UTC
 
-from pychunkedgraph import __version__, get_logger
-
-logger = get_logger(__name__)
+from pychunkedgraph import __version__
 from pychunkedgraph.app import app_utils
 from pychunkedgraph.meshing.mesh_meta import MeshMeta
 from pychunkedgraph.graph import attributes, segmenthistory, ChunkedGraph
@@ -471,7 +469,6 @@ def handle_split(table_id):
     # One read cache from the lookup's root check through the edit, on this copy alone.
     with request_scope(cg):
         sources, sinks, source_coords, sink_coords = _get_sources_and_sinks(cg, data)
-        logger.note(f"split inputs: sources={sources}, sinks={sinks}")
         try:
             ret = cg.remove_edges(
                 user_id=user_id,

@@ -356,7 +356,7 @@ def test_an_edit_is_one_line_of_the_log(server, gen_graph, monkeypatch):
 def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch):
     """
     Refused for what it asks, or for a lock another holds: its table, what was asked, why in
-    one sentence, who asked, and the ID of its log row, or its points where it has none; no
+    one sentence, who asked, and the ID of its log row where it has one; no points and no
     trace. Any other failure: one JSON record, with its trace. The answers tell all of it.
     """
     cg, svs = _two_objects(gen_graph)
@@ -365,7 +365,7 @@ def test_a_failed_request_is_one_line_of_the_log(server, gen_graph, monkeypatch)
     status, told, line = _asked(server, "?chebyshev_distance=0", apart)
     assert status == 400 and told.startswith("[400]: Chebyshev distance")
     why = "Chebyshev distance between merge points exceeded allowed maximum (3 chunks)"
-    assert _refused(line) == f"test merge: {why} | user 7 | {json.dumps(apart)}"
+    assert _refused(line) == f"test merge: {why} | user 7"
 
     status, _, line = _asked(server, "", [])
     record = json.loads(line)
@@ -420,35 +420,13 @@ def test_a_refusal_is_told_by_one_sentence(server, message, said):
         assert _refused(line) == f"{asked}: {said} | user 7"
 
 
-@pytest.mark.parametrize(
-    "asked, whole",
-    [
-        *(("split_preview", True), ("graph/split", True), ("graph/merge", True)),
-        *(("merge_admin", True), ("node/leaves_many", False)),
-    ],
-)
-def test_the_points_of_an_edit_with_no_log_row_are_told_whole(server, asked, whole):
-    app, printed = server
-
-    def refuse(table_id):
-        raise exceptions.BadRequest("Not so.")
-
-    path = f"/other/<table_id>/{asked}"
-    app.add_url_rule(path, "refuse", refuse, methods=["POST"])
-    points = json.dumps({"sources": [[1, 2.5, 3, 4]] * 90, "sinks": [[5, 6, 7, 8]]})
-    app.test_client().post(f"/other/t/{asked}", data=points)
-    told = points if whole else points[:300]
-    (line,) = printed.getvalue().splitlines()
-    assert _refused(line) == f"t {asked}: Not so | user 7 | {told}"
-
-
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("route", ["split", "split_preview"])
 @pytest.mark.parametrize(
     "affinity, said",
     [
-        (np.inf, "Local graph somehow only contains cross chunk edges"),
-        (0.5, "Mincut failed. Try with a different set of points."),
+        (np.inf, "Nothing to cut in this region."),
+        (0.5, "The points are not connected in this region, nothing to cut."),
     ],
 )
 def test_a_split_whose_points_give_no_cut_is_one_line_of_the_log(
@@ -462,11 +440,11 @@ def test_a_split_whose_points_give_no_cut_is_one_line_of_the_log(
     )
     _handled(monkeypatch, cg, np.array([sv["a"], sv["b"]], dtype=np.uint64))
     monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
-    if "Mincut" in said:
+    if "points" in said:
         empty = ([], False) if route == "split_preview" else []
         cut = cutting.LocalMincutGraph
         monkeypatch.setattr(cut, "compute_mincut", lambda self: empty)
-        said = "Mincut could not find any edges" if route == "split_preview" else said
+        said = "Nothing to cut in this region." if route == "split_preview" else said
     root, size = int(cg.get_root(sv["a"])), cg.meta.graph_config.CHUNK_SIZE
     ends = [[root, 0, 0, 0]], [[root, 2 * size[0], 0, 0]]
     asked = json.dumps(dict(zip(("sources", "sinks"), ends)))
@@ -476,17 +454,41 @@ def test_a_split_whose_points_give_no_cut_is_one_line_of_the_log(
     assert answer.status_code == 500, answer.get_json()
     assert "traceback" not in answer.get_json()
     assert answer.get_json()["message"].startswith(f"[500]: {said}")
-    logged = printed.getvalue()
-    (line,) = [one for one in logged.splitlines() if "split inputs" not in one]
+    (line,) = printed.getvalue().splitlines()
     named = (
         "test split_preview"
         if "preview" in route
         else f"test {last_operation(cg)} split"
     )
     assert _refused(line).startswith(f"{named}: {said.partition('.')[0]}")
-    assert _refused(line).endswith(
-        f" | user 7 | {asked}" if "preview" in route else " | user 7"
-    )
+    assert _refused(line).endswith(" | user 7") and asked not in line
+
+
+@pytest.mark.timeout(60)
+def test_a_split_sent_twice_is_told_that_it_is_made(server, gen_graph, monkeypatch):
+    """Clicked in 3D, the second copy names the object that the first one split."""
+    app, printed = server
+    where = {"a": SV(), "b": SV(seg=1), "c": SV(seg=2), "d": SV(seg=3)}
+    edges = [("a", "b", 0.9), ("b", "c", 0.1), ("c", "d", 0.9)]
+    cg, sv = build_graph(gen_graph, n_layers=4, supervoxels=where, edges=edges)
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    monkeypatch.setattr(app_utils, "get_edit_cg", lambda table_id: copy.copy(cg))
+    monkeypatch.setattr(common, "publish_edit", lambda *_, **__: None)
+    ends = np.array([sv["a"], sv["d"]], dtype=np.uint64)
+    red, blue = _clicks(monkeypatch, app, cg, ends)
+    asked = json.dumps({"sources": [red], "sinks": [blue]})
+    post = lambda route: app.test_client().post(f"/table/test/{route}", data=asked)
+    assert red[0] == blue[0] and post("split").status_code == 200
+    roots = cg.get_roots(ends).tolist()
+    assert len({red[0], *roots}) == 3
+    said = "The red and blue points are already on separate objects"
+    for route in ("split", "split_preview"):
+        printed.seek(0)
+        printed.truncate()
+        assert post(route).get_json()["message"] == f"[400]: {said}."
+        (line,) = printed.getvalue().splitlines()
+        assert _refused(line) == f"test {route}: {said} | user 7"
+    assert cg.get_roots(ends).tolist() == roots
 
 
 def test_a_record_is_printed_once(server):

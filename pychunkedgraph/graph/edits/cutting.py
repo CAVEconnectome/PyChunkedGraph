@@ -162,7 +162,7 @@ class LocalMincutGraph:
         time_start = time.time()
 
         if len(mapped_edges) == 0:
-            raise NoCut(f"Local graph somehow only contains cross chunk edges")
+            raise NoCut("Nothing to cut in this region.")
 
         if len(cross_chunk_edge_mapping) > 0:
             unique_src, counts = unique(
@@ -185,10 +185,7 @@ class LocalMincutGraph:
         # (both sides mapped to the same representative → need SV split)
         overlap = intersect1d(self.sources, self.sinks)
         if len(overlap) > 0:
-            msg = (
-                "Source and sink supervoxels share a cross-chunk edge representative. "
-                "A supervoxel split is required."
-            )
+            msg = "A red and a blue point are on the same supervoxel."
             if self.sv_split_supported:
                 raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
             raise PreconditionError(msg)
@@ -301,10 +298,8 @@ class LocalMincutGraph:
                 self.source_graph_ids_raw,
             )
         except AssertionError:
-            msg = (
-                "Paths between source or sink points irreparably overlap other labels from other side. "
-                "Check that labels are correct and consider spreading points out farther."
-            )
+            self._check_each_side_is_joined()
+            msg = "Points of one color are only connected through the other color."
             if self.sv_split_supported:
                 raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
             raise PreconditionError(msg)
@@ -327,8 +322,7 @@ class LocalMincutGraph:
                     )
                 except AssertionError:
                     raise PreconditionError(
-                        "Paths between source point pairs and sink point pairs overlapped irreparably. "
-                        "Consider doing cut in multiple parts."
+                        "Red and blue paths overlap, split in several steps."
                     )
 
         self.source_path_vertices = flatgraph.flatten_edge_list(paths_e_s_no)
@@ -338,6 +332,16 @@ class LocalMincutGraph:
             self.weighted_graph_raw, self.capacities_raw, paths_e_s_no + paths_e_y_no
         )
         return adj_capacity
+
+    def _check_each_side_is_joined(self):
+        """Raise where one side's points are on parts of the object that no edge here joins:
+        no cut can keep them together, whatever supervoxel is split."""
+        parts = flatgraph.connected_components(self.weighted_graph_raw)
+        for points in (self.source_graph_ids_raw, self.sink_graph_ids_raw):
+            if sum(isin(points, part).any() for part in parts) > 1:
+                raise PreconditionError(
+                    "Points of the same color are not connected in this region."
+                )
 
     def rerun_paths_without_overlap(
         self,
@@ -573,19 +577,10 @@ class LocalMincutGraph:
         # Test that there is only one connected component left
         ccs = flatgraph.connected_components(pruned_graph)
         if len(ccs) > 1:
-            if self.logger is not None:
-                self.logger.warning(
-                    "Not all sinks and sources are within the same (local)"
-                    "connected component"
-                )
-            raise PreconditionError(
-                "Not all sinks and sources are within the same (local)"
-                "connected component"
-            )
+            raise PreconditionError("Some points are not connected in this region.")
         elif len(ccs) == 0:
             raise PreconditionError(
-                "Sinks and sources are not connected through the local graph. "
-                "Please try a different set of vertices to perform the mincut."
+                "The points are not connected in this region, nothing to cut."
             )
 
     def _gt_mincut_sanity_check(self, partition):
@@ -658,21 +653,16 @@ class LocalMincutGraph:
                 # but return a flag to return a message to the user
                 illegal_split = True
             else:
-                msg = (
-                    "Failed to find a cut that separated the sources from the sinks. "
-                    "Please try another cut that partitions the sets cleanly if possible. "
-                    "If there is a clear path between all the supervoxels in each set, "
-                    "that helps the mincut algorithm."
-                )
+                msg = "No cut separates the red points from the blue ones."
                 if self.sv_split_supported:
                     raise SupervoxelSplitRequiredError(msg, self.sv_remapping)
                 raise PreconditionError(msg)
-        except IsolatingCutException as e:
+        except IsolatingCutException:
             if self.split_preview:
                 illegal_split = True
             else:
                 raise PreconditionError(
-                    f"Split cut off only the labeled points on the {e} side. Please additional points to other parts of the merge error on that side."
+                    "Only the points of one color would come off, add more points."
                 )
 
         dt = time.time() - time_start
@@ -740,7 +730,8 @@ def run_multicut(
         return PreviewCut(supervoxel_ccs, illegal_split)
 
     if len(mincut_output) == 0:
-        raise NoCut(f"Mincut failed. Try with a different set of points.")
+        # A cut of no edge: none here leads from the one side to the other.
+        raise NoCut("The points are not connected in this region, nothing to cut.")
     return Cut(mincut_output)
 
 
@@ -783,11 +774,7 @@ def run_split_preview(
 ):
     sink_and_source_ids = np.concatenate([source_ids, sink_ids])
     roots = cg.get_roots(sink_and_source_ids, assert_roots=True)
-    root_ids = set(
-        assert_same_root(
-            sink_and_source_ids, roots, source="run_split_preview"
-        ).tolist()
-    )
+    root_ids = set(assert_same_root(*np.split(roots, [len(source_ids)])).tolist())
 
     bbox = get_bounding_box(source_coords, sink_coords, bb_offset)
     edges, _ = local_graph(cg, root_ids.pop(), bbox)
@@ -802,12 +789,9 @@ def run_split_preview(
     )
     if isinstance(result, SvSplitRequired):
         # Preview callers can't perform an SV split; surface as a precondition.
-        raise PreconditionError(
-            "Supervoxel split required to cut these source/sink points; "
-            "preview is not available until an edit is applied."
-        )
+        raise PreconditionError("No preview for this cut, submit the split to try it.")
 
     assert isinstance(result, PreviewCut), f"unexpected preview result type: {result!r}"
     if len(result.supervoxel_ccs) == 0:
-        raise NoCut("Mincut could not find any edges to remove.")
+        raise NoCut("Nothing to cut in this region.")
     return result.supervoxel_ccs, result.illegal_split

@@ -62,11 +62,13 @@ Where a red path and a blue one pass through the same supervoxel, only one of th
 | what | what comes of it |
 |---|---|
 | a red and a blue point lie in one supervoxel | there is nothing between them to cut. Where the graph allows it, [the supervoxel is cut in two](sv_split/README.md) and the cut looked for once more; elsewhere the split is refused |
+| no red point is on an object with a blue one, as when a split is sent twice | it is refused, saying that they are on separate objects already |
 | the object is still one after the split | edges outside the box hold both sides together, which is as intended; another split where they meet parts it |
 | the points of one colour can only be joined past a point of the other | the split is refused: one of the points may have the wrong colour, or they stand too close |
+| the points of one colour are on pieces of the object that do not join in the box | it is refused: split off one piece at a time |
 | the paths of the two colours cannot do without the same supervoxel | it is refused, with the advice to split in several steps |
-| only the points themselves would come off, though more hangs on them | it is refused, with the advice to put more points on that side |
-| the box holds no way from red to blue | it is refused: there is nothing to cut |
+| only the points themselves would come off, though more hangs on them | it is refused, with the advice to add more points |
+| the box holds no way from red to blue | it is refused: there is nothing to cut, and the points belong closer to where the two parts join |
 | a person asks for a preview | the cut is looked for in the same way and its parts are shown; nothing is locked or written |
 
 ### What always holds
