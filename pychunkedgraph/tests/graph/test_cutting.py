@@ -191,7 +191,9 @@ class TestIsolatingCut:
     _ASKED = dict(edges=_line(0.01, 0.9, 0.9), sources=[1], sinks=[4])
 
     def test_it_is_refused_unless_allowed(self):
-        with pytest.raises(PreconditionError, match="Only the points of one color"):
+        with pytest.raises(
+            PreconditionError, match="Only the supervoxels at and between"
+        ):
             _cut(**self._ASKED, disallow_isolating_cut=True)
         assert _cut(**self._ASKED) == {(1, 2)}
 
@@ -258,13 +260,13 @@ class TestRunMulticut:
                 [1, 3],
                 2,
                 PreconditionError,
-                "Points of the same color are not connected",
+                "Points of the same group are not connected",
             ),
             (
                 1,
                 [2, 5],
                 PreconditionError,
-                "Points of the same color are not connected",
+                "Points of the same group are not connected",
             ),
         ],
     )
@@ -277,7 +279,7 @@ class TestRunMulticut:
             self._run(edges, sources, sinks, sv_split_supported=splittable)
 
     def test_points_only_another_sides_point_joins_are_refused_as_such(self):
-        with pytest.raises(PreconditionError, match="connected through the other"):
+        with pytest.raises(PreconditionError, match="One group lies between"):
             self._run(_line(0.5, 0.5), [1, 3], 2)
 
     def test_a_split_supervoxel_is_asked_for(self):
@@ -297,10 +299,10 @@ class TestRunMulticut:
             ([2, 1, 2], "must be on the same object"),
         ],
     )
-    def test_points_of_several_objects_are_refused_by_whether_red_and_blue_share_one(
+    def test_points_of_several_objects_are_refused_by_whether_both_sides_share_one(
         self, roots, said
     ):
-        """Two red points and a blue one, on these."""
+        """Two sources and a sink, on these."""
         cg = SimpleNamespace(get_roots=lambda *_, **__: np.uint64(roots))
         points = [[0, 0, 0], [1, 1, 1]], [[9, 9, 9]]
         with pytest.raises(PreconditionError, match=said):

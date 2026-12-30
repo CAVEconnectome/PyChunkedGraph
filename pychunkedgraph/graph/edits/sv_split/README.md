@@ -13,20 +13,20 @@
 | voxel | one point of the image volume |
 | supervoxel | the smallest piece the graph knows; all its voxels carry its ID in the segmentation |
 | piece | the part of a supervoxel inside one chunk; a supervoxel that crosses chunk borders has one in each |
-| colour | the two sides of a split: the person puts points of one colour on what should stay together |
+| group | the points of one side of a split: the person puts each of the two on what should stay together |
 
 ### What happens in such a split
-1. The split looks for its cut, and finds that points of both colours lie in pieces of one supervoxel.
+1. The split looks for its cut, and finds that points of both groups lie in pieces of one supervoxel.
 2. It locks the chunks around them, so nobody else changes the segmentation there.
-3. It reads the voxels in a box around the points, and shares them between the two colours.
-4. In each chunk where both colours have voxels, each side gets a new ID. A chunk with one side only keeps its old one, and nothing is written there.
+3. It reads the voxels in a box around the points, and shares them between the two groups.
+4. In each chunk where both groups have voxels, each side gets a new ID. A chunk with one side only keeps its old one, and nothing is written there.
 5. The edges of the old supervoxel go to its new parts, and weak edges are laid between the parts themselves.
 6. The new IDs are written into the segmentation, and the edges into the graph's table.
 7. The split looks for its cut once more. Now it runs through the weak edges, and the split ends as any other does.
 8. Afterwards a worker brings the coarser copies of the segmentation up to date, those a viewer shows when zoomed out, and another makes the meshes.
 
 ### Where does the cut run
-Through the thinnest place between the two colours:
+Through the thinnest place between the two groups:
 
 ```
         before                               after
@@ -34,10 +34,10 @@ Through the thinnest place between the two colours:
    ●●●●●●          ●●●●●●             ▒▒▒▒▒▒          ▓▓▓▓▓▓
   ●●●●●●●●●●●●●●●●●●●●●●●●           ▒▒▒▒▒▒▒▒▒▒▒▒ ▓▓▓▓▓▓▓▓▓▓▓▓
    ●●●●●●          ●●●●●●             ▒▒▒▒▒▒          ▓▓▓▓▓▓
-     red             blue
+ one group       the other
 ```
 
-- Each voxel goes to the colour whose points it reaches first, walking inside the supervoxel. To walk through a thin place is slow, through a thick one quick, so the two sides meet where it is thinnest.
+- Each voxel goes to the group whose points it reaches first, walking inside the supervoxel. To walk through a thin place is slow, through a thick one quick, so the two sides meet where it is thinnest.
 - The voxels of an image are often longer in one direction than in the others, and distances are counted in real size.
 - A bit of one side that is cut off from its points goes to the side it lies in. When that does not settle it, it becomes a part of its own, and the second search for a cut puts it where it hangs together best.
 
@@ -56,7 +56,7 @@ Through the thinnest place between the two colours:
 |---|---|
 | the points lie in two objects | the split is refused: there is nothing to part |
 | the cut would have to run through a neighbouring piece that is not cut | it is refused, and nothing was written; points on that piece, or away from it, help |
-| the two sides still hang together after the supervoxel was cut | it is refused, with the advice to place the colours further apart; the supervoxel stays cut |
+| the two sides still hang together after the supervoxel was cut | it is refused, with the advice to place the points further apart; the supervoxel stays cut |
 | no seed can be placed inside the supervoxel | it is refused, and nothing was written |
 | the server stops while it writes the segmentation | the chunks stay locked, and no edit there goes through until somebody looks into it |
 | the server stops later, while it writes the split itself | the object stays locked, and no later edit finishes it, as other edits are: a second run would cut the supervoxel again |
