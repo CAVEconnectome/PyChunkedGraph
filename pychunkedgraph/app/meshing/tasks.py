@@ -5,12 +5,12 @@ import numpy as np
 
 def remeshing(table_id, lvl2_nodes):
     # nested: pulls meshing/cloudvolume, only needed at call time
-    from pychunkedgraph.meshing import meshgen
+    from pychunkedgraph.meshing import remesh
 
     lvl2_nodes = np.array(lvl2_nodes, dtype=np.uint64)
     cg = app_utils.get_cg(table_id, skip_cache=True)
     mm = MeshMeta(cg)
-    meshgen.remeshing(
+    remesh.remeshing(
         cg,
         lvl2_nodes,
         stop_layer=mm.max_layer,

@@ -15,7 +15,7 @@ from .test_repair import applied, dumps  # pylint: disable=unused-import
 from ...graph import attributes
 from ...graph.cache import new_nodes
 from ...graph.edits import edits
-from ...meshing import meshgen
+from ...meshing import remesh
 
 _TOP = 3
 
@@ -34,20 +34,24 @@ def made(monkeypatch) -> list[set[int]]:
 
 
 @pytest.fixture
-def worker(monkeypatch) -> SimpleNamespace:
-    """The mesh worker's remesh of an edit, its two mesh steps noted in place of done:
-    `meshed(cg, level2, top)` is each node it would mesh up to layer `top`."""
+def worker(monkeypatch, tmp_path) -> SimpleNamespace:
+    """The mesh worker's remesh of an edit, the nodes it comes to noted and none meshed:
+    `meshed(cg, level2, top)` are those up to layer `top`."""
     nodes = set()
 
-    def noted(*_, node_id_subset, **__):
-        nodes.update(map(int, node_id_subset))
+    def read(_, asked) -> dict[np.uint64, remesh._Made]:
+        nodes.update(map(int, asked))
+        return {}
 
-    monkeypatch.setattr(meshgen, "chunk_initial_mesh_task", noted)
-    monkeypatch.setattr(meshgen, "chunk_stitch_remeshing_task", noted)
+    monkeypatch.setattr(remesh, "_read", read)
+    monkeypatch.setattr(remesh, "_by_edits", lambda *_: {})
+    nothing = SimpleNamespace(edited=lambda _: {})
+    monkeypatch.setattr(remesh, "NodeMeshReader", lambda _: nothing)
+    monkeypatch.setattr(remesh, "_stitch", lambda *_: {})
 
     def meshed(cg, level2, top=_TOP) -> set[int]:
         nodes.clear()
-        meshgen.remeshing(cg, level2, "unsharded", stop_layer=top)
+        remesh.remeshing(cg, level2, tmp_path.as_uri(), stop_layer=top)
         return set(nodes)
 
     return SimpleNamespace(meshed=meshed)

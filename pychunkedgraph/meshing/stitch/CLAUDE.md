@@ -6,13 +6,14 @@
 - `README.md` beside it tells people how a box is stitched and why so; this file holds what a change here needs, and `NOTES.md` known issues and a large chunk to test on. A change to the scheduler, the profiler's use or the path the bytes take is made in all that name it.
 
 ### What lives here
-- A parallel rewrite of `meshgen.chunk_initial_sharded_stitching_task`, layer 3 and above. Its output is mesh-equivalent to the single-process shard, by crc32c or by each label's decoded mesh. Correctness is the hard constraint.
-- Both drivers call it: `meshing_sqs.MeshTask` and `pipeline.meshing.worker`. The old function is kept, deprecated, and no longer called.
+- The stitching of one chunk of the first meshing, layer 3 and above, in many processes. Its output is mesh-equivalent to the shard one process makes, by crc32c or by each label's decoded mesh. Correctness is the hard constraint.
+- Both drivers call it: `meshing_sqs.MeshTask` and `pipeline.meshing.worker`.
+- The remesh of an edit, `../remesh.py`, stitches each of its nodes by `worker.stitch_one` too, in its own process.
 
 | file | role |
 |---|---|
 | `task.py` | the parent process: scan of the whole chunk, LPT batches, fork pool, collect, synthesize, upload. Public: `chunk_initial_sharded_stitching_task_mp` |
-| `worker.py` | the work of one process: rebuilds its own `cg` and `cv`, resolves descendants, fetches fragments by byte range, stitches |
+| `worker.py` | the work of one process: rebuilds its own `cg` and `cv`, resolves descendants, fetches fragments by byte range, stitches; `stitch_one` makes one node's mesh of the bytes of its pieces |
 | `utils.py` | geometry, transform and merge helpers without a `cg`, `MipInfo`, `derive_batch_size`, `sample_debug` |
 | `profile.py` | a harness for a notebook: a run, its comparison with production, and a report. It never writes to production |
 | `_forkdiag.py` | a one-off diagnostic of fork safety |

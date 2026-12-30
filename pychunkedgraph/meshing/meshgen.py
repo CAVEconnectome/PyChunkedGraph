@@ -1,9 +1,8 @@
 # pylint: disable=invalid-name, missing-docstring, too-many-lines, wrong-import-order, import-outside-toplevel, no-member, c-extension-no-member
 
-from typing import Sequence
+from typing import List, Optional
 import os
 import numpy as np
-import time
 import collections
 from functools import lru_cache
 import datetime
@@ -18,12 +17,9 @@ import DracoPy
 import zmesh
 import fastremap
 
-from pychunkedgraph.fork.guard import refuse_on_fork
 from pychunkedgraph.graph.chunkedgraph import ChunkedGraph  # noqa
 from pychunkedgraph.graph import attributes  # noqa
 from pychunkedgraph.meshing import meshgen_utils  # noqa
-from pychunkedgraph.meshing.manifest.cache import ManifestCache
-from pychunkedgraph.meshing.manifest.utils import NodeMeshReader
 
 UTC = pytz.UTC
 
@@ -114,73 +110,6 @@ def get_remapped_segmentation(
     fastremap.remap(seg, sv_remapping, preserve_missing_labels=True, in_place=True)
 
     return remap_seg_using_unsafe_dict(seg, unsafe_dict)
-
-
-def get_remapped_seg_for_lvl2_nodes(
-    cg,
-    chunk_id: np.uint64,
-    lvl2_nodes: Sequence[np.uint64],
-    mip: int = 2,
-    overlap_vx: int = 1,
-    time_stamp=None,
-    n_threads: int = 1,
-):
-    """Downloads + remaps ws segmentation + resolve unclear cases,
-    filter out all but specified lvl2_nodes
-
-    :param cg: chunkedgraph object
-    :param chunk_id: np.uint64
-    :param mip: int
-    :param overlap_vx: int
-    :param time_stamp:
-    :return: remapped segmentation
-    """
-    seg = meshgen_utils.get_ws_seg_for_chunk(cg, chunk_id, mip, overlap_vx)
-    sv_of_lvl2_nodes = cg.get_children(lvl2_nodes)
-
-    # Check which of the lvl2_nodes meet the chunk boundary
-    node_ids_on_the_border = []
-    remapping = {}
-    for node, sv_list in sv_of_lvl2_nodes.items():
-        node_on_the_border = False
-        for sv_id in sv_list:
-            remapping[sv_id] = node
-            # If a node_id is on the chunk_boundary, we must check
-            # the overlap region to see if the meshes' end will be open or closed
-            if (not node_on_the_border) and (
-                np.isin(sv_id, seg[-2, :, :])
-                or np.isin(sv_id, seg[:, -2, :])
-                or np.isin(sv_id, seg[:, :, -2])
-            ):
-                node_on_the_border = True
-                node_ids_on_the_border.append(node)
-
-    node_ids_on_the_border = np.array(node_ids_on_the_border)
-    if len(node_ids_on_the_border) > 0:
-        overlap_region = np.concatenate(
-            (seg[:, :, -1], seg[:, -1, :], seg[-1, :, :]), axis=None
-        )
-        overlap_sv_ids = np.unique(overlap_region)
-        if overlap_sv_ids[0] == 0:
-            overlap_sv_ids = overlap_sv_ids[1:]
-        # Get the remappings for the supervoxels in the overlap region
-        sv_remapping, unsafe_dict = get_lx_overlapping_remappings_for_nodes_and_svs(
-            cg, chunk_id, node_ids_on_the_border, overlap_sv_ids, time_stamp, n_threads
-        )
-        sv_remapping.update(remapping)
-        fastremap.mask_except(seg, list(sv_remapping.keys()), in_place=True)
-        fastremap.remap(seg, sv_remapping, preserve_missing_labels=True, in_place=True)
-        # For some supervoxel, they could map to multiple l2 nodes in the chunk,
-        # so we must perform a connected component analysis
-        # to see which l2 node they are adjacent to
-        return remap_seg_using_unsafe_dict(seg, unsafe_dict)
-    else:
-        # If no nodes in our subset meet the chunk boundary
-        # we can simply retrieve the sv of the nodes in the subset
-        fastremap.mask_except(seg, list(remapping.keys()), in_place=True)
-        fastremap.remap(seg, remapping, preserve_missing_labels=True, in_place=True)
-
-    return seg
 
 
 @lru_cache(maxsize=None)
@@ -421,143 +350,6 @@ def get_lx_overlapping_remappings(cg, chunk_id, time_stamp=None, n_threads=1):
     return sv_remapping, unsafe_dict
 
 
-def get_root_remapping_for_nodes_and_svs(
-    cg, chunk_id, node_ids, sv_ids, stop_layer, time_stamp, n_threads=1
-):
-    """Retrieves root to node id mapping for specified node ids and supervoxel ids
-
-    :param cg: chunkedgraph object
-    :param chunk_id: np.uint64
-    :param node_ids: [np.uint64]
-    :param stop_layer: int
-    :param time_stamp: datetime object
-    :return: multiples
-    """
-
-    def _get_root_ids(args):
-        start_id, end_id = args
-
-        root_ids[start_id:end_id] = cg.get_roots(
-            combined_ids[start_id:end_id],
-            stop_layer=stop_layer,
-            time_stamp=time_stamp,
-            fail_to_zero=True,
-        )
-
-    rr = cg.range_read_chunk(
-        chunk_id=chunk_id, properties=attributes.Hierarchy.Child, time_stamp=time_stamp
-    )
-    chunk_sv_ids = np.unique(np.concatenate([id[0].value for id in rr.values()]))
-    chunk_l2_ids = np.unique(cg.get_parents(chunk_sv_ids, time_stamp=time_stamp))
-    combined_ids = np.concatenate((node_ids, sv_ids, chunk_l2_ids))
-
-    root_ids = np.zeros(len(combined_ids), dtype=np.uint64)
-    n_jobs = np.min([n_threads, len(combined_ids)])
-    multi_args = []
-    start_ids = np.linspace(0, len(combined_ids), n_jobs + 1).astype(int)
-    for i_block in range(n_jobs):
-        multi_args.append([start_ids[i_block], start_ids[i_block + 1]])
-
-    if n_jobs > 0:
-        if n_threads == 1:
-            for args in multi_args:
-                _get_root_ids(args)
-        else:
-            with ThreadPoolExecutor(max_workers=n_threads) as executor:
-                list(executor.map(_get_root_ids, multi_args))
-
-    sv_ids_index = len(node_ids)
-    chunk_ids_index = len(node_ids) + len(sv_ids)
-
-    return (
-        root_ids[0:sv_ids_index],
-        root_ids[sv_ids_index:chunk_ids_index],
-        root_ids[chunk_ids_index:],
-    )
-
-
-def get_lx_overlapping_remappings_for_nodes_and_svs(
-    cg,
-    chunk_id: np.uint64,
-    node_ids: Sequence[np.uint64],
-    sv_ids: Sequence[np.uint64],
-    time_stamp=None,
-    n_threads: int = 1,
-):
-    """Retrieves sv id to layer mapping for chunk with overlap in positive
-        direction (one chunk)
-
-    :param cg: chunkedgraph object
-    :param chunk_id: np.uint64
-    :param node_ids: list of np.uint64
-    :param sv_ids: list of np.uint64
-    :param time_stamp: datetime object
-    :param n_threads: int
-    :return: multiples
-    """
-    if time_stamp is None:
-        time_stamp = datetime.datetime.now(datetime.timezone.utc)
-    if time_stamp.tzinfo is None:
-        time_stamp = UTC.localize(time_stamp)
-
-    stop_layer, _ = calculate_stop_layer(cg, chunk_id)
-    if PRINT_FOR_DEBUGGING:
-        print(f"Stop layer: {stop_layer}")
-
-    # Find the parent in the lowest common chunk for each node id and sv id. These parent
-    # ids are referred to as root ids even though they are not necessarily the
-    # root id.
-    node_root_ids, sv_root_ids, chunks_root_ids = get_root_remapping_for_nodes_and_svs(
-        cg, chunk_id, node_ids, sv_ids, stop_layer, time_stamp, n_threads
-    )
-
-    u_root_ids, u_idx, c_root_ids = np.unique(
-        chunks_root_ids, return_counts=True, return_index=True
-    )
-
-    # All l2 ids that share no root id with any other l2 id in the chunk are "safe", meaning
-    # that we can easily obtain the complete remapping (including
-    # overlap) for these. All other ones have to be resolved using the
-    # segmentation.
-
-    root_sorted_idx = np.argsort(u_root_ids)
-    node_sorted_index = np.searchsorted(u_root_ids[root_sorted_idx], node_root_ids)
-    node_root_counts = c_root_ids[root_sorted_idx][node_sorted_index]
-    unsafe_root_ids = node_root_ids[np.where(node_root_counts > 1)]
-    safe_node_ids = node_ids[~np.isin(node_root_ids, unsafe_root_ids)]
-
-    node_to_root_dict = dict(zip(node_ids, node_root_ids))
-
-    # Future sv id -> lx mapping
-    sv_ids_to_remap = []
-    node_ids_flat = []
-
-    # Do safe ones first
-    for node_id in safe_node_ids:
-        root_id = node_to_root_dict[node_id]
-        sv_ids_to_add = sv_ids[np.where(sv_root_ids == root_id)]
-        if len(sv_ids_to_add) > 0:
-            sv_ids_to_remap.extend(sv_ids_to_add)
-            node_ids_flat.extend([node_id] * len(sv_ids_to_add))
-
-    # For the unsafe roots, we will map the out of chunk svs to the root id and store the
-    # hierarchical information in a dictionary
-    unsafe_dict = collections.defaultdict(list)
-    for root_id in unsafe_root_ids:
-        sv_ids_to_add = sv_ids[np.where(sv_root_ids == root_id)]
-        if len(sv_ids_to_add) > 0:
-            relevant_node_ids = node_ids[np.where(node_root_ids == root_id)]
-            if len(relevant_node_ids) > 0:
-                unsafe_dict[root_id].extend(relevant_node_ids)
-                sv_ids_to_remap.extend(sv_ids_to_add)
-                node_ids_flat.extend([root_id] * len(sv_ids_to_add))
-
-    # Combine the lists for a (chunk-) global remapping
-    sv_remapping = dict(zip(sv_ids_to_remap, node_ids_flat))
-
-    return sv_remapping, unsafe_dict
-
-
 def get_meshing_necessities_from_graph(cg, chunk_id: np.uint64, mip: int):
     """Given a chunkedgraph, chunk_id, and mip level, return the voxel dimensions of the chunk to be meshed (mesh_block_shape)
     and the chunk origin in the dataset in nm.
@@ -633,41 +425,6 @@ def get_draco_encoding_settings_for_chunk(
     }
 
 
-def get_next_layer_draco_encoding_settings(
-    cg, prev_layer_encoding_settings, next_layer_chunk_id, mip
-):
-    old_draco_bin_size = prev_layer_encoding_settings["quantization_range"] // (
-        2 ** prev_layer_encoding_settings["quantization_bits"] - 1
-    )
-    _, mesh_block_shape, chunk_offset = get_meshing_necessities_from_graph(
-        cg, next_layer_chunk_id, mip
-    )
-    segmentation_resolution = cg.meta.cv.mip_resolution(mip)
-    min_quantization_range = (
-        max(mesh_block_shape * segmentation_resolution) + 2 * old_draco_bin_size
-    )
-    max_draco_bin_size = np.floor(min(segmentation_resolution) / np.sqrt(2))
-    (
-        draco_quantization_bits,
-        draco_quantization_range,
-        draco_bin_size,
-    ) = calculate_quantization_bits_and_range(
-        min_quantization_range, max_draco_bin_size
-    )
-    draco_quantization_origin = (
-        chunk_offset
-        - old_draco_bin_size
-        - ((chunk_offset - old_draco_bin_size) % draco_bin_size)
-    )
-    return {
-        "quantization_bits": draco_quantization_bits,
-        "compression_level": 1,
-        "quantization_range": draco_quantization_range,
-        "quantization_origin": draco_quantization_origin,
-        "create_metadata": True,
-    }
-
-
 def transform_draco_vertices(mesh, encoding_settings):
     vertices = np.reshape(mesh["vertices"], (mesh["num_vertices"] * 3,))
     max_quantized_value = 2 ** encoding_settings["quantization_bits"] - 1
@@ -683,128 +440,6 @@ def transform_draco_vertices(mesh, encoding_settings):
     vertices *= draco_bin_size
     for coord in range(3):
         vertices[coord::3] += encoding_settings["quantization_origin"][coord]
-
-
-def transform_draco_fragment_and_return_encoding_options(
-    cg, fragment, layer, mip, chunk_id
-):
-    fragment_encoding_options = fragment["mesh"]["encoding_options"]
-    if fragment_encoding_options is None:
-        raise ValueError("Draco fragment has no encoding options")
-    cur_encoding_settings = {
-        "quantization_range": fragment_encoding_options.quantization_range,
-        "quantization_bits": fragment_encoding_options.quantization_bits,
-    }
-    node_id = fragment["node_id"]
-    parent_chunk_ids = cg.get_parent_chunk_ids(node_id)
-    fragment_layer = cg.get_chunk_layer(node_id)
-    if fragment_layer >= layer:
-        raise ValueError(
-            f"Node {node_id} somehow has greater or equal layer than chunk {chunk_id}"
-        )
-    assert len(parent_chunk_ids) > layer - fragment_layer
-    for next_layer in range(fragment_layer + 1, layer + 1):
-        next_layer_chunk_id = parent_chunk_ids[next_layer - fragment_layer]
-        next_encoding_settings = get_next_layer_draco_encoding_settings(
-            cg, cur_encoding_settings, next_layer_chunk_id, mip
-        )
-        if next_layer < layer:
-            transform_draco_vertices(fragment["mesh"], next_encoding_settings)
-        cur_encoding_settings = next_encoding_settings
-    return cur_encoding_settings
-
-
-def merge_draco_meshes_across_boundaries(
-    cg, fragments, chunk_id, mip, high_padding, return_zmesh_object=False
-):
-    """
-    Merge a list of draco mesh fragments, removing duplicate vertices that lie
-    on the chunk boundary where the meshes meet.
-    """
-    vertexct = np.zeros(len(fragments) + 1, np.uint32)
-    vertexct[1:] = np.cumsum([x["mesh"]["num_vertices"] for x in fragments])
-    vertices = np.concatenate([x["mesh"]["vertices"] for x in fragments])
-    faces = np.concatenate(
-        [mesh["mesh"]["faces"] + vertexct[i] for i, mesh in enumerate(fragments)]
-    )
-    del fragments
-
-    if vertexct[-1] > 0:
-        chunk_coords = cg.get_chunk_coordinates(chunk_id)
-        coords_bottom_corner_child_chunk = chunk_coords * 2 + 1
-        child_chunk_id = cg.get_chunk_id(
-            None, cg.get_chunk_layer(chunk_id) - 1, *coords_bottom_corner_child_chunk
-        )
-        _, _, child_chunk_offset = get_meshing_necessities_from_graph(
-            cg, child_chunk_id, mip
-        )
-        # Get the draco encoding settings for the
-        # child chunk in the "bottom corner" of the chunk_id chunk
-        draco_encoding_settings_smaller_chunk = get_draco_encoding_settings_for_chunk(
-            cg, child_chunk_id, mip=mip, high_padding=high_padding
-        )
-        draco_bin_size = draco_encoding_settings_smaller_chunk["quantization_range"] / (
-            2 ** draco_encoding_settings_smaller_chunk["quantization_bits"] - 1
-        )
-        # Calculate which draco bin the child chunk's boundaries
-        # were placed into (for each x,y,z of boundary)
-        chunk_boundary_bin_index = np.floor(
-            (
-                child_chunk_offset
-                - draco_encoding_settings_smaller_chunk["quantization_origin"]
-            )
-            / draco_bin_size
-            + np.float32(0.5)
-        )
-        # Now we can determine where the three planes of the quantized chunk boundary are
-        quantized_chunk_boundary = (
-            draco_encoding_settings_smaller_chunk["quantization_origin"]
-            + chunk_boundary_bin_index * draco_bin_size
-        )
-        # Separate the vertices that are on the quantized chunk boundary from those that aren't
-        are_chunk_aligned = (vertices == quantized_chunk_boundary).any(axis=1)
-        vertices = np.hstack((vertices, np.arange(vertexct[-1])[:, np.newaxis]))
-        chunk_aligned = vertices[are_chunk_aligned]
-        not_chunk_aligned = vertices[~are_chunk_aligned]
-        del vertices
-        del are_chunk_aligned
-        faces_remapping = {}
-        # Those that are not simply pass through (simple remap)
-        if len(not_chunk_aligned) > 0:
-            not_chunk_aligned_remap = dict(
-                zip(
-                    not_chunk_aligned[:, 3].astype(np.uint32),
-                    np.arange(len(not_chunk_aligned), dtype=np.uint32),
-                )
-            )
-            faces_remapping.update(not_chunk_aligned_remap)
-        # Those that are on the boundary we remove duplicates
-        if len(chunk_aligned) > 0:
-            unique_chunk_aligned, inverse_to_chunk_aligned = np.unique(
-                chunk_aligned[:, 0:3], return_inverse=True, axis=0
-            )
-            chunk_aligned_remap = dict(
-                zip(
-                    chunk_aligned[:, 3].astype(np.uint32),
-                    np.uint32(len(not_chunk_aligned))
-                    + inverse_to_chunk_aligned.astype(np.uint32),
-                )
-            )
-            faces_remapping.update(chunk_aligned_remap)
-            vertices = np.concatenate((not_chunk_aligned[:, 0:3], unique_chunk_aligned))
-        else:
-            vertices = not_chunk_aligned[:, 0:3]
-        # Remap the faces to their new vertex indices
-        fastremap.remap(faces, faces_remapping, in_place=True)
-
-    if return_zmesh_object:
-        return zmesh.Mesh(vertices[:, 0:3], faces.reshape(-1, 3), None)
-
-    return {
-        "num_vertices": np.uint32(len(vertices)),
-        "vertices": vertices[:, 0:3].reshape(-1),
-        "faces": faces,
-    }
 
 
 def black_out_dust_from_segmentation(seg, dust_threshold):
@@ -836,135 +471,76 @@ def black_out_dust_from_segmentation(seg, dust_threshold):
     seg = fastremap.mask(seg, dust_segids, in_place=True)
 
 
-def _get_timestamp_from_node_ids(cg, node_ids):
-    timestamps = cg.get_node_timestamps(node_ids, return_numpy=False)
-    return max(timestamps) + datetime.timedelta(milliseconds=1)
+class ChunkMesher:
+    """The meshes of the IDs in `seg`, the voxels of a level 2 chunk and `high_padding`
+    more on its far sides, each made as it is asked for. zmesh's simplifier keeps something
+    from one to the next, so which points one is left with depends on those before it: only
+    asked for in the order of `ids` do the same voxels give the same meshes."""
 
+    def __init__(
+        self,
+        cg,
+        chunk_id: np.uint64,
+        seg: np.ndarray,
+        mip: int,
+        max_err: int,
+        high_padding: int = 1,
+    ) -> None:
+        _, _, self._offset = get_meshing_necessities_from_graph(cg, chunk_id, mip)
+        how = cg, chunk_id, mip, high_padding
+        self._settings = get_draco_encoding_settings_for_chunk(*how)
+        self._max_err = max_err
+        self._mesher = zmesh.Mesher(cg.meta.cv.mip_resolution(mip))
+        self._mesher.mesh(seg)
 
-def remeshing(
-    cg,
-    l2_node_ids: Sequence[np.uint64],
-    cv_unsharded_mesh_path: str,
-    stop_layer: int = None,
-    mip: int = 2,
-    max_err: int = 40,
-    time_stamp: datetime.datetime or None = None,
-):
-    """Given a chunkedgraph, a list of level 2 nodes,
-    perform remeshing and stitching up the node hierarchy (or up to the stop_layer)
+    def ids(self) -> List[int]:
+        return self._mesher.ids()
 
-    :param cg: chunkedgraph instance
-    :param l2_node_ids: list of uint64
-    :param stop_layer: int
-    :param cv_path: str
-    :param cv_mesh_dir: str
-    :param mip: int
-    :param max_err: int
-    :return:
-    """
-    refuse_on_fork(cg, "remeshing")
-    l2_chunk_dict = collections.defaultdict(set)
-    # Find the chunk_ids of the l2_node_ids
-
-    def add_nodes_to_l2_chunk_dict(ids):
-        for node_id in ids:
-            chunk_id = cg.get_chunk_id(node_id)
-            l2_chunk_dict[chunk_id].add(node_id)
-
-    add_nodes_to_l2_chunk_dict(l2_node_ids)
-    for chunk_id, node_ids in l2_chunk_dict.items():
-        if PRINT_FOR_DEBUGGING:
-            print("remeshing", chunk_id, node_ids)
+    def encoded(self, obj_id: int) -> Optional[bytes]:
+        """
+        The mesh of one ID, simplified by `max_err` nm at most and encoded on the grid of
+        its layer; None for one that cannot be encoded, such as one with no face left.
+        Asked for once: the mesher lets go of it.
+        """
+        mesh = self._mesher.get(obj_id, reduction_factor=100, max_error=self._max_err)
+        self._mesher.erase(obj_id)
+        mesh.vertices[:] += self._offset
+        vertices, faces = mesh.vertices.flatten("C"), mesh.faces.flatten("C")
         try:
-            l2_time_stamp = _get_timestamp_from_node_ids(cg, node_ids)
-        except ValueError:
-            # ignore bad/invalid messages
-            return
-        # Remesh the l2_node_ids
-        chunk_initial_mesh_task(
-            None,
-            chunk_id,
-            mip=mip,
-            node_id_subset=node_ids,
-            cg=cg,
-            cv_unsharded_mesh_path=cv_unsharded_mesh_path,
-            max_err=max_err,
-            sharded=False,
-            time_stamp=l2_time_stamp,
-        )
-    chunk_dicts = []
-    max_layer = stop_layer or cg._n_layers
-    for layer in range(3, max_layer + 1):
-        chunk_dicts.append(collections.defaultdict(set))
-    cur_chunk_dict = l2_chunk_dict
-    # Find the parents of each l2_node_id up to the stop_layer,
-    # as well as their associated chunk_ids
-    for layer in range(3, max_layer + 1):
-        for _, node_ids in cur_chunk_dict.items():
-            parent_nodes = cg.get_parents(node_ids, time_stamp=time_stamp)
-            for parent_node in parent_nodes:
-                chunk_layer = cg.get_chunk_layer(parent_node)
-                index_in_dict_array = chunk_layer - 3
-                if index_in_dict_array < len(chunk_dicts):
-                    chunk_id = cg.get_chunk_id(parent_node)
-                    chunk_dicts[index_in_dict_array][chunk_id].add(parent_node)
-        cur_chunk_dict = chunk_dicts[layer - 3]
-    for chunk_dict in chunk_dicts:
-        for chunk_id, node_ids in chunk_dict.items():
-            if PRINT_FOR_DEBUGGING:
-                print("remeshing", chunk_id, node_ids)
-            # Stitch the meshes of the parents we found in the previous loop
-            chunk_stitch_remeshing_task(
-                None,
-                chunk_id,
-                mip=mip,
-                fragment_batch_size=40,
-                node_id_subset=node_ids,
-                cg=cg,
-                cv_unsharded_mesh_path=cv_unsharded_mesh_path,
-            )
+            return DracoPy.encode_mesh_to_buffer(vertices, faces, **self._settings)
+        except Exception:  # pylint: disable=broad-except
+            return None
 
 
 def chunk_initial_mesh_task(
     cg_name,
     chunk_id,
-    cv_unsharded_mesh_path,
     mip=2,
     max_err=40,
-    lod=0,
-    encoding="draco",
     time_stamp=None,
     dust_threshold=None,
     return_frag_count=False,
-    node_id_subset=None,
     cg=None,
-    sharded=False,
     cache=True,
 ):
+    """The first meshing of a level 2 chunk: the meshes of all its nodes, in one shard."""
     if cg is None:
         cg = ChunkedGraph(graph_id=cg_name)
     result = []
-    cache_string = "public" if cache else "no-cache"
 
-    layer, _, chunk_offset = get_meshing_necessities_from_graph(cg, chunk_id, mip)
+    layer = cg.get_chunk_layer(chunk_id)
     cx, cy, cz = cg.get_chunk_coordinates(chunk_id)
     high_padding = 1
     assert layer == 2
     assert mip >= cg.meta.cv.mip
 
-    if sharded:
-        cv = CloudVolume(
-            f"graphene://https://localhost/segmentation/table/dummy",
-            info=meshgen_utils.get_json_info(cg),
-        )
-        sharding_info = cv.mesh.meta.info["sharding"]["2"]
-        sharding_spec = ShardingSpecification.from_dict(sharding_info)
-        merged_meshes = {}
-        mesh_dst = os.path.join(
-            cv.cloudpath, cv.mesh.meta.mesh_path, "initial", str(layer)
-        )
-    else:
-        mesh_dst = cv_unsharded_mesh_path
+    cv = CloudVolume(
+        f"graphene://https://localhost/segmentation/table/dummy",
+        info=meshgen_utils.get_json_info(cg),
+    )
+    sharding_info = cv.mesh.meta.info["sharding"]["2"]
+    sharding_spec = ShardingSpecification.from_dict(sharding_info)
+    mesh_dst = os.path.join(cv.cloudpath, cv.mesh.meta.mesh_path, "initial", str(layer))
 
     result.append((chunk_id, layer, cx, cy, cz))
     if PRINT_FOR_DEBUGGING:
@@ -972,88 +548,41 @@ def chunk_initial_mesh_task(
             "Retrieving remap table for chunk %s -- (%s, %s, %s, %s)"
             % (chunk_id, layer, cx, cy, cz)
         )
-    mesher = zmesh.Mesher(cg.meta.cv.mip_resolution(mip))
-    draco_encoding_settings = get_draco_encoding_settings_for_chunk(
-        cg, chunk_id, mip, high_padding
+    seg = get_remapped_segmentation(
+        cg, chunk_id, mip, overlap_vx=high_padding, time_stamp=time_stamp
     )
-    if node_id_subset is None:
-        seg = get_remapped_segmentation(
-            cg, chunk_id, mip, overlap_vx=high_padding, time_stamp=time_stamp
-        )
-    else:
-        seg = get_remapped_seg_for_lvl2_nodes(
-            cg,
-            chunk_id,
-            node_id_subset,
-            mip=mip,
-            overlap_vx=high_padding,
-            time_stamp=time_stamp,
-        )
     if dust_threshold:
         black_out_dust_from_segmentation(seg, dust_threshold)
     if return_frag_count:
         return np.unique(seg).shape[0]
-    mesher.mesh(seg)
+    mesher = ChunkMesher(cg, chunk_id, seg, mip, max_err, high_padding)
     del seg
-    cf = CloudFiles(mesh_dst)
-    if PRINT_FOR_DEBUGGING:
-        print("cv path", mesh_dst)
-        print("num ids", len(mesher.ids()))
-    result.append(len(mesher.ids()))
+    merged_meshes = {}
     for obj_id in mesher.ids():
-        mesh = mesher.get(obj_id, reduction_factor=100, max_error=max_err)
-        mesher.erase(obj_id)
-        mesh.vertices[:] += chunk_offset
-        if encoding == "draco":
-            try:
-                file_contents = DracoPy.encode_mesh_to_buffer(
-                    mesh.vertices.flatten("C"),
-                    mesh.faces.flatten("C"),
-                    **draco_encoding_settings,
-                )
-            except:
-                result.append(
-                    f"{obj_id} failed: {len(mesh.vertices)} vertices, {len(mesh.faces)} faces"
-                )
-                continue
-            compress = False
+        encoded = mesher.encoded(obj_id)
+        if encoded is None:
+            result.append(f"{obj_id} failed")
         else:
-            file_contents = mesh.to_precomputed()
-            compress = True
-        if WRITING_TO_CLOUD:
-            if sharded:
-                merged_meshes[int(obj_id)] = file_contents
-            else:
-                cf.put(
-                    path=f"{meshgen_utils.get_mesh_name(cg, obj_id)}",
-                    content=file_contents,
-                    compress=compress,
-                    cache_control=cache_string,
-                )
-    if sharded and WRITING_TO_CLOUD:
+            merged_meshes[obj_id] = encoded
+    result.append(len(merged_meshes))
+    if WRITING_TO_CLOUD:
         shard_binary = sharding_spec.synthesize_shard(merged_meshes)
         shard_filename = cv.mesh.readers[layer].get_filename(chunk_id)
-        cf.put(
+        CloudFiles(mesh_dst).put(
             shard_filename,
             shard_binary,
             content_type="application/octet-stream",
             compress=False,
-            cache_control=cache_string,
+            cache_control="public" if cache else "no-cache",
         )
     if PRINT_FOR_DEBUGGING:
+        print("cv path", mesh_dst)
         print(", ".join(str(x) for x in result))
     return result
 
 
-def get_multi_child_nodes(cg, chunk_id, node_id_subset=None, chunk_bbox_string=False):
-    if node_id_subset is None:
-        range_read = cg.range_read_chunk(
-            chunk_id, properties=attributes.Hierarchy.Child
-        )
-    else:
-        range_read = cg.client.read_nodes(
-            node_ids=node_id_subset, properties=attributes.Hierarchy.Child
-        )
+def get_multi_child_nodes(cg, chunk_id):
+    range_read = cg.range_read_chunk(chunk_id, properties=attributes.Hierarchy.Child)
 
     node_ids = np.array(list(range_read.keys()))
     node_rows = np.array(list(range_read.values()))
@@ -1091,297 +620,7 @@ def get_multi_child_nodes(cg, chunk_id, node_id_subset=None, chunk_bbox_string=F
     for i in range(len(multi_child_node_ids)):
         end_index = start_index + multi_child_num_children[i]
         descendents_for_current_node = multi_child_descendants[start_index:end_index]
-        node_id = multi_child_node_ids[i]
-        if chunk_bbox_string:
-            multi_child_nodes[
-                f"{node_id}:0:{meshgen_utils.get_chunk_bbox_str(cg, node_id)}"
-            ] = [
-                f"{c}:0:{meshgen_utils.get_chunk_bbox_str(cg, c)}"
-                for c in descendents_for_current_node
-            ]
-        else:
-            multi_child_nodes[multi_child_node_ids[i]] = descendents_for_current_node
+        multi_child_nodes[multi_child_node_ids[i]] = descendents_for_current_node
         start_index = end_index
 
     return multi_child_nodes, multi_child_descendants
-
-
-def chunk_stitch_remeshing_task(
-    cg_name,
-    chunk_id,
-    cv_unsharded_mesh_path,
-    mip=2,
-    lod=0,
-    fragment_batch_size=None,
-    node_id_subset=None,
-    cg=None,
-    high_padding=1,
-):
-    """
-    For each node with more than one child, create a new fragment by
-    merging the mesh fragments of the children.
-    """
-    if cg is None:
-        cg = ChunkedGraph(graph_id=cg_name)
-    cx, cy, cz = cg.get_chunk_coordinates(chunk_id)
-    layer = cg.get_chunk_layer(chunk_id)
-    result = []
-
-    assert layer > 2
-
-    if PRINT_FOR_DEBUGGING:
-        print(
-            "Retrieving children for chunk %s -- (%s, %s, %s, %s)"
-            % (chunk_id, layer, cx, cy, cz)
-        )
-
-    multi_child_nodes, _ = get_multi_child_nodes(cg, chunk_id, node_id_subset, False)
-    if PRINT_FOR_DEBUGGING:
-        print(f"{len(multi_child_nodes)} nodes with more than one child")
-    result.append((chunk_id, len(multi_child_nodes)))
-    if not multi_child_nodes:
-        if PRINT_FOR_DEBUGGING:
-            print("Nothing to do", cx, cy, cz)
-        return ", ".join(str(x) for x in result)
-
-    reader = NodeMeshReader(cg)
-
-    fragments_in_batch_processed = 0
-    batches_processed = 0
-    num_fragments_processed = 0
-    fragment_to_fetch = [
-        fragment
-        for child_fragments in multi_child_nodes.values()
-        for fragment in child_fragments
-    ]
-    cf = CloudFiles(cv_unsharded_mesh_path)
-    if fragment_batch_size is None:
-        fragment_map = reader.get(fragment_to_fetch)
-    else:
-        fragment_map = reader.get(fragment_to_fetch[0:fragment_batch_size])
-    i = 0
-    fragments_d = {}
-    for new_fragment_id, fragment_ids_to_fetch in multi_child_nodes.items():
-        i += 1
-        if PRINT_FOR_DEBUGGING and i % max(1, len(multi_child_nodes) // 10) == 0:
-            print(f"{i}/{len(multi_child_nodes)}")
-
-        old_fragments = []
-        missing_fragments = False
-        for fragment_id in fragment_ids_to_fetch:
-            if fragment_batch_size is not None:
-                fragments_in_batch_processed += 1
-                if fragments_in_batch_processed > fragment_batch_size:
-                    fragments_in_batch_processed = 1
-                    batches_processed += 1
-                    num_fragments_processed = batches_processed * fragment_batch_size
-                    fragment_map = reader.get(
-                        fragment_to_fetch[
-                            num_fragments_processed : num_fragments_processed
-                            + fragment_batch_size
-                        ]
-                    )
-            if fragment_id in fragment_map:
-                old_frag = fragment_map[fragment_id]
-                new_old_frag = {
-                    "num_vertices": len(old_frag.vertices),
-                    "vertices": old_frag.vertices,
-                    "faces": old_frag.faces.reshape(-1),
-                    "encoding_options": old_frag.encoding_options,
-                    "encoding_type": "draco",
-                }
-                wrapper_object = {
-                    "mesh": new_old_frag,
-                    "node_id": np.uint64(old_frag.segid),
-                }
-                old_fragments.append(wrapper_object)
-            elif cg.get_chunk_layer(np.uint64(fragment_id)) > 2:
-                missing_fragments = True
-                result.append(f"{fragment_id} missing for {new_fragment_id}")
-
-        if len(old_fragments) == 0 or missing_fragments:
-            result.append(f"No meshes for {new_fragment_id}")
-            continue
-
-        draco_encoding_options = None
-        for old_fragment in old_fragments:
-            if draco_encoding_options is None:
-                draco_encoding_options = (
-                    transform_draco_fragment_and_return_encoding_options(
-                        cg, old_fragment, layer, mip, chunk_id
-                    )
-                )
-            else:
-                transform_draco_fragment_and_return_encoding_options(
-                    cg, old_fragment, layer, mip, chunk_id
-                )
-
-        new_fragment = merge_draco_meshes_across_boundaries(
-            cg, old_fragments, chunk_id, mip, high_padding
-        )
-
-        try:
-            new_fragment_b = DracoPy.encode_mesh_to_buffer(
-                new_fragment["vertices"],
-                new_fragment["faces"],
-                **draco_encoding_options,
-            )
-        except:
-            result.append(
-                f'Bad mesh created for {new_fragment_id}: {len(new_fragment["vertices"])} '
-                f'vertices, {len(new_fragment["faces"])} faces'
-            )
-            continue
-
-        if WRITING_TO_CLOUD:
-            fragment_name = meshgen_utils.get_chunk_bbox_str(cg, new_fragment_id)
-            fragment_name = f"{new_fragment_id}:0:{fragment_name}"
-            fragments_d[new_fragment_id] = fragment_name
-            cf.put(
-                fragment_name,
-                new_fragment_b,
-                content_type="application/octet-stream",
-                compress=False,
-                cache_control="public",
-            )
-
-    manifest_cache = ManifestCache(cg.graph_id, initial=False)
-    manifest_cache.set_fragments(fragments_d)
-
-    if PRINT_FOR_DEBUGGING:
-        print(", ".join(str(x) for x in result))
-    return ", ".join(str(x) for x in result)
-
-
-def chunk_initial_sharded_stitching_task(
-    cg_name, chunk_id, mip, cg=None, high_padding=1, cache=True
-):
-    """DEPRECATED: single-threaded sharded stitch. ``meshing.meshing_sqs.MeshTask``
-    now dispatches ``meshing.stitch.chunk_initial_sharded_stitching_task_mp``
-    (parallel, mesh-equivalent output) instead. Kept as the reference
-    implementation the parallel path is gated against."""
-    start_existence_check_time = time.time()
-    if cg is None:
-        cg = ChunkedGraph(graph_id=cg_name)
-
-    cache_string = "public" if cache else "no-cache"
-
-    layer = cg.get_chunk_layer(chunk_id)
-    multi_child_nodes, multi_child_descendants = get_multi_child_nodes(cg, chunk_id)
-
-    chunk_to_id_dict = collections.defaultdict(list)
-    for child_node in multi_child_descendants:
-        cur_chunk_id = int(cg.get_chunk_id(child_node))
-        chunk_to_id_dict[cur_chunk_id].append(child_node)
-
-    cv = CloudVolume(
-        f"graphene://https://localhost/segmentation/table/dummy",
-        info=meshgen_utils.get_json_info(cg),
-    )
-    shard_filenames = []
-    shard_to_chunk_id = {}
-    for cur_chunk_id in chunk_to_id_dict:
-        shard_id = cv.meta.decode_chunk_position_number(cur_chunk_id)
-        shard_filename = (
-            str(cg.get_chunk_layer(cur_chunk_id)) + "/" + str(shard_id) + "-0.shard"
-        )
-        shard_to_chunk_id[shard_filename] = cur_chunk_id
-        shard_filenames.append(shard_filename)
-    mesh_dict = {}
-
-    cf = CloudFiles(os.path.join(cv.cloudpath, cv.mesh.meta.mesh_path, "initial"))
-    files_contents = cf.get(shard_filenames)
-    for i in range(len(files_contents)):
-        cur_chunk_id = shard_to_chunk_id[files_contents[i]["path"]]
-        cur_layer = cg.get_chunk_layer(cur_chunk_id)
-        if files_contents[i]["content"] is not None:
-            disassembled_shard = cv.mesh.readers[cur_layer].disassemble_shard(
-                files_contents[i]["content"]
-            )
-            nodes_in_chunk = chunk_to_id_dict[int(cur_chunk_id)]
-            for node_in_chunk in nodes_in_chunk:
-                node_in_chunk_int = int(node_in_chunk)
-                if node_in_chunk_int in disassembled_shard:
-                    mesh_dict[node_in_chunk_int] = disassembled_shard[node_in_chunk]
-    del files_contents
-
-    number_frags_proc = 0
-    sharding_info = cv.mesh.meta.info["sharding"][str(layer)]
-    sharding_spec = ShardingSpecification.from_dict(sharding_info)
-    merged_meshes = {}
-    biggest_frag = 0
-    biggest_frag_vx_ct = 0
-    bad_meshes = []
-    for new_fragment_id in multi_child_nodes:
-        fragment_ids_to_fetch = multi_child_nodes[new_fragment_id]
-        old_fragments = []
-        for frag_to_fetch in fragment_ids_to_fetch:
-            try:
-                old_fragments.append(
-                    {
-                        "mesh": decode_draco_mesh_buffer(mesh_dict[int(frag_to_fetch)]),
-                        "node_id": np.uint64(frag_to_fetch),
-                    }
-                )
-            except KeyError:
-                pass
-        if len(old_fragments) > 0:
-            draco_encoding_options = None
-            for old_fragment in old_fragments:
-                if draco_encoding_options is None:
-                    draco_encoding_options = (
-                        transform_draco_fragment_and_return_encoding_options(
-                            cg, old_fragment, layer, mip, chunk_id
-                        )
-                    )
-                else:
-                    transform_draco_fragment_and_return_encoding_options(
-                        cg, old_fragment, layer, mip, chunk_id
-                    )
-
-            new_fragment = merge_draco_meshes_across_boundaries(
-                cg, old_fragments, chunk_id, mip, high_padding
-            )
-
-            if len(new_fragment["vertices"]) > biggest_frag_vx_ct:
-                biggest_frag = new_fragment_id
-                biggest_frag_vx_ct = len(new_fragment["vertices"])
-
-            try:
-                new_fragment_b = DracoPy.encode_mesh_to_buffer(
-                    new_fragment["vertices"],
-                    new_fragment["faces"],
-                    **draco_encoding_options,
-                )
-                merged_meshes[int(new_fragment_id)] = new_fragment_b
-            except:
-                print(f"failed to merge {new_fragment_id}")
-                bad_meshes.append(new_fragment_id)
-                pass
-            number_frags_proc = number_frags_proc + 1
-            if number_frags_proc % 1000 == 0:
-                print(f"number frag proc = {number_frags_proc}")
-    del mesh_dict
-    shard_binary = sharding_spec.synthesize_shard(merged_meshes)
-    shard_filename = cv.mesh.readers[layer].get_filename(chunk_id)
-    cf = CloudFiles(
-        os.path.join(cv.cloudpath, cv.mesh.meta.mesh_path, "initial", str(layer))
-    )
-    cf.put(
-        shard_filename,
-        shard_binary,
-        content_type="application/octet-stream",
-        compress=False,
-        cache_control=cache_string,
-    )
-    total_time = time.time() - start_existence_check_time
-
-    ret = {
-        "chunk_id": chunk_id,
-        "total_time": total_time,
-        "biggest_frag": biggest_frag,
-        "biggest_frag_vx_ct": biggest_frag_vx_ct,
-        "number_frag": number_frags_proc,
-        "bad meshes": bad_meshes,
-    }
-    return ret

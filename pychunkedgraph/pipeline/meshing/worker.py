@@ -51,7 +51,7 @@ def make_processor(cg, layer, env):
         try:
             if layer == 2:
                 meshgen.chunk_initial_mesh_task(
-                    cg.graph_id, chunk_id, None, mip=mip, sharded=True, cache=cache
+                    cg.graph_id, chunk_id, mip=mip, cache=cache
                 )
             else:
                 # explicit: the harness already resolved the pod's cpu, and the

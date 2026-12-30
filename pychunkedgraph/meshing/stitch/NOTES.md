@@ -23,7 +23,7 @@ transient** — `acc.merged_meshes` accumulates every encoded mesh, then
 concurrent per-worker working sets (~0.75 GB × N). No single giant worker dominates;
 both terms stack to ~40 GB at 24 workers.
 
-Eager `del` of merge/decoded-fragment intermediates (in `worker._stitch_one` and
+Eager `del` of merge/decoded-fragment intermediates (in `worker.stitch_one` and
 `utils.merge_draco_meshes_across_boundaries_pure`) trims only a few GB — not enough
 to close the gap on its own.
 

@@ -200,7 +200,7 @@ def chunk_initial_sharded_stitching_task_mp(
     """Parallel sharded stitch. Main does only the serial work (one graph query,
     fan-out, collect, synthesize, upload); each worker gets ``cg.meta`` + the
     JSON info once and fetches/stitches its own child shards. Output is
-    mesh-equivalent to ``meshgen.chunk_initial_sharded_stitching_task``.
+    mesh-equivalent to that of one process, whatever their number.
 
     ``out_subdir`` overrides the write location (default ``"initial"``).
     ``max_parents`` caps the number of parents stitched (debug preview of the

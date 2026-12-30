@@ -11,7 +11,7 @@ from ...app.meshing import common
 from ...fork import create
 from ...fork.guard import refuse_on_fork
 from ...graph.exceptions import Forbidden, NotAcceptable, PreconditionError
-from ...meshing import meshgen
+from ...meshing import remesh
 from ...meshing.manifest import sharded
 from ...meshing.manifest.utils import (
     _get_dynamic_meshes,
@@ -124,7 +124,7 @@ def test_remeshing_a_fork_is_refused_and_writes_nothing(split_pair, fork_of, tmp
     fork = fork_of(cg, "test_fork", before)
     out = tmp_path / "out"
     with pytest.raises(Forbidden, match="no mesh dir of its own"):
-        meshgen.remeshing(
+        remesh.remeshing(
             fork, fork.get_parents(ids), cv_unsharded_mesh_path=out.as_uri()
         )
     assert not out.exists()
