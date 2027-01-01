@@ -1,6 +1,7 @@
 """The Flask edit handlers: one read cache over a request, from the supervoxel lookup's
 root check through the edit; and what they do with an object whose last edit's process died
-in its write, as the handlers of a click do."""
+in its write, as the handlers of a click do. And those that answer by an object's level 2
+nodes and their links."""
 
 import copy
 import io
@@ -12,6 +13,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from typing import Callable
 
 import numpy as np
 import pytest
@@ -28,9 +30,10 @@ from ...graph.edits import cutting, locks, unfinished
 from ...graph.operation import GraphEditOperation, MergeOperation
 from ...graph.segmenthistory import SegmentHistory, get_all_log_entries
 from ...graph.sv_lookup import main as sv_lookup
+from ...meshing import mesh_analysis
 from ..graph.waiting_edits.helpers import AskedTogether
-from ..helpers import SV, SegmentationVolume, StorageReads, build_graph
-from ..helpers import last_operation, spy, while_written
+from ..helpers import SV, SegmentationVolume, StorageReads, as_upgraded, build_graph
+from ..helpers import edges, last_operation, spy, while_written, write_cell
 
 
 @pytest.fixture
@@ -656,3 +659,92 @@ def test_a_merge_of_half_written_objects_goes_through(app, dead, monkeypatch):
     assert payload["operation_id"] == died and payload["new_root_ids"] == [root]
     assert payload["new_lvl2_ids"] and told["remesh"] == "true"
     assert told["table_id"] == "test" and told["user_id"] == "first"
+
+
+@pytest.fixture
+def path_of(app, monkeypatch) -> Callable:
+    """The answer to find path between two supervoxels clicked on an object."""
+
+    def answer(cg, root, svs, precise=False) -> dict[str, object]:
+        monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+        lookup = lambda cg, coords, node_ids: svs
+        monkeypatch.setattr(app_utils, "handle_supervoxel_id_lookup", lookup)
+        with app.test_request_context(data=json.dumps([[int(root), 0, 0, 0]] * 2)):
+            g.auth_user = {"id": "anyone"}
+            return common.handle_find_path("test", precise)
+
+    return answer
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("names", ["abcd", "bc"])
+def test_a_path_goes_across_a_merge(path_of, gen_graph, monkeypatch, names):
+    """
+    Between two nodes the merge left as they were, and between the two it made: by the
+    centers of the nodes' chunks, or by the points of their meshes. And on the merged
+    object as it was, once it is cut again.
+    """
+    row = {name: SV(x=at) for at, name in enumerate("abcd")}
+    apart = [("a", "b", np.inf), ("c", "d", np.inf)]
+    cg, sv = build_graph(gen_graph, n_layers=4, supervoxels=row, edges=apart)
+    pair = [sv["b"], sv["c"]]
+    root = cg.add_edges("user", pair, affinities=[0.3]).new_root_ids[0]
+    svs = np.array([sv[name] for name in names], dtype=np.uint64)
+    line, ends = cg.get_parents(svs).tolist(), svs[[0, -1]]
+    size = np.array(cg.meta.graph_config.CHUNK_SIZE)
+    centers = [((np.array(row[n][:3]) + 0.5) * size).tolist() for n in names]
+
+    def of_meshes(cg, l2_ids, flatten):
+        assert flatten and l2_ids.tolist() == line
+        return "points", [line[1]]
+
+    monkeypatch.setattr(mesh_analysis, "compute_mesh_centroids_of_l2_ids", of_meshes)
+    for latest in (True, False):
+        assert cg.is_latest_roots(np.array([root])).tolist() == [latest]
+        told = path_of(cg, root, ends)
+        assert told["l2_path"].tolist() == line and told["failed_l2_ids"] == []
+        assert [point.tolist() for point in told["centroids_list"]] == centers
+        told = path_of(cg, root, ends, precise=True)
+        assert told["l2_path"].tolist() == line
+        assert (told["centroids_list"], told["failed_l2_ids"]) == ("points", [line[1]])
+        if latest:
+            cg.remove_edges("user", source_ids=pair[0], sink_ids=pair[1], mincut=False)
+
+
+@pytest.mark.timeout(60)
+def test_a_path_is_found_on_a_graph_upgraded_from_version_2(path_of, gen_graph):
+    """Its nodes hold their edges only from after its roots were made."""
+    where = {"a": SV(), "b": SV(x=1)}
+    cg, sv = build_graph(gen_graph, 4, where, edges=[("a", "b", np.inf)])
+    svs = np.array(list(sv.values()), dtype=np.uint64)
+    as_upgraded(cg, svs)
+    told = path_of(cg, cg.get_root(svs[0]), svs)
+    assert told["l2_path"].tolist() == cg.get_parents(svs).tolist()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("joined", [False, True])
+def test_no_path_is_told_and_not_drawn(path_of, gen_graph, joined):
+    """Between two objects, and in one that an older fault left with no edge to go by."""
+    cg, svs = _two_objects(gen_graph)
+    said = "The two points are not on one object."
+    if joined:
+        cg.add_edges("user", svs, affinities=[0.3])
+        time_of_root = cg.get_node_timestamps(cg.get_roots(svs[:1]), return_numpy=False)
+        for node in cg.get_parents(svs):
+            column = attributes.Connectivity.CrossChunkEdge[2]
+            write_cell(cg, node, column, edges(), time_of_root[0])
+        said = "No path between the two points was found."
+    with pytest.raises(exceptions.BadRequest, match=re.escape(said)):
+        path_of(cg, cg.get_root(svs[0]), svs)
+
+
+@pytest.mark.timeout(60)
+def test_the_level_2_graph_has_the_links_a_merge_made(app, gen_graph, monkeypatch):
+    cg, svs = _two_objects(gen_graph)
+    root = cg.add_edges("user", svs, affinities=[0.3]).new_root_ids[0]
+    monkeypatch.setattr(app_utils, "get_cg", lambda table_id: cg)
+    with app.test_request_context():
+        g.auth_user = {"id": "anyone"}
+        told = common.handle_get_layer2_graph("test", str(root))
+    assert told["edge_graph"].tolist() == [sorted(cg.get_parents(svs).tolist())]

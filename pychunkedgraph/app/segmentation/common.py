@@ -1169,26 +1169,22 @@ def handle_find_path(table_id, precision_mode):
         cg, coords, node_ids
     )
 
-    source_l2_id = cg.get_parent(source_supervoxel_id)
-    target_l2_id = cg.get_parent(target_supervoxel_id)
-
-    print("Finding path...")
-    print(f"Source: {source_supervoxel_id}")
-    print(f"Target: {target_supervoxel_id}")
-
     root_time_stamp = cg.get_node_timestamps(
-        [np.uint64(nodes[0][0])], return_numpy=False
+        [np.uint64(nodes[0][0])], return_numpy=False, normalize=True
     )[0]
+    source_l2_id = cg.get_parent(source_supervoxel_id, time_stamp=root_time_stamp)
+    target_l2_id = cg.get_parent(target_supervoxel_id, time_stamp=root_time_stamp)
     l2_path = pathing.find_l2_shortest_path(
         cg, source_l2_id, target_l2_id, time_stamp=root_time_stamp
     )
-    print(f"Path: {l2_path}")
+    if l2_path is None:
+        raise cg_exceptions.BadRequest("The two points are not on one object.")
+    if len(l2_path) == 0:
+        raise cg_exceptions.BadRequest("No path between the two points was found.")
     if precision_mode:
         centroids, failed_l2_ids = mesh_analysis.compute_mesh_centroids_of_l2_ids(
             cg, l2_path, flatten=True
         )
-        print(f"Centroids: {centroids}")
-        print(f"Failed L2 ids: {failed_l2_ids}")
         return {
             "centroids_list": centroids,
             "failed_l2_ids": failed_l2_ids,
@@ -1196,7 +1192,6 @@ def handle_find_path(table_id, precision_mode):
         }
     else:
         centroids = pathing.compute_rough_coordinate_path(cg, l2_path)
-        print(f"Centroids: {centroids}")
         return {"centroids_list": centroids, "failed_l2_ids": [], "l2_path": l2_path}
 
 
