@@ -1,12 +1,17 @@
+import datetime
 import typing
 
-import fastremap
 import graph_tool
 import numpy as np
-from kvdbclient.id_arrays import isin, setdiff1d, unique
+from kvdbclient.id_arrays import find_sorted, isin, unique
 
+from pychunkedgraph.graph import attributes, basetypes, types
 from pychunkedgraph.graph.utils import flatgraph
 
+from ..cache import newest_cells
+from ..edges.stale import get_stale_nodes, lay_under
+from ..edges.utils import active_pairs, edge_file_pairs
+from ..exceptions import ListedTwice
 from ..subgraph import get_subgraph_nodes
 
 
@@ -78,12 +83,14 @@ def get_lvl2_edge_list(
     cg,
     node_id: np.uint64,
     bbox: typing.Optional[typing.Sequence[typing.Sequence[int]]] = None,
+    time_stamp: typing.Optional[datetime.datetime] = None,
 ):
     """get an edge list of lvl2 ids for a particular node
 
     :param cg: ChunkedGraph object
     :param node_id: np.uint64 that you want the edge list for
     :param bbox: Optional[Sequence[Sequence[int]]] a bounding box to limit the search
+    :param time_stamp: a time at which the node was in use, by default that of its making
     """
 
     if bbox is None:
@@ -99,73 +106,69 @@ def get_lvl2_edge_list(
             return_flattened=True,
         )
 
-    edges = _get_edges_for_lvl2_ids(cg, lvl2_ids, induced=True)
-    return edges
-
-
-def _get_edges_for_lvl2_ids(cg, lvl2_ids, induced=False):
     # protect in case there are no lvl2 ids
     if len(lvl2_ids) == 0:
-        return np.empty((0, 2), dtype=np.uint64)
-
-    cce_dict = cg.get_atomic_cross_edges(lvl2_ids)
-
-    # Gather all of the supervoxel ids into two lists, we will map them to
-    # their parent lvl2 ids
-    edge_array = []
-    for l2_id in cce_dict:
-        for level in cce_dict[l2_id]:
-            edge_array.append(cce_dict[l2_id][level])
-
-    # protect in case there are no edges
-    if len(edge_array) == 0:
-        return np.empty((0, 2), dtype=np.uint64)
-
-    edge_array = np.concatenate(edge_array)
-    known_supervoxels_list = []
-    known_l2_list = []
-    unknown_supervoxel_list = []
-    for lvl2_id in cce_dict:
-        for level in cce_dict[lvl2_id]:
-            known_supervoxels_for_lv2_id = cce_dict[lvl2_id][level][:, 0]
-            unknown_supervoxels_for_lv2_id = cce_dict[lvl2_id][level][:, 1]
-            known_supervoxels_list.append(known_supervoxels_for_lv2_id)
-            known_l2_list.append(np.full(known_supervoxels_for_lv2_id.shape, lvl2_id))
-            unknown_supervoxel_list.append(unknown_supervoxels_for_lv2_id)
-
-    # Create two arrays to map supervoxels for which we know their parents
-    known_supervoxel_array, unique_indices = unique(
-        np.concatenate(known_supervoxels_list), return_index=True
-    )
-    known_l2_array = (np.concatenate(known_l2_list))[unique_indices]
-    unknown_supervoxel_array = unique(np.concatenate(unknown_supervoxel_list))
-
-    # Call get_parents on any supervoxels for which we don't know their parents
-    supervoxels_to_query_parent = setdiff1d(
-        unknown_supervoxel_array, known_supervoxel_array
-    )
-    if len(supervoxels_to_query_parent) > 0:
-        missing_l2_ids = cg.get_parents(supervoxels_to_query_parent)
-        known_supervoxel_array = np.concatenate(
-            (known_supervoxel_array, supervoxels_to_query_parent)
+        return types.empty_2d.copy()
+    if time_stamp is None:
+        (time_stamp,) = cg.get_node_timestamps(
+            [node_id], return_numpy=False, normalize=True
         )
-        known_l2_array = np.concatenate((known_l2_array, missing_l2_ids))
+    below = cg.get_chunk_layer(np.uint64(node_id))
+    return _edges_between(cg, lvl2_ids, below, time_stamp)
 
-    # Map the cross-chunk edges from supervoxels to lvl2 ids
-    edge_view = edge_array.view()
-    edge_view.shape = -1
-    fastremap.remap_from_array_kv(edge_view, known_supervoxel_array, known_l2_array)
 
-    edge_array = unique(np.sort(edge_array, axis=1), axis=0)
+def _edges_between(
+    cg, nodes: np.ndarray, below: int, time_stamp: datetime.datetime
+) -> np.ndarray:
+    """
+    The pairs that a cx edge joins, each once, of `nodes`: level 2 nodes under one node of
+    layer `below`, in use at `time_stamp`. Their supervoxel edges would not tell: a node
+    made by an edit stores none.
 
-    if induced:
-        # make this an induced subgraph
-        # keep only the edges that are between the lvl2 ids asked for
-        edge_array = edge_array[
-            isin(edge_array[:, 0], lvl2_ids) & isin(edge_array[:, 1], lvl2_ids)
-        ]
+    A cell can hold a partner by another ID, of a node since replaced or of one above
+    level 2. That can stand for several of them, and the cells at the far ends need not
+    tell which, as they can do the same: the edge files do.
+    """
+    columns = (attributes.Connectivity.CrossChunkEdge,)
+    cells = newest_cells(cg, nodes, columns, time_stamp=time_stamp)
+    edges = cells.values.reshape(-1, 2)
+    # One of `below` or a higher layer leads out of that node's chunk.
+    edges = edges[np.repeat(cells.column, cells.size // 2) < below]
+    known = isin(edges[:, 1], nodes)
+    links, edges = edges[known], edges[~known]
+    level2 = cg.get_chunk_layers(edges[:, 1]) == 2
+    replaced = get_stale_nodes(cg, edges[level2, 1], time_stamp)
+    other = edges[~level2 | isin(edges[:, 1], replaced)]
+    found = _looked_up(cg, other, time_stamp)
+    links = np.concatenate([links, found[isin(found[:, 1], nodes)]])
+    return unique(np.sort(links, axis=1), axis=0)
 
-    return edge_array
+
+def _looked_up(cg, edges: np.ndarray, time_stamp: datetime.datetime) -> np.ndarray:
+    """
+    `edges`, from level 2 nodes to any node, live or replaced, as edges to the level 2
+    nodes in use at `time_stamp` that the other stands for: those at the far ends of the
+    active supervoxel edges that lay under it. One read of the edge files for all.
+    """
+    if len(edges) == 0:
+        return types.empty_2d
+    nodes = unique(edges[:, 0])
+    try:
+        pairs_d = edge_file_pairs(cg, nodes, time_stamp)
+    except ListedTwice as damage:
+        # Nodes that list one supervoxel, as only a damaged object has: each is asked for
+        # by itself, as one read would give the supervoxel's edges to one of them alone.
+        pairs_d = {}
+        for part in (nodes[~isin(nodes, damage.nodes)], *damage.nodes[:, None]):
+            pairs_d.update(edge_file_pairs(cg, part, time_stamp))
+    of_each = [pairs_d[node] for node in edges[:, 0]]
+    pairs = np.concatenate(of_each)
+    edges = np.repeat(edges, [len(one) for one in of_each], axis=0)
+    under = lay_under(cg, pairs[:, 1], edges[:, 1])
+    pairs, edges = pairs[under], edges[under]
+    active = active_pairs(cg, pairs, time_stamp)
+    far = cg.get_parents(pairs[active, 1], time_stamp=time_stamp)
+    return np.column_stack([edges[active, 0], far])
 
 
 def find_l2_shortest_path(
@@ -173,13 +176,16 @@ def find_l2_shortest_path(
 ):
     """
     Find a path of level 2 ids that connect two level 2 node ids through cross chunk edges.
-    Return a list of level 2 ids representing this path.
+    Return a list of level 2 ids representing this path, empty if there is none.
     Return None if the two level 2 ids do not belong to the same object.
     :param cg: ChunkedGraph object
     :param source_l2_id: np.uint64
     :param target_l2_id: np.uint64
     :return: [np.uint64] or None
     """
+    if source_l2_id == target_l2_id:
+        return np.array([source_l2_id], dtype=basetypes.NODE_ID)
+
     # Get the cross-chunk edges that we need to build the graph
     shared_parent_id = get_first_shared_parent(
         cg, source_l2_id, target_l2_id, time_stamp
@@ -187,15 +193,17 @@ def find_l2_shortest_path(
     if shared_parent_id is None:
         return None
 
-    edge_array = get_lvl2_edge_list(cg, shared_parent_id)
+    edge_array = get_lvl2_edge_list(cg, shared_parent_id, time_stamp=time_stamp)
     # Create a graph-tool graph of the mapped cross-chunk-edges
     weighted_graph, _, _, graph_indexed_l2_ids = flatgraph.build_gt_graph(
         edge_array, is_directed=False
     )
 
     # Find the shortest path from the source_l2_id to the target_l2_id
-    source_graph_id = np.where(graph_indexed_l2_ids == source_l2_id)[0][0]
-    target_graph_id = np.where(graph_indexed_l2_ids == target_l2_id)[0][0]
+    ends = np.array([source_l2_id, target_l2_id], dtype=basetypes.NODE_ID)
+    source_graph_id, target_graph_id = find_sorted(graph_indexed_l2_ids, ends)
+    if source_graph_id < 0 or target_graph_id < 0:
+        return types.empty_1d.copy()
     source_vertex = weighted_graph.vertex(source_graph_id)
     target_vertex = weighted_graph.vertex(target_graph_id)
     vertex_list, _ = graph_tool.topology.shortest_path(

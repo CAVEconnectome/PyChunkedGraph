@@ -497,6 +497,20 @@ def write_cell(cg, node: int, column, value, time_stamp=None) -> None:
     cg.client.write([row])
 
 
+def as_upgraded(cg, supervoxels) -> None:
+    """Leave the level 2 nodes over `supervoxels` their cross edges from the end of the
+    ingest on alone, as the upgrade of a version 2 graph does: after the nodes were made.
+    """
+    end = cg.get_earliest_timestamp()
+    for node in np.unique(cg.get_parents(supervoxels)):
+        (made,) = cg.get_node_timestamps([node], return_numpy=False)
+        assert made < end
+        for layer, held in cg.get_cross_chunk_edges([node])[node].items():
+            column = attributes.Connectivity.CrossChunkEdge[layer]
+            write_cell(cg, node, column, edges(), made)
+            write_cell(cg, node, column, held, end)
+
+
 def leaves_of(cg, node: int) -> tuple[int, ...]:
     """The supervoxels under a node, in order."""
     leaves = cg.get_subgraph([np.uint64(node)], leaves_only=True)
